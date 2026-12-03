@@ -14,6 +14,10 @@
 # Uso:
 #   powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
 #
+# Para probar el estilo servido por el backend (sin redeployar Martin):
+#   $env:MAP_STYLE_URL = 'https://<api>/static/styles/taxi.json'
+#   powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
+#
 # Requisitos: Flutter en PATH y las keystores ya configuradas en cada app.
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +55,12 @@ function Compilar-App {
     try {
         Invoke-Flutter @('clean')
         Invoke-Flutter @('pub', 'get')
-        Invoke-Flutter @('build', 'apk', '--release', '--split-per-abi')
+
+        $argumentosBuild = @('build', 'apk', '--release', '--split-per-abi')
+        if (-not [string]::IsNullOrWhiteSpace($env:MAP_STYLE_URL)) {
+            $argumentosBuild += ('--dart-define=MAP_STYLE_URL=' + $env:MAP_STYLE_URL)
+        }
+        Invoke-Flutter $argumentosBuild
     }
     finally {
         Pop-Location

@@ -57,12 +57,24 @@ class ApiConfig {
   static const bool playStoreBuild =
       bool.fromEnvironment('PLAY_STORE_BUILD', defaultValue: false);
 
+  /// URL completa del estilo del mapa. Vacio = usa Martin.
+  ///
+  /// Permite probar un estilo servido por el backend
+  /// (`/static/styles/taxi.json`, generado con
+  /// `scripts/exportar_estilo_publico.py`) sin redeployar Martin:
+  ///   `--dart-define=MAP_STYLE_URL=https://.../static/styles/taxi.json`
+  static const String mapStyleUrlOverride =
+      String.fromEnvironment('MAP_STYLE_URL');
+
   /// URL del estilo del mapa.
   ///
-  /// Estilo propio servido por Martin desde `tileserver/styles/taxi.json`,
-  /// construido sobre `cuba.mbtiles`. No depende de MapTiler ni de claves.
+  /// Por defecto es el estilo propio servido por Martin desde
+  /// `tileserver/styles/taxi.json`, construido sobre `cuba.mbtiles`. No
+  /// depende de MapTiler ni de claves.
   /// Desarrollo local: `--dart-define=MARTIN_URL=http://10.0.2.2:8010`.
-  static String get mapStyleUrl => '$martinUrl/style/taxi';
+  static String get mapStyleUrl => mapStyleUrlOverride.isNotEmpty
+      ? mapStyleUrlOverride
+      : '$martinUrl/style/taxi';
 
   // ---------------- Endpoints del backend ----------------
 

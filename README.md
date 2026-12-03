@@ -64,13 +64,22 @@ Las dos apps leen su configuracion de `--dart-define`, nunca de codigo fijo:
 |---|---|---|
 | `API_BASE_URL` | Base de la API FastAPI | `https://rapitaxi-api-fws6.onrender.com` |
 | `MARTIN_URL` | Base del servidor de mapas Martin | `https://mlh-tdyg.onrender.com` |
+| `MAP_STYLE_URL` | URL completa del estilo (opcional) | vacio = `$MARTIN_URL/style/taxi` |
 | `OTA_BASE_URL` | Base para el OTA (opcional) | el de la API |
 
-El mapa ya **no** usa MapTiler ni `MAP_STYLE_URL`: `ApiConfig.mapStyleUrl`
-siempre apunta a `$MARTIN_URL/style/taxi`. Para desarrollo local:
+El mapa **no** usa MapTiler. Por defecto `ApiConfig.mapStyleUrl` apunta a
+`$MARTIN_URL/style/taxi`. Para desarrollo local:
 
 ```powershell
 flutter run --dart-define=MARTIN_URL=http://10.0.2.2:8010
+```
+
+Si hace falta actualizar el estilo sin redeployar Martin, se publica una copia
+con URLs absolutas en `static/styles/taxi.json`
+(`python scripts/exportar_estilo_publico.py`) y la app apunta ahi:
+
+```powershell
+flutter build apk --release --dart-define=MAP_STYLE_URL=https://<api>/static/styles/taxi.json
 ```
 
 En produccion los valores llegan por variables de entorno; no se escriben

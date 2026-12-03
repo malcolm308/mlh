@@ -180,6 +180,11 @@ Detalles que_costaron_tiempo:
 * **Capa `nombres-carretera`.** Se renombra `highway-name-major` a
   `nombres-carretera` (sin duplicar etiquetas) porque las apps insertan la ruta
   justo debajo de esa capa para no tapar las etiquetas.
+* **Copia publica del estilo.** `scripts/exportar_estilo_publico.py` genera
+  `static/styles/taxi.json` con URLs absolutas (teselas y fuentes en Martin,
+  sprite en el backend). Sirve para actualizar el mapa desplegando solo el
+  backend, sin redeployar Martin; la app DEV lo usa con
+  `--dart-define=MAP_STYLE_URL=https://<api>/static/styles/taxi.json`.
 
 Para editarlo visualmente: <https://maplibre.org/maputnik/>
 
