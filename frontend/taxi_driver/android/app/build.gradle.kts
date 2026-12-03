@@ -22,6 +22,12 @@ if (archivoFirma != null) {
 }
 val tieneKeystore = archivoFirma != null && keystoreProperties.getProperty("storeFile") != null
 
+// APKs de prueba aislados de Play. Solo se activa con RAPITAXI_DEV=true
+// (scripts\compilar_apks_dev.ps1). Los AAB de Codemagic NO definen esta
+// variable, así que mantienen com.taxirapid.driver y siguen subiendo a la
+// misma ficha de Play Store.
+val esDev = System.getenv("RAPITAXI_DEV") == "true"
+
 android {
     namespace = "com.taxirapid.taxi_driver"
     compileSdk = flutter.compileSdkVersion
@@ -57,6 +63,9 @@ android {
         // El plugin de notificaciones y el de badge tambien traen multiples
         // dex; con minSdk 21 se puede, pero hay que decirlo.
         multiDexEnabled = true
+        // El manifest usa ${appLabel}. Para builds normales mantiene el nombre
+        // de siempre; el script DEV lo sustituye por "RapiTaxi Chofer (DEV)".
+        manifestPlaceholders["appLabel"] = "RapiTaxi Chofer"
     }
 
     signingConfigs {
@@ -72,6 +81,12 @@ android {
 
     buildTypes {
         release {
+            if (esDev) {
+                // Instalable junto a la versión de Play: com.taxirapid.driver.dev
+                applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "RapiTaxi Chofer (DEV)"
+            }
+
             // Sin keystore.release definido se firma con debug, que es lo que
             // permite seguir con `flutter run --release` en desarrollo.
             signingConfig = if (tieneKeystore) {

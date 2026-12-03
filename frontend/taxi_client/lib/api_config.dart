@@ -47,11 +47,6 @@ class ApiConfig {
   /// rechazan el de 64 bits con "paquete no valido" (por ejemplo un Samsung A02).
   static const String appDownloadUrl32 = '$baseUrl/c32';
 
-  /// Clave de MapTiler. Se inyecta al compilar con
-  /// `--dart-define=MAPTILER_API_KEY=...`. Si no se pasa, queda vacia y se
-  /// usa el estilo propio de Martin, que no necesita clave.
-  static const String mapTilerApiKey = String.fromEnvironment('MAPTILER_API_KEY');
-
   /// Build destinado a Google Play (`--dart-define=PLAY_STORE_BUILD=true`).
   ///
   /// Play prohibe que una app descargue codigo ejecutable para actualizarse o
@@ -62,29 +57,12 @@ class ApiConfig {
   static const bool playStoreBuild =
       bool.fromEnvironment('PLAY_STORE_BUILD', defaultValue: false);
 
-  /// URL de estilo explicita (`--dart-define=MAP_STYLE_URL=...`).
-  ///
-  /// Tiene prioridad sobre todo lo demas: sirve para apuntar a un Martin
-  /// local (`http://localhost:8010/style/taxi`) o a cualquier estilo propio.
-  static const String mapStyleUrlOverride =
-      String.fromEnvironment('MAP_STYLE_URL');
-
   /// URL del estilo del mapa.
   ///
-  /// Orden de preferencia:
-  ///  1. [mapStyleUrlOverride], si se compilo con `--dart-define`.
-  ///  2. MapTiler basic-v2, solo si hay clave. Cobertura completa de calles
-  ///     (incluye Guanabo) y sin edificios 3D ni POIs pesados.
-  ///  3. Estilo propio servido por Martin. **No necesita clave**, asi que es
-  ///     el respaldo que evita que el mapa se quede en "Cargando mapa..."
-  ///     cuando la build sale sin `MAPTILER_API_KEY`.
-  static String get mapStyleUrl {
-    if (mapStyleUrlOverride.isNotEmpty) return mapStyleUrlOverride;
-    if (mapTilerApiKey.isNotEmpty) {
-      return 'https://api.maptiler.com/maps/basic-v2/style.json?key=$mapTilerApiKey';
-    }
-    return '$martinUrl/style/taxi';
-  }
+  /// Estilo propio servido por Martin desde `tileserver/styles/taxi.json`,
+  /// construido sobre `cuba.mbtiles`. No depende de MapTiler ni de claves.
+  /// Desarrollo local: `--dart-define=MARTIN_URL=http://10.0.2.2:8010`.
+  static String get mapStyleUrl => '$martinUrl/style/taxi';
 
   // ---------------- Endpoints del backend ----------------
 

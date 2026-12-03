@@ -134,6 +134,12 @@ Vive en `tileserver\styles\taxi.json` y se publica en:
 
     http://127.0.0.1:8010/style/taxi
 
+Es una adaptacion de **OpenFreeMap Liberty** al esquema OpenMapTiles de
+`cuba.mbtiles`: fondo `#f8f4f0`, agua azul grisacea, calles blancas con borde
+gris, parques verdes, edificios planos y POIs con icono + nombre. Son 109 capas.
+OpenFreeMap usa el mismo esquema (`openmaptiles`), por eso las capas del estilo
+encajan sin renombrar `source-layer`.
+
 Detalles que_costaron_tiempo:
 
 * **`--style` exporta, no lee.** No es una carpeta de donde cargar estilos
@@ -145,10 +151,61 @@ Detalles que_costaron_tiempo:
 * **Las fuentes van con espacio:** `"Noto Sans Regular"`, no
   `"NotoSans Regular"`. Martin genera la pila a partir del nombre del fichero
   TTF, y con guion el nombre no casa y los nombres de calle no salen.
-* **No hay `sprite`**, porque no hay capas con iconos. Dejarlo apuntado hacia
-  `/sprites/cuba` hace que maplibre pida un recurso que no existe.
+* **La fuente es `"url": "/cuba"` y `"maxzoom": 16`.** Martin publica la
+  TileJSON en `/cuba`, no en `/data/cuba.json` (eso es TileServer-GL). La URL
+  relativa usa el mismo host que sirve el estilo, asi que vale en local y en
+  Render. `maxzoom` evita pedir tiles que el MBTiles no tiene: MapLibre hace
+  overzoom del tile 16.
+* **Se elimino `ne2_shaded`/`natural_earth`.** Es un raster de Natural Earth que
+  solo se ve por debajo de z7 y depende de un servidor externo; las apps
+  trabajan a partir de z10.
+* **Mapa plano, sin 3D.** Se elimino la capa `building-3d` (`fill-extrusion`) y
+  se conserva `building` (`fill`), que dibuja los edificios como areas planas.
+  Como en Liberty `building` tenia `maxzoom: 14` (a partir de ahi usaba el 3D),
+  se le quito ese `maxzoom` para que siga dibujando en todos los zooms. La
+  camara de la app puede inclinarse en la navegacion, pero el estilo no tiene
+  volumenes.
+* **Si hay `sprite`.** Se autoaloja el sprite oficial de OpenFreeMap en
+  `static/sprites/ofm/` (`ofm.json`, `ofm.png`, `ofm@2x.json`, `ofm@2x.png`),
+  servido por el backend en `/static/sprites/ofm`. Martin no sirve sprites, por
+  eso la URL es absoluta al backend.
+* **Capas de POI de Liberty.** `poi_r20`, `poi_r7`, `poi_r1` y `poi_transit`
+  usan `source-layer: "poi"`, `icon-image` con la clase del POI y `text-field`
+  con el nombre. A todas se les refuerza el halo blanco:
+  `text-halo-color: "#ffffff"`, `text-halo-width: 1.5`.
+* **`poi_transit` y `rail`.** El sprite de OpenFreeMap no tiene el icono `rail`,
+  asi que la clase `rail` se mapea a `railway` con un `match` en `icon-image`.
+* **Capa `nombres-carretera`.** Se renombra `highway-name-major` a
+  `nombres-carretera` (sin duplicar etiquetas) porque las apps insertan la ruta
+  justo debajo de esa capa para no tapar las etiquetas.
 
 Para editarlo visualmente: <https://maplibre.org/maputnik/>
+
+### TileServer-GL: `sparse: true` y overzoom
+
+Martin no necesita `sparse`: responde con el tile 16 para zooms mayores. Si se
+cambia a **TileServer-GL**, hay que activar `sparse` en la fuente para que los
+zooms fuera del maxzoom devuelvan **404** en vez de **204**, y el cliente pueda
+hacer overzoom con el tile padre:
+
+```json
+{
+  "options": {
+    "paths": { "mbtiles": "data" },
+    "sparse": true
+  },
+  "data": {
+    "cuba": {
+      "mbtiles": "cuba.mbtiles",
+      "sparse": true
+    }
+  }
+}
+```
+
+Tambien se puede poner en la metadata del MBTiles (`sparse = true` o `1`). En
+TileServer-GL los vector tiles devuelven 204 por defecto; con `sparse: true`
+devuelven 404 y MapLibre reutiliza el nivel disponible.
 
 
 ## 7. Notas para la app

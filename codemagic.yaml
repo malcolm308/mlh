@@ -111,7 +111,8 @@ definitions:
 
     # -------------------------------------------------------------------------
     # Android AAB. PLAY_STORE_BUILD=true apaga el OTA propio (obligatorio en
-    # Google Play). MAPTILER_API_KEY se inyecta al compilar.
+    # Google Play). El mapa usa el estilo propio de Martin; no hay claves de
+    # mapas que inyectar.
     # APP_VERSION_NAME / APP_VERSION_CODE se incrementan en cada release.
     # -------------------------------------------------------------------------
     - &build_aab
@@ -121,7 +122,6 @@ definitions:
         flutter build appbundle --release --no-pub \
           --build-name "$APP_VERSION_NAME" \
           --build-number "$APP_VERSION_CODE" \
-          --dart-define="MAPTILER_API_KEY=$MAPTILER_API_KEY" \
           --dart-define=PLAY_STORE_BUILD=true
 
     # -------------------------------------------------------------------------
@@ -135,7 +135,6 @@ definitions:
           --build-name "$APP_VERSION_NAME" \
           --build-number "$APP_VERSION_CODE" \
           --export-options-plist=ios/export_options.plist \
-          --dart-define="MAPTILER_API_KEY=$MAPTILER_API_KEY" \
           --dart-define=PLAY_STORE_BUILD=true
 
 workflows:
@@ -151,7 +150,6 @@ workflows:
     environment:
       flutter: stable
       groups:
-        - rapitaxi_config          # MAPTILER_API_KEY
         - rapitaxi_cliente_android # keystore + contraseñas del cliente
       vars:
         APP_VERSION_NAME: 1.0.42   # cambiar en cada release
@@ -178,7 +176,6 @@ workflows:
       xcode: latest
       cocoapods: default
       groups:
-        - rapitaxi_config          # MAPTILER_API_KEY
         - rapitaxi_ios             # App Store Connect API Key
       vars:
         APP_VERSION_NAME: 1.0.42   # cambiar en cada release
@@ -206,7 +203,6 @@ workflows:
     environment:
       flutter: stable
       groups:
-        - rapitaxi_config         # MAPTILER_API_KEY
         - rapitaxi_chofer_android # keystore + contraseñas del chofer
       vars:
         APP_VERSION_NAME: 1.0.52   # cambiar en cada release
@@ -233,7 +229,6 @@ workflows:
       xcode: latest
       cocoapods: default
       groups:
-        - rapitaxi_config # MAPTILER_API_KEY
         - rapitaxi_ios    # App Store Connect API Key
       vars:
         APP_VERSION_NAME: 1.0.52   # cambiar en cada release
@@ -251,9 +246,6 @@ workflows:
 # =============================================================================
 # VARIABLES A CREAR EN CODEMAGIC (Environment variables / Variable groups)
 # =============================================================================
-# Grupo: rapitaxi_config
-#   MAPTILER_API_KEY                  (secreta) clave de MapTiler
-#
 # Grupo: rapitaxi_cliente_android  (valores del AAB del pasajero)
 #   ANDROID_KEYSTORE_BASE64           (secreta) base64 de
 #                                     frontend/taxi_client/android/app/upload-keystore.jks

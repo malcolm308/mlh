@@ -22,6 +22,12 @@ if (archivoFirma != null) {
 }
 val tieneKeystore = archivoFirma != null && keystoreProperties.getProperty("storeFile") != null
 
+// APKs de prueba aislados de Play. Solo se activa con RAPITAXI_DEV=true
+// (scripts\compilar_apks_dev.ps1). Los AAB de Codemagic NO definen esta
+// variable, así que mantienen el applicationId original y siguen subiendo
+// a la misma ficha de Play Store.
+val esDev = System.getenv("RAPITAXI_DEV") == "true"
+
 android {
     namespace = "com.taxirapid.taxi_client"
     compileSdk = flutter.compileSdkVersion
@@ -43,6 +49,9 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // El manifest usa ${appLabel}. Para builds normales mantiene el nombre
+        // de siempre; el script DEV lo sustituye por "RapiTaxi Cliente (DEV)".
+        manifestPlaceholders["appLabel"] = "RapiTaxi"
     }
 
     signingConfigs {
@@ -58,6 +67,12 @@ android {
 
     buildTypes {
         release {
+            if (esDev) {
+                // Instalable junto a la versión de Play: com.taxirapid.taxi_client.dev
+                applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "RapiTaxi Cliente (DEV)"
+            }
+
             // Sin keystore.release definido se firma con debug, que es lo que
             // permite seguir con `flutter run --release` en desarrollo.
             signingConfig = if (tieneKeystore) {

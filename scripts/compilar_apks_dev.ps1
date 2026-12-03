@@ -1,0 +1,86 @@
+# Compila SOLO APKs de prueba (sideloading) para cliente y chofer.
+#
+# Objetivo: instalar ambas apps junto a las versiones de Play Store sin
+# desinstalarlas ni tocar la ficha de Play. Para eso:
+#   - RAPITAXI_DEV=true activa applicationIdSuffix ".dev" en build.gradle.kts.
+#   - El nombre visible pasa a "RapiTaxi Cliente (DEV)" / "RapiTaxi Chofer (DEV)".
+#   - Se usa la misma firma de release (android/app/keystore.properties).
+#
+# Restricciones:
+#   - NO genera AAB.
+#   - NO usa Google Play Console.
+#   - NO sube nada a Play.
+#
+# Uso:
+#   powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
+#
+# Requisitos: Flutter en PATH y las keystores ya configuradas en cada app.
+
+$ErrorActionPreference = 'Stop'
+
+$raiz = Split-Path -Parent $PSScriptRoot
+$static = Join-Path $raiz 'static'
+New-Item -ItemType Directory -Force -Path $static | Out-Null
+
+# Activa el sufijo .dev y los nombres "(DEV)" en Gradle/Manifest.
+$valorPrevio = $env:RAPITAXI_DEV
+$env:RAPITAXI_DEV = 'true'
+
+function Invoke-Flutter {
+    param([string[]]$Argumentos)
+
+    & flutter @Argumentos
+    if ($LASTEXITCODE -ne 0) {
+        throw ("flutter " + ($Argumentos -join ' ') + " fallo con codigo $LASTEXITCODE")
+    }
+}
+
+function Compilar-App {
+    param(
+        [string]$Carpeta,
+        [string]$NombreApk
+    )
+
+    $appDir = Join-Path $raiz ("frontend\" + $Carpeta)
+    $apkOrigen = Join-Path $appDir 'build\app\outputs\flutter-apk\app-arm64-v8a-release.apk'
+    $apkDestino = Join-Path $static $NombreApk
+
+    Write-Host ""
+    Write-Host ("=== " + $Carpeta + " ===") -ForegroundColor Cyan
+    Push-Location $appDir
+    try {
+        Invoke-Flutter @('clean')
+        Invoke-Flutter @('pub', 'get')
+        Invoke-Flutter @('build', 'apk', '--release', '--split-per-abi')
+    }
+    finally {
+        Pop-Location
+    }
+
+    if (-not (Test-Path $apkOrigen)) {
+        throw ("No se genero el APK esperado: " + $apkOrigen)
+    }
+    $tamano = (Get-Item $apkOrigen).Length
+    if ($tamano -lt 1MB) {
+        throw ("El APK parece incompleto (" + $tamano + " bytes): " + $apkOrigen)
+    }
+
+    Copy-Item -Path $apkOrigen -Destination $apkDestino -Force
+    Write-Host ("APK copiado -> " + $apkDestino) -ForegroundColor Green
+}
+
+Compilar-App -Carpeta 'taxi_client' -NombreApk 'RapiTaxi_Cliente_DEV_arm64.apk'
+Compilar-App -Carpeta 'taxi_driver' -NombreApk 'RapiTaxi_Chofer_DEV_arm64.apk'
+
+Write-Host ""
+Write-Host "Listo. APKs para instalar manualmente (NO se genero AAB ni se toco Play):" -ForegroundColor Yellow
+Get-ChildItem $static -Filter '*_DEV_arm64.apk' |
+    Select-Object Name, @{N = 'MB'; E = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime |
+    Format-Table -AutoSize
+
+# Restaura el entorno del proceso para no afectar builds posteriores.
+if ($null -eq $valorPrevio) {
+    Remove-Item Env:RAPITAXI_DEV -ErrorAction SilentlyContinue
+} else {
+    $env:RAPITAXI_DEV = $valorPrevio
+}

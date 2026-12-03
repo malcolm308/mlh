@@ -60,22 +60,17 @@ Estado actual: backend 9 tests, chofer 113 pasan + 1 omitido, pasajero 1 pasa.
 
 Las dos apps leen su configuracion de `--dart-define`, nunca de codigo fijo:
 
-| dart-define | Que es | Default local |
+| dart-define | Que es | Default |
 |---|---|---|
-| `API_BASE_URL` | Base de la API FastAPI | `http://localhost:8000` |
-| `MAP_STYLE_URL` | URL de estilo de mapa explicita (tiene prioridad) | vacio |
-| `MAPTILER_API_KEY` | Clave de MapTiler; si falta se usa Martin | vacio |
+| `API_BASE_URL` | Base de la API FastAPI | `https://rapitaxi-api-fws6.onrender.com` |
+| `MARTIN_URL` | Base del servidor de mapas Martin | `https://mlh-tdyg.onrender.com` |
+| `OTA_BASE_URL` | Base para el OTA (opcional) | el de la API |
 
-Sin `MAP_STYLE_URL` ni `MAPTILER_API_KEY`, las apps usan el estilo propio
-servido por Martin (`https://mlh-tdyg.onrender.com/style/taxi`). Asi el mapa
-funciona aunque la build se haga sin clave y no se queda en "Cargando mapa...".
-
-Para una build apuntando a produccion se pasan las URLs HTTPS de Render:
+El mapa ya **no** usa MapTiler ni `MAP_STYLE_URL`: `ApiConfig.mapStyleUrl`
+siempre apunta a `$MARTIN_URL/style/taxi`. Para desarrollo local:
 
 ```powershell
-flutter build apk --release `
-  --dart-define=API_BASE_URL=https://backend.onrender.com `
-  --dart-define=MAP_STYLE_URL=https://martin.onrender.com/style/taxi
+flutter run --dart-define=MARTIN_URL=http://10.0.2.2:8010
 ```
 
 En produccion los valores llegan por variables de entorno; no se escriben
@@ -148,7 +143,34 @@ o el envio falla, el endpoint responde `502` y borra el codigo generado.
 
 Las dos apps usan el motor MapLibre con teselas vectoriales servidas por Martin.
 El pasajero y el chofer comparten el mismo servidor de mapas y el mismo estilo
-(`tileserver/styles/taxi.json`).
+(`tileserver/styles/taxi.json`). El estilo es una adaptacion de **OpenFreeMap
+Liberty** al esquema OpenMapTiles de `cuba.mbtiles`: fondo crema, agua azul
+grisacea, calles blancas con borde gris, parques verdes, edificios planos y
+POIs con icono + nombre. Se elimino la capa `building-3d`, asi que el mapa es
+2D aunque la camara se incline en la navegacion.
+
+Puntos clave del estilo:
+
+- La fuente conserva la clave `openmaptiles` y declara `"url": "/cuba"` con
+  `"maxzoom": 16`; por encima de ese zoom MapLibre reutiliza (overzoom) el tile
+  16 en vez de pedir niveles que el MBTiles no tiene.
+- La fuente apunta a la TileJSON `/cuba` del propio Martin, no a
+  `/data/cuba.json` (esa ruta es la convencion de TileServer-GL).
+- Los POIs vienen en las capas propias de Liberty (`poi_r20`, `poi_r7`,
+  `poi_r1` y `poi_transit`), todas con `source-layer: "poi"`. `icon-image`
+  toma la clase del POI, `text-field` muestra el nombre y el halo blanco
+  (`text-halo-color: "#ffffff"`, `text-halo-width: 1.5`) hace legible el texto.
+  En `poi_transit` la clase `rail` se mapea al icono `railway`, porque el sprite
+  de OpenFreeMap no incluye `rail`.
+- Los iconos viven en `static/sprites/ofm/` (`ofm.json` + `ofm.png` y `@2x`),
+  el sprite oficial de OpenFreeMap, servido por el backend en
+  `/static/sprites/ofm`. Martin solo sirve teselas, estilos y fuentes, no el
+  sprite.
+- Se elimino la capa raster `natural_earth` del estilo original: solo se ve por
+  debajo de z7, depende de un servidor externo y las apps trabajan a partir de
+  z10.
+- Se conserva la capa `nombres-carretera` (renombrada desde `highway-name-major`
+  para no duplicar etiquetas) porque las apps insertan la ruta debajo de ella.
 
 Para levantar Martin en local, desde la raiz del repo:
 
@@ -161,8 +183,21 @@ Para levantar Martin en local, desde la raiz del repo:
 ```
 
 El cliente y el chofer piden el estilo en `/style/taxi`. En la version de
-produccion se serves el mismo estilo desde un contenedor en Render, alimentado
+produccion se sirve el mismo estilo desde un contenedor en Render, alimentado
 con una MBTiles publicada como asset de release de GitHub.
+
+> **Martin no usa `/data/...`.** La TileJSON de Martin esta en `/cuba`
+> (`https://mlh-tdyg.onrender.com/cuba`); `/data/cuba.json` es la convencion de
+> TileServer-GL y en Martin devuelve 404. Por eso el estilo declara
+> `"url": "/cuba"` (relativa al host que sirve el estilo), que funciona igual
+> en local y en Render.
+>
+> **Overzoom en TileServer-GL.** Si en algun momento se cambia Martin por
+> TileServer-GL, hay que activar `"sparse": true` en la fuente (o en
+> `options.sparse`, o en la metadata del MBTiles). En vector tiles el valor por
+> defecto es `false`, que responde `204` al pedir zooms fuera del maxzoom; con
+> `true` responde `404` y el cliente hace overzoom con el tile padre. Martin no
+> necesita esta opcion: ya devuelve el tile 16 para zooms mayores.
 
 Puntos importantes de la migracion del pasajero (de raster a vectorial):
 - El mapa se dibuja con fuentes GeoJSON y capas del estilo
@@ -367,26 +402,38 @@ instalado esta en el rango 3xxx o cuando la app manda `abi=armeabi-v7a`
 
 ### Compilar
 
-**Siempre con la clave de MapTiler.** La clave se inyecta en tiempo de
-compilacion (`String.fromEnvironment`), asi que si se omite la app cae al
-estilo propio de Martin y el mapa cambia. El script hace las dos apps y copia
-los 4 APK a `static/`:
+**Sin claves de mapas.** El estilo se sirve desde Martin y las teselas salen de
+`cuba.mbtiles`; no hay `MAPTILER_API_KEY` que inyectar. El script hace las dos
+apps y copia los 4 APK a `static/`:
 
 ```powershell
 cd E:\Taxi_Rapid
-$env:MAPTILER_API_KEY = '<TU_CLAVE>'   # no se versiona
 powershell -ExecutionPolicy Bypass -File scripts\compilar_apks.ps1
 # o a mano, para una sola app:
 cd E:\Taxi_Rapid\frontend\taxi_client   # o taxi_driver
-flutter build apk --release --split-per-abi --no-pub `
-  --dart-define=MAPTILER_API_KEY=$env:MAPTILER_API_KEY
+flutter build apk --release --split-per-abi --no-pub
 # -> build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 ```
 
-Un `libapp.so` compilado sin la clave tambien viaja dentro del parche: si se
-publica un parche desde un build sin clave, los telefonos que lo reciban
-pierden el mapa de MapTiler. Por eso los parches se generan **desde el APK ya
-compilado con clave**.
+Esos APK son los de distribucion normal (`com.taxirapid.taxi_client` y
+`com.taxirapid.driver`). Para probar en un telefono **sin desinstalar la
+version de Play**, usa el script DEV:
+
+```powershell
+cd E:\Taxi_Rapid
+powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
+```
+
+El script DEV define `RAPITAXI_DEV=true`, asi que Gradle aplica
+`applicationIdSuffix = ".dev"` y el nombre visible pasa a
+`RapiTaxi Cliente (DEV)` / `RapiTaxi Chofer (DEV)`. Los APK quedan en:
+
+- `static/RapiTaxi_Cliente_DEV_arm64.apk`
+- `static/RapiTaxi_Chofer_DEV_arm64.apk`
+
+No genera AAB, no toca Play Console y usa la misma keystore de release. Los
+AAB de Codemagic no definen `RAPITAXI_DEV`, por lo que siguen con el paquete
+original de Play.
 
 Ojo: `--split-per-abi` desplaza el `versionCode` por ABI: `armeabi-v7a`
 suma 1000 y `arm64-v8a` suma 2000, y encima va el build number. El `arm64-v8a`
@@ -448,8 +495,8 @@ constantes `appDownloadUrl`/`appDownloadUrl32` y
 
 ### Publicar un parche ligero (mismo APK, sin reinstalar)
 
-El parche se genera **con el mismo Flutter** y desde el APK ya compilado (y
-compilado **con la clave de MapTiler**) de la version nueva. Hay que generar
+El parche se genera **con el mismo Flutter** y desde el APK ya compilado de la
+version nueva. Hay que generar
 **uno por cada APK base y ABI** que se quiera poder parchear: las **tres
 versiones anteriores** (para 1.0.27: `4027/3027` de 1.0.26, `4026/3026` de
 1.0.25 y `4025/3025` de 1.0.24), porque `_MAX_PATCH_DISTANCE = 3`.
