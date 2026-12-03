@@ -164,8 +164,9 @@ Puntos clave del estilo:
   de OpenFreeMap no incluye `rail`.
 - Los iconos viven en `static/sprites/ofm/` (`ofm.json` + `ofm.png` y `@2x`),
   el sprite oficial de OpenFreeMap, servido por el backend en
-  `/static/sprites/ofm`. Martin solo sirve teselas, estilos y fuentes, no el
-  sprite.
+  `/static/sprites/ofm/`. El estilo usa como base
+  `/static/sprites/ofm/ofm`, porque MapLibre añade `.json`/`.png` a esa base.
+  Martin solo sirve teselas, estilos y fuentes, no el sprite.
 - Se elimino la capa raster `natural_earth` del estilo original: solo se ve por
   debajo de z7, depende de un servidor externo y las apps trabajan a partir de
   z10.

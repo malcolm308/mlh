@@ -8,7 +8,7 @@
       "attribution": "<a href=\"https://www.openmaptiles.org/\">&copy; OpenMapTiles</a> <a href=\"https://www.openstreetmap.org/copyright\">&copy; OpenStreetMap</a>"
     }
   },
-  "sprite": "https://rapitaxi-api-fws6.onrender.com/static/sprites/ofm",
+  "sprite": "https://rapitaxi-api-fws6.onrender.com/static/sprites/ofm/ofm",
   "glyphs": "/fonts/{fontstack}/{range}.pbf",
   "layers": [
     {

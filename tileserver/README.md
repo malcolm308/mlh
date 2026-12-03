@@ -167,8 +167,10 @@ Detalles que_costaron_tiempo:
   volumenes.
 * **Si hay `sprite`.** Se autoaloja el sprite oficial de OpenFreeMap en
   `static/sprites/ofm/` (`ofm.json`, `ofm.png`, `ofm@2x.json`, `ofm@2x.png`),
-  servido por el backend en `/static/sprites/ofm`. Martin no sirve sprites, por
-  eso la URL es absoluta al backend.
+  servido por el backend en `/static/sprites/ofm/`. En el estilo la base es
+  `.../static/sprites/ofm/ofm` (no `.../ofm`), porque MapLibre le añade
+  `.json`/`.png` al nombre base. Martin no sirve sprites, por eso la URL es
+  absoluta al backend.
 * **Capas de POI de Liberty.** `poi_r20`, `poi_r7`, `poi_r1` y `poi_transit`
   usan `source-layer: "poi"`, `icon-image` con la clase del POI y `text-field`
   con el nombre. A todas se les refuerza el halo blanco:
