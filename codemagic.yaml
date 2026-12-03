@@ -140,11 +140,37 @@ definitions:
 
 workflows:
   # ---------------------------------------------------------------------------
-  # RapiTaxi PASAJERO
+  # RapiTaxi PASAJERO - ANDROID (solo AAB)
   # Paquete Android: com.taxirapid.taxi_client
+  # Genera únicamente el App Bundle firmado para Google Play.
   # ---------------------------------------------------------------------------
-  cliente:
-    name: RapiTaxi Cliente - AAB + IPA
+  cliente_android:
+    name: RapiTaxi Cliente - Android
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      groups:
+        - rapitaxi_config          # MAPTILER_API_KEY
+        - rapitaxi_cliente_android # keystore + contraseñas del cliente
+      vars:
+        APP_VERSION_NAME: 1.0.42   # cambiar en cada release
+        APP_VERSION_CODE: 6047     # DEBE ser mayor que 6046 (último en Play)
+    working_directory: frontend/taxi_client
+    scripts:
+      - *android_signing
+      - *build_aab
+    artifacts:
+      - build/**/outputs/bundle/release/*.aab
+
+  # ---------------------------------------------------------------------------
+  # RapiTaxi PASAJERO - iOS (solo IPA)
+  # Bundle ID: com.taxirapid.taxi_client
+  # Genera únicamente el IPA firmado con App Store Connect API Key.
+  # No incluye firma ni build de Android.
+  # ---------------------------------------------------------------------------
+  cliente_ios:
+    name: RapiTaxi Cliente - iOS
     max_build_duration: 120
     instance_type: mac_mini_m2
     environment:
@@ -153,22 +179,18 @@ workflows:
       cocoapods: default
       groups:
         - rapitaxi_config          # MAPTILER_API_KEY
-        - rapitaxi_cliente_android # keystore + contraseñas del cliente
         - rapitaxi_ios             # App Store Connect API Key
       vars:
         APP_VERSION_NAME: 1.0.42   # cambiar en cada release
-        APP_VERSION_CODE: 6047     # DEBE ser mayor que 6046 (último en Play)
+        APP_VERSION_CODE: 6047
         IOS_BUNDLE_ID: com.taxirapid.taxi_client
         IOS_SCHEME: Runner
     working_directory: frontend/taxi_client
     scripts:
-      - *android_signing
       - *ios_prepare
       - *ios_signing
-      - *build_aab
       - *build_ipa
     artifacts:
-      - build/**/outputs/bundle/release/*.aab
       - build/ios/ipa/*.ipa
 
   # ---------------------------------------------------------------------------
