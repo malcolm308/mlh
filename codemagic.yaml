@@ -1,0 +1,236 @@
+# =============================================================================
+# Codemagic - RapiTaxi (Cliente + Chofer)
+# =============================================================================
+# Un solo archivo para las dos apps Flutter del repositorio:
+#   - Cliente: frontend/taxi_client  (com.taxirapid.taxi_client)
+#   - Chofer:  frontend/taxi_driver  (com.taxirapid.driver)  <-- paquete NUEVO
+#
+# Cada workflow compila:
+#   - Android: AAB firmado con upload-keystore.jks
+#   - iOS:     IPA firmado con App Store Connect API Key
+#
+# Las contraseñas y claves NO están aquí: se leen de grupos de variables
+# secretas configurados en la interfaz de Codemagic. Ver la sección final.
+# =============================================================================
+
+definitions:
+  scripts:
+    # -------------------------------------------------------------------------
+    # Android: materializar la keystore y key.properties en tiempo de ejecución.
+    # Gradle busca android/key.properties (primero de la lista en build.gradle.kts).
+    # storeFile se resuelve desde android/app, donde se escribe el .jks.
+    # Variables del grupo ANDROID de cada app:
+    #   ANDROID_KEYSTORE_BASE64  (contenido del .jks en base64)
+    #   ANDROID_STORE_PASSWORD
+    #   ANDROID_KEY_ALIAS
+    #   ANDROID_KEY_PASSWORD
+    # -------------------------------------------------------------------------
+    - &android_signing
+      name: Preparar firma de Android
+      script: |
+        set -e
+        mkdir -p android/app
+
+        # No imprimir nunca el contenido de estas variables.
+        printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -D > android/app/upload-keystore.jks
+        test -s android/app/upload-keystore.jks || { echo "ERROR: keystore vacía"; exit 1; }
+
+        # Gradle: rootProject.file("key.properties") -> android/key.properties
+        cat > android/key.properties <<EOF
+        storePassword=$ANDROID_STORE_PASSWORD
+        keyPassword=$ANDROID_KEY_PASSWORD
+        keyAlias=$ANDROID_KEY_ALIAS
+        storeFile=upload-keystore.jks
+        EOF
+
+        echo "Android listo: alias=$ANDROID_KEY_ALIAS"
+
+    # -------------------------------------------------------------------------
+    # iOS (parte 1): crear la carpeta ios/ si el proyecto aún no la tiene y
+    # fijar el PRODUCT_BUNDLE_IDENTIFIER al valor del workflow.
+    # IOS_BUNDLE_ID es una variable NO secreta definida más abajo.
+    # -------------------------------------------------------------------------
+    - &ios_prepare
+      name: Preparar proyecto iOS y bundle id
+      script: |
+        set -e
+        if [ ! -d ios ]; then
+          flutter create --platforms=ios .
+        fi
+
+        # El bundle id debe coincidir con el registrado en App Store Connect.
+        sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $IOS_BUNDLE_ID;/g" \
+          ios/Runner.xcodeproj/project.pbxproj
+
+        # ExportOptions para distribución App Store.
+        cat > ios/export_options.plist <<EOF
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>method</key>
+          <string>app-store</string>
+          <key>teamID</key>
+          <string>$APP_STORE_CONNECT_TEAM_ID</string>
+          <key>uploadSymbols</key>
+          <true/>
+        </dict>
+        </plist>
+        EOF
+
+        echo "iOS listo: bundle id=$IOS_BUNDLE_ID"
+
+    # -------------------------------------------------------------------------
+    # iOS (parte 2): App Store Connect API Key.
+    # En Codemagic, crear estas variables SECRETAS en el grupo rapitaxi_ios:
+    #   APP_STORE_CONNECT_ISSUER_ID       -> issuer id del equipo
+    #   APP_STORE_CONNECT_KEY_IDENTIFIER  -> key id de la clave .p8
+    #   APP_STORE_CONNECT_PRIVATE_KEY     -> contenido del .p8 en base64
+    #   APP_STORE_CONNECT_TEAM_ID         -> team id del equipo
+    # Se acepta también el .p8 en texto plano (con BEGIN PRIVATE KEY).
+    # -------------------------------------------------------------------------
+    - &ios_signing
+      name: Configurar firma iOS (App Store Connect API Key)
+      script: |
+        set -e
+        mkdir -p "$HOME/.appstoreconnect/private_keys"
+        CLAVE="$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_IDENTIFIER}.p8"
+
+        if printf '%s' "$APP_STORE_CONNECT_PRIVATE_KEY" | grep -q -- "BEGIN PRIVATE KEY"; then
+          printf '%s\n' "$APP_STORE_CONNECT_PRIVATE_KEY" > "$CLAVE"
+        else
+          printf '%s' "$APP_STORE_CONNECT_PRIVATE_KEY" | base64 -D > "$CLAVE"
+        fi
+        chmod 600 "$CLAVE"
+
+        # Codemagic CLI: llavero + certificados + perfiles automáticos.
+        keychain initialize
+        app-store-connect fetch-signing-files "$IOS_BUNDLE_ID" --type IOS_APP_STORE --create
+        keychain add-certificates
+        xcode-project use-profiles
+
+    # -------------------------------------------------------------------------
+    # Android AAB. PLAY_STORE_BUILD=true apaga el OTA propio (obligatorio en
+    # Google Play). MAPTILER_API_KEY se inyecta al compilar.
+    # APP_VERSION_NAME / APP_VERSION_CODE se incrementan en cada release.
+    # -------------------------------------------------------------------------
+    - &build_aab
+      name: Compilar AAB firmado
+      script: |
+        set -e
+        flutter build appbundle --release --no-pub \
+          --build-name "$APP_VERSION_NAME" \
+          --build-number "$APP_VERSION_CODE" \
+          --dart-define="MAPTILER_API_KEY=$MAPTILER_API_KEY" \
+          --dart-define=PLAY_STORE_BUILD=true
+
+    # -------------------------------------------------------------------------
+    # IPA con el mismo versionName/versionCode y el mismo dart-define.
+    # -------------------------------------------------------------------------
+    - &build_ipa
+      name: Compilar IPA firmado
+      script: |
+        set -e
+        flutter build ipa --release --no-pub \
+          --build-name "$APP_VERSION_NAME" \
+          --build-number "$APP_VERSION_CODE" \
+          --export-options-plist=ios/export_options.plist \
+          --dart-define="MAPTILER_API_KEY=$MAPTILER_API_KEY" \
+          --dart-define=PLAY_STORE_BUILD=true
+
+workflows:
+  # ---------------------------------------------------------------------------
+  # RapiTaxi PASAJERO
+  # Paquete Android: com.taxirapid.taxi_client
+  # ---------------------------------------------------------------------------
+  cliente:
+    name: RapiTaxi Cliente - AAB + IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      groups:
+        - rapitaxi_config          # MAPTILER_API_KEY
+        - rapitaxi_cliente_android # keystore + contraseñas del cliente
+        - rapitaxi_ios             # App Store Connect API Key
+      vars:
+        APP_VERSION_NAME: 1.0.42   # cambiar en cada release
+        APP_VERSION_CODE: 6047     # DEBE ser mayor que 6046 (último en Play)
+        IOS_BUNDLE_ID: com.taxirapid.taxi_client
+        IOS_SCHEME: Runner
+    working_directory: frontend/taxi_client
+    scripts:
+      - *android_signing
+      - *ios_prepare
+      - *ios_signing
+      - *build_aab
+      - *build_ipa
+    artifacts:
+      - build/**/outputs/bundle/release/*.aab
+      - build/ios/ipa/*.ipa
+
+  # ---------------------------------------------------------------------------
+  # RapiTaxi CHOFER
+  # Paquete Android: com.taxirapid.driver  <-- NUEVO. NO usar
+  # com.taxirapid.taxi_driver (paquete viejo, clave perdida).
+  # El namespace del código sigue siendo com.taxirapid.taxi_driver.
+  # ---------------------------------------------------------------------------
+  chofer:
+    name: RapiTaxi Chofer - AAB + IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      groups:
+        - rapitaxi_config          # MAPTILER_API_KEY
+        - rapitaxi_chofer_android  # keystore + contraseñas del chofer
+        - rapitaxi_ios             # App Store Connect API Key
+      vars:
+        APP_VERSION_NAME: 1.0.52   # cambiar en cada release
+        APP_VERSION_CODE: 6063     # DEBE ser mayor que 6062 (ya subido)
+        IOS_BUNDLE_ID: com.taxirapid.driver
+        IOS_SCHEME: Runner
+    working_directory: frontend/taxi_driver
+    scripts:
+      - *android_signing
+      - *ios_prepare
+      - *ios_signing
+      - *build_aab
+      - *build_ipa
+    artifacts:
+      - build/**/outputs/bundle/release/*.aab
+      - build/ios/ipa/*.ipa
+
+# =============================================================================
+# VARIABLES A CREAR EN CODEMAGIC (Environment variables / Variable groups)
+# =============================================================================
+# Grupo: rapitaxi_config
+#   MAPTILER_API_KEY                  (secreta) clave de MapTiler
+#
+# Grupo: rapitaxi_cliente_android  (valores del AAB del pasajero)
+#   ANDROID_KEYSTORE_BASE64           (secreta) base64 de
+#                                     frontend/taxi_client/android/app/upload-keystore.jks
+#   ANDROID_STORE_PASSWORD            (secreta)
+#   ANDROID_KEY_ALIAS                 (secreta) rapitaxi-client-upload
+#   ANDROID_KEY_PASSWORD              (secreta)
+#
+# Grupo: rapitaxi_chofer_android   (valores del AAB del chofer)
+#   ANDROID_KEYSTORE_BASE64           (secreta) base64 de
+#                                     frontend/taxi_driver/android/app/upload-keystore.jks
+#   ANDROID_STORE_PASSWORD            (secreta)
+#   ANDROID_KEY_ALIAS                 (secreta) rapitaxi-driver-upload
+#   ANDROID_KEY_PASSWORD              (secreta)
+#
+# Grupo: rapitaxi_ios              (compartido por ambos workflows)
+#   APP_STORE_CONNECT_ISSUER_ID       (secreta) Issuer ID del equipo en App Store Connect
+#   APP_STORE_CONNECT_KEY_IDENTIFIER  (secreta) Key ID de la API Key (.p8)
+#   APP_STORE_CONNECT_PRIVATE_KEY     (secreta) contenido de la clave .p8 (texto o base64)
+#   APP_STORE_CONNECT_TEAM_ID         (secreta) Team ID de Apple Developer
+#
+# No secretas (ya definidas en environment.vars de cada workflow):
+#   APP_VERSION_NAME, APP_VERSION_CODE, IOS_BUNDLE_ID, IOS_SCHEME
+# =============================================================================
