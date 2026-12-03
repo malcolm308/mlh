@@ -32,6 +32,7 @@ def main() -> None:
     estilo = json.loads(ORIGEN.read_text(encoding="utf-8"))
 
     estilo["sources"]["openmaptiles"]["url"] = f"{MARTIN}/cuba"
+    estilo["sources"]["openmaptiles"]["maxzoom"] = 16
     estilo["glyphs"] = f"{MARTIN}/fonts/{{fontstack}}/{{range}}.pbf"
 
     sprite = estilo.get("sprite")
