@@ -318,6 +318,11 @@ class _ClientMapViewState extends State<ClientMapView> {
 
   bool _estiloListo = false;
 
+  /// Estilo resuelto para el mapa: la URL por defecto o el JSON plano sin
+  /// edificios en 3D. Se llena en `_cargarEstiloMapa` y alimenta el primer
+  /// frame del mapa.
+  String? _estiloMapa;
+
   /// Reintentos de carga del mapa.
   ///
   /// Render duerme el servidor de tiles cuando no hay trafico y el primer
@@ -329,6 +334,21 @@ class _ClientMapViewState extends State<ClientMapView> {
 
   static const int _maxIntentosMapa = 4;
   static const Duration _esperaMapa = Duration(seconds: 25);
+
+  /// Carga el estilo una sola vez: con API Key de MapTiler descarga el JSON
+  /// Streets-V2 y le quita la capa de edificios en 3D; sin key devuelve la URL
+  /// por defecto. Si el estilo viene en JSON se recarga el mapa con esa clave
+  /// para que MapLibre lo monte en vez del que llega por URL.
+  Future<void> _cargarEstiloMapa() async {
+    final estilo = await ApiConfig.resolverEstiloMapa();
+    if (!mounted) return;
+    final esUrl =
+        estilo.startsWith('http://') || estilo.startsWith('https://');
+    setState(() {
+      _estiloMapa = estilo;
+      if (!esUrl) _intentoMapa++;
+    });
+  }
 
   void _programarReintentoMapa() {
     _temporizadorMapa?.cancel();
@@ -353,6 +373,7 @@ class _ClientMapViewState extends State<ClientMapView> {
     super.initState();
     widget.controller._ctl = null;
     _programarReintentoMapa();
+    unawaited(_cargarEstiloMapa());
   }
 
   @override
@@ -657,7 +678,7 @@ class _ClientMapViewState extends State<ClientMapView> {
     final intento = _intentoMapa;
     final mapa = mlib.MapLibreMap(
       key: ValueKey<int>(intento),
-      styleString: ApiConfig.mapStyleUrl,
+      styleString: _estiloMapa ?? ApiConfig.mapStyleUrl,
       initialCameraPosition: mlib.CameraPosition(
         target: ClientMapController._ml(widget.initialCenter),
         zoom: widget.initialZoom,

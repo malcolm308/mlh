@@ -30,6 +30,14 @@ New-Item -ItemType Directory -Force -Path $static | Out-Null
 $valorPrevio = $env:RAPITAXI_DEV
 $env:RAPITAXI_DEV = 'true'
 
+# API Key de MapTiler. Se pasa por --dart-define para que el widget MapLibre
+# use un estilo de MapTiler (basic-v2 o streets-v2) en lugar del estilo propio.
+if (-not [string]::IsNullOrWhiteSpace($env:MAPTILER_API_KEY)) {
+    $dartDefineMAPTILER = '--dart-define=MAPTILER_API_KEY=' + $env:MAPTILER_API_KEY
+} else {
+    $dartDefineMAPTILER = ''
+}
+
 # Mientras el Martin de produccion no se actualice, los APKs DEV cargan la
 # copia publica del estilo que sirve el backend (se regenera con
 # scripts\exportar_estilo_publico.py). Se puede sobreescribir con MAP_STYLE_URL.
@@ -63,7 +71,10 @@ function Compilar-App {
         Invoke-Flutter @('clean')
         Invoke-Flutter @('pub', 'get')
 
-        $argumentosBuild = @('build', 'apk', '--release', '--split-per-abi')
+        $argumentosBuild = @('build', 'apk', '--release', '--split-per-abi', '--tree-shake-icons')
+        if (-not [string]::IsNullOrWhiteSpace($dartDefineMAPTILER)) {
+            $argumentosBuild += $dartDefineMAPTILER
+        }
         if (-not [string]::IsNullOrWhiteSpace($env:MAP_STYLE_URL)) {
             $argumentosBuild += ('--dart-define=MAP_STYLE_URL=' + $env:MAP_STYLE_URL)
         }

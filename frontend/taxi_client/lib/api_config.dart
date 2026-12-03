@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
 /// Canal oficial de WhatsApp de RapiTaxi.
@@ -66,15 +69,52 @@ class ApiConfig {
   static const String mapStyleUrlOverride =
       String.fromEnvironment('MAP_STYLE_URL');
 
+  /// API Key de MapTiler. Cuando se provee, el estilo usa Streets-V2 de MapTiler
+  /// (overzoom nativo hasta zoom 20+, con POIs y halos incluidos).
+  ///   `--dart-define=MAPTILER_API_KEY=tu_api_key_aqui`
+  static const String mapTilerApiKey = String.fromEnvironment('MAPTILER_API_KEY');
+
   /// URL del estilo del mapa.
   ///
   /// Por defecto es el estilo propio servido por Martin desde
   /// `tileserver/styles/taxi.json`, construido sobre `cuba.mbtiles`. No
   /// depende de MapTiler ni de claves.
   /// Desarrollo local: `--dart-define=MARTIN_URL=http://10.0.2.2:8010`.
-  static String get mapStyleUrl => mapStyleUrlOverride.isNotEmpty
-      ? mapStyleUrlOverride
-      : '$martinUrl/style/taxi';
+  ///
+  /// Si está definido [mapTilerApiKey], usa el estilo Streets-V2 de MapTiler:
+  ///   `https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey`
+  static String get mapStyleUrl => mapTilerApiKey.isNotEmpty
+      ? 'https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey'
+      : (mapStyleUrlOverride.isNotEmpty
+          ? mapStyleUrlOverride
+          : '$martinUrl/style/taxi');
+
+  /// URL del estilo Streets-V2 de MapTiler, con la API Key ya interpolada.
+  static const String mapTilerStyleUrl =
+      'https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey';
+
+  /// Devuelve el estilo listo para pasar a MapLibre como `styleString`:
+  ///
+  /// - Sin API Key devuelve la URL por defecto (estilo servido por el backend).
+  /// - Con API Key descarga el JSON del estilo Streets-V2 y le quita la capa
+  ///   de edificios en 3D (`Building 3D`, `fill-extrusion`): el mapa debe verse
+  ///   plano, sin escenas en 3D. Se devuelve como JSON crudo porque MapLibre
+  ///   acepta el estilo como string (URL, asset, archivo o JSON).
+  static Future<String> resolverEstiloMapa() async {
+    if (mapTilerApiKey.isEmpty) return mapStyleUrl;
+    try {
+      final respuesta = await http.get(Uri.parse(mapTilerStyleUrl));
+      if (respuesta.statusCode != 200) return mapStyleUrl;
+      final estilo = jsonDecode(respuesta.body) as Map<String, dynamic>;
+      final capas = (estilo['layers'] as List? ?? const <dynamic>[])
+          .where((capa) => (capa as Map)['type'] != 'fill-extrusion')
+          .toList();
+      estilo['layers'] = capas;
+      return jsonEncode(estilo);
+    } catch (_) {
+      return mapStyleUrl;
+    }
+  }
 
   // ---------------- Endpoints del backend ----------------
 
