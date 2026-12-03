@@ -30,6 +30,13 @@ New-Item -ItemType Directory -Force -Path $static | Out-Null
 $valorPrevio = $env:RAPITAXI_DEV
 $env:RAPITAXI_DEV = 'true'
 
+# Mientras el Martin de produccion no se actualice, los APKs DEV cargan la
+# copia publica del estilo que sirve el backend (se regenera con
+# scripts\exportar_estilo_publico.py). Se puede sobreescribir con MAP_STYLE_URL.
+if ([string]::IsNullOrWhiteSpace($env:MAP_STYLE_URL)) {
+    $env:MAP_STYLE_URL = 'https://rapitaxi-api-fws6.onrender.com/static/styles/taxi.json'
+}
+
 function Invoke-Flutter {
     param([string[]]$Argumentos)
 
