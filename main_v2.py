@@ -65,6 +65,7 @@ import re
 import sys
 import time
 import json
+import base64
 from collections import defaultdict, deque
 
 import httpx
@@ -195,9 +196,62 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # FastAPI intente convertir `lat` a float. No toca peticiones bien formadas.
 app.middleware("http")(compat_query_middleware)
 
-# ---- Rate limiting simple por IP (~100 req/min por defecto) ----
-_RATE_LIMIT_PER_MINUTE = max(0, int(os.getenv("RATE_LIMIT_PER_MINUTE", "100") or "100"))
+# ---- Rate limiting simple ----
+# Por defecto 300 req/min. La app hace polling legitimo (ofertas/trip/ubicacion)
+# cada ~4s y con foreground+background puede superar 100/min fácilmente.
+# Se usa clave por usuario autenticado cuando hay JWT (evita falsos 429 por NAT),
+# y límites más estrictos para endpoints sensibles de auth.
+_RATE_LIMIT_PER_MINUTE = max(0, int(os.getenv("RATE_LIMIT_PER_MINUTE", "300") or "300"))
+_RATE_LIMIT_AUTH_PER_MINUTE = max(0, int(os.getenv("RATE_LIMIT_AUTH_PER_MINUTE", "60") or "60"))
+_RATE_LIMIT_POLL_PER_MINUTE = max(0, int(os.getenv("RATE_LIMIT_POLL_PER_MINUTE", "600") or "600"))
 _rate_limit_hits: dict[str, deque[float]] = defaultdict(deque)
+
+_AUTH_PATH_PREFIXES = (
+    "/auth", "/login", "/password", "/reset", "/refresh", "/register",
+    "/driver/login", "/client/login", "/admin/login",
+)
+_POLL_PATH_HINTS = (
+    "/trips/requested-nearby",
+    "/trips/driver/",
+    "/trips/client/",
+    "/trips/",
+    "/billetera/",
+    "/users/",
+    "/admin/promos/",
+)
+
+
+def _rate_limit_bucket(request: Request, ip: str) -> tuple[str, int]:
+    path = (request.url.path or "").lower()
+    auth = (request.headers.get("authorization") or "").strip()
+    user_key = None
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        parts = token.split(".")
+        if len(parts) >= 2:
+            try:
+                payload_b = parts[1] + "=" * (-len(parts[1]) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(payload_b.encode("utf-8")).decode("utf-8"))
+                if isinstance(payload, dict):
+                    uid = payload.get("sub") or payload.get("user_id") or payload.get("id") or payload.get("driver_id") or payload.get("client_id")
+                    role = payload.get("role") or payload.get("type") or payload.get("app") or ""
+                    if uid:
+                        user_key = f"u:{role}:{uid}" if role else f"u:{uid}"
+            except Exception:
+                user_key = None
+
+    is_auth_path = any(path == p or path.startswith(p) for p in _AUTH_PATH_PREFIXES)
+    is_poll_path = request.method.upper() == "GET" and any(h in path for h in _POLL_PATH_HINTS)
+
+    if is_auth_path:
+        # Sensible: límite estricto por IP (no confiar solo en token).
+        return f"auth:{ip}", _RATE_LIMIT_AUTH_PER_MINUTE
+    if is_poll_path:
+        limit = _RATE_LIMIT_POLL_PER_MINUTE
+    else:
+        limit = _RATE_LIMIT_PER_MINUTE
+    key = user_key or f"ip:{ip}"
+    return key, limit
 
 
 @app.middleware("http")
@@ -206,13 +260,16 @@ async def rate_limit_middleware(request: Request, call_next):
         return await call_next(request)
     forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
     ip = forwarded or (request.client.host if request.client else "unknown")
+    key, limit = _rate_limit_bucket(request, ip)
+    if limit <= 0:
+        return await call_next(request)
     ahora = time.monotonic()
     ventana = 60.0
     limite_ventana = ahora - ventana
-    cola = _rate_limit_hits[ip]
+    cola = _rate_limit_hits[key]
     while cola and cola[0] < limite_ventana:
         cola.popleft()
-    if len(cola) >= _RATE_LIMIT_PER_MINUTE:
+    if len(cola) >= limit:
         return StarletteJSONResponse(
             status_code=429,
             content={"detail": "Demasiadas solicitudes. Intente más tarde."},
