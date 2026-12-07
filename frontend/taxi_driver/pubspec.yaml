@@ -112,7 +112,9 @@ flutter:
   # siluetas de un solo color preparadas para eso.
   assets:
     - assets/icons/chevron.png
+    - assets/icons/rayo_3d.png
     - assets/images/login_bg.png
+    - assets/estilo/
 
   fonts:
     - family: Inter

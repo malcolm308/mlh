@@ -19,8 +19,16 @@ import '../services/osrm_service.dart';
 import '../services/token_store.dart';
 import '../services/update_service.dart';
 import '../utils/hora_cuba.dart';
+import '../notifications/notification_store.dart';
+import '../notifications/notifications_screen.dart';
 import '../theme/app_theme.dart';
 import '../widgets/client_map_view.dart';
+import '../widgets/location_picker/confirm_sheet.dart';
+import '../widgets/location_picker/locate_fab.dart';
+import '../widgets/location_picker/map_background.dart';
+import '../widgets/location_picker/picker_top_bar.dart';
+import '../widgets/location_picker/position_marker.dart';
+import '../widgets/location_picker/suggestions_dropdown.dart';
 import '../widgets/menu_lateral_cliente.dart';
 import '../widgets/ui/glass_sheet.dart';
 import '../widgets/ui/pill_button.dart';
@@ -63,7 +71,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
   final ClientMapController _mapController = ClientMapController();
 
   /// Permite disparar el pulso del rayo flotante cuando el mapa se detiene.
-  final GlobalKey<_RayoFlotanteState> _rayoKey = GlobalKey<_RayoFlotanteState>();
+  final GlobalKey<PositionMarkerState> _rayoKey =
+      GlobalKey<PositionMarkerState>();
 
   /// Clave del Scaffold para abrir el menu desde el boton flotante.
   ///
@@ -125,9 +134,26 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
   // ninguna ruta.
   bool _pickupConfirmado = false;
 
+  /// Destino ya elegido que se conserva al pulsar "Editar" en el recap.
+  ///
+  /// El flujo normal limpia el destino al volver a la recogida; estos dos
+  /// campos son solo el puente para que al reconfirmar la recogida el pasajero
+  /// recupere lo que ya habia escrito/elegido como destino.
+  LatLng? _destinoRecordado;
+  String? _destinoAddrRecordado;
+
   /// Centro geocodificado y su dirección. `null` mientras no hay respuesta.
   LatLng? _centroMapa;
   String? _centroAddr;
+
+  /// Punto cuyo nombre se mostró tal cual y que NO debe reemplazarse por la
+  /// geocodificación inversa.
+  ///
+  /// Se fija cuando el pasajero elige un lugar (resultado del buscador, o un
+  /// POI reconocido bajo el rayo). Si luego se geocodificara el centro, "Hotel
+  /// Nacional" pasaría a ser "Calle 23" y el pasajero perdería el lugar que
+  /// acababa de elegir. Se limpia en cuanto el mapa se mueve a otro punto.
+  LatLng? _poiFijado;
 
   /// La geocodificación inversa del centro está en vuelo.
   bool _buscandoCentro = false;
@@ -199,10 +225,13 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
 
       // Flujo por centro del mapa
       _pickupConfirmado = false;
+      _destinoRecordado = null;
+      _destinoAddrRecordado = null;
       _centroMapa = null;
       _centroAddr = null;
       _centroError = null;
       _buscandoCentro = false;
+      _poiFijado = null;
 
       // Vehículo
       _vehicleType = '';
@@ -239,6 +268,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _suggestions = const [];
     });
     _centroTimer?.cancel();
+    _cerrarOverlaySugerencias();
     // Vuelta al paso 1: el rayo vuelve a apuntar a lo que haya en el centro.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_geocodificarCentro());
@@ -267,12 +297,11 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     _pickup = _myLoc;
     _promoBalance = widget.profile.saldoPromocional;
     _promoActive = widget.profile.campanaPromocionalActiva;
-    _searchFocus.addListener(() {
-      if (!_searchFocus.hasFocus) _cerrarOverlaySugerencias();
-    });
+    _searchFocus.addListener(_onSearchFocusChanged);
     _resolveDefaultAddress();
     _initGps();
     _loadTarifas();
+    unawaited(_refreshUnreadNotifs());
     // OTA: al abrir (o al recuperar la sesion y llegar aqui) se consulta la
     // version. Un parche se descarga solo; un APK obligatorio abre el dialogo.
     unawaited(_revisarActualizacion());
@@ -302,6 +331,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     _searchDebounce?.cancel();
     _centroTimer?.cancel();
     _cerrarOverlaySugerencias();
+    _searchFocus.removeListener(_onSearchFocusChanged);
     _searchController.dispose();
     _searchFocus.dispose();
     _mapController.dispose();
@@ -490,6 +520,14 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       (a.latitude - b.latitude).abs() < 1e-9 &&
       (a.longitude - b.longitude).abs() < 1e-9;
 
+  /// ¿Dos coordenadas describen el mismo sitio para el usuario?
+  ///
+  /// La cámara nativa puede devolver el centro redondeado al píxel; un margen
+  /// de 3 m evita que el nombre de un POI se descarte por una diferencia
+  /// invisible.
+  bool _enElMismoSitio(LatLng a, LatLng b) =>
+      const Distance().as(LengthUnit.Meter, a, b) < 3;
+
   static const String _sinDireccion = 'Ubicación seleccionada en el mapa';
 
   bool _coordValida(LatLng p) =>
@@ -560,6 +598,12 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
   /// El panel se actualiza una sola vez, cuando llega la dirección.
   void _onMapaMovido() {
     if (_currentState != ClientState.selectingRoute) return;
+    final centro = _centroActual();
+    // Si el mapa ya no apunta al lugar fijado, su nombre deja de describir lo
+    // que hay bajo el rayo: se vuelve a geocodificar como siempre.
+    if (_poiFijado != null && !_enElMismoSitio(_poiFijado!, centro)) {
+      _poiFijado = null;
+    }
     _centroTimer?.cancel();
     // Invalida cualquier geocodificación en vuelo: si el rayo se movió, la
     // respuesta de la posición anterior ya no vale y no debe cambiar el texto.
@@ -579,19 +623,44 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     _rayoKey.currentState?.pulso();
   }
 
+  /// Texto del punto bajo el rayo.
+  ///
+  /// Prioridad: POI dibujado en el mapa → dirección inversa → etiqueta del
+  /// mapa (calle) → `null`. El rayo es quien elige; el toque no interviene.
+  Future<String?> _resolverTextoCentro(LatLng centro) async {
+    final mapa = await _mapController.nombresBajoElRayo();
+    final poi = mapa.poi?.trim();
+    if (poi != null && poi.isNotEmpty) return poi;
+    final dir = await AddressService.de(centro);
+    if (!dir.vacia) return dir.texto;
+    final etiqueta = mapa.etiqueta?.trim();
+    if (etiqueta != null && etiqueta.isNotEmpty) return etiqueta;
+    return null;
+  }
+
   /// Geocodifica el centro actual del mapa (donde apunta el rayo).
   Future<void> _geocodificarCentro() async {
     if (_currentState != ClientState.selectingRoute) return;
     final centro = _centroActual();
+    // El resultado elegido en el buscador se respeta: geocodificar aquí lo
+    // cambiaría por la calle y borraría el nombre del lugar.
+    if (_poiFijado != null && _enElMismoSitio(_poiFijado!, centro)) {
+      if (_buscandoCentro) setState(() => _buscandoCentro = false);
+      return;
+    }
     final req = ++_centroReq;
     if (!_buscandoCentro) setState(() => _buscandoCentro = true);
-    final dir = await AddressService.de(centro);
+
+    // El rayo apunta al centro del mapa. Si ahí hay un POI dibujado ("Hotel
+    // Nacional", "El Floridita"), ese es el nombre que se muestra. Fuera de La
+    // Habana es la única forma de reconocer lugares que el geocodificador
+    // inverso no indexa.
+    final texto = await _resolverTextoCentro(centro);
     if (!mounted ||
         req != _centroReq ||
         _currentState != ClientState.selectingRoute) {
       return;
     }
-    final texto = dir.vacia ? null : dir.texto;
     setState(() {
       _buscandoCentro = false;
       _centroMapa = centro;
@@ -616,7 +685,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     // no se vuelve a geocodificar (una respuesta nueva podria devolver otra
     // variante del nombre y parecer que la recogida "cambio sola").
     final mostrada = (_centroAddr ?? '').trim();
-    final coincide = _centroMapa != null && _samePoint(_centroMapa!, centro);
+    final coincide = _centroMapa != null && _enElMismoSitio(_centroMapa!, centro);
     String texto;
     if (mostrada.isNotEmpty && coincide) {
       texto = mostrada;
@@ -625,13 +694,13 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
         _buscandoCentro = true;
         _centroError = null;
       });
-      final dir = await AddressService.de(centro);
+      final resuelto = await _resolverTextoCentro(centro);
       if (!mounted ||
           _currentState != ClientState.selectingRoute ||
           _pickupConfirmado) {
         return;
       }
-      texto = dir.vacia ? _sinDireccion : dir.texto;
+      texto = resuelto ?? _sinDireccion;
     }
 
     setState(() {
@@ -650,6 +719,30 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _routeKm = null;
       _routeMin = null;
     });
+
+    // Si se llego aqui con "Editar", se recupera el destino que ya estaba
+    // ingresado y se centra el mapa en el para no perderlo.
+    final destino = _destinoRecordado;
+    final destinoAddr = _destinoAddrRecordado;
+    _destinoRecordado = null;
+    _destinoAddrRecordado = null;
+    if (destino != null) {
+      final direccion = destinoAddr ?? _sinDireccion;
+      setState(() {
+        _dropoff = destino;
+        _dropoffAddr = direccion;
+        _centroMapa = destino;
+        _centroAddr = direccion;
+        // El destino recordado conserva el nombre con el que se confirmó
+        // (p. ej. un POI). Sin esto, el geocodificador en 2 s lo cambiaría por
+        // la calle al volver de "Editar".
+        _poiFijado =
+            direccion.trim().isNotEmpty && direccion != _sinDireccion
+                ? destino
+                : null;
+      });
+      _moveMapTo(destino, zoom: 16);
+    }
   }
 
   /// Confirma el destino, traza la ruta por calles y abre el selector de
@@ -683,13 +776,22 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _routeKm = null;
       _routeMin = null;
     });
-    final dir = await AddressService.de(centro);
-    if (!mounted ||
-        _currentState != ClientState.selectingRoute ||
-        !_pickupConfirmado) {
-      return;
+    String texto;
+    final fijado = _poiFijado != null &&
+        _enElMismoSitio(_poiFijado!, centro) &&
+        (_centroAddr ?? '').trim().isNotEmpty;
+    if (fijado) {
+      // POI/resultado del buscador bajo el rayo: se conserva su nombre.
+      texto = _centroAddr!.trim();
+    } else {
+      final resuelto = await _resolverTextoCentro(centro);
+      if (!mounted ||
+          _currentState != ClientState.selectingRoute ||
+          !_pickupConfirmado) {
+        return;
+      }
+      texto = resuelto ?? _sinDireccion;
     }
-    final texto = dir.vacia ? _sinDireccion : dir.texto;
 
     final req = ++_routeReq;
     final r = await OsrmService.route(pickup, centro);
@@ -725,25 +827,27 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     await _loadEstimate();
   }
 
-  /// Boton "atras" de la fase de destino: deshace la recogida confirmada y
-  /// vuelve al paso 1 con el rayo donde este el mapa, listo para reubicarla.
+  /// Vuelta a la fase de recogida desde el recap del destino.
   ///
-  /// Lo que se dejo atras (destino elegido, ruta trazada, direcciones) se
-  /// limpia de una vez; en la fase de recogida el pan del panel vuelve a leer
-  /// `_centroAddr`, que se regeocodifica enseguida (la cache responde al
-  /// instante si el punto no cambio).
-  void _volverARecogida() {
+  /// Conserva el punto de recogida ya confirmado y lo vuelve a poner bajo el
+  /// rayo, en vez de dejar el centro en el destino. El destino que el pasajero
+  /// ya tenia ingresado se guarda aparte (ver [_editarRecogida]) para
+  /// restaurarlo al confirmar la recogida.
+  void _volverARecogida({bool conservarDestino = false}) {
     if (_currentState != ClientState.selectingRoute || !_pickupConfirmado) {
       return;
     }
     _centroTimer?.cancel();
     _routeReq++; // invalida rutas/estimaciones en vuelo
+    final pickup = _pickup;
+    final pickupAddr = (_pickupAddr ?? '').trim();
     setState(() {
       _pickupConfirmado = false;
-      // La recogida vuelve a vivir en el centro del rayo: lo que el usuario
-      // vera al volver atras es exactamente ese punto.
-      _pickup = _centroActual();
-      _pickupAddr = null;
+      if (pickup != null) {
+        _pickup = pickup;
+        _centroMapa = pickup;
+      }
+      _centroAddr = pickupAddr.isNotEmpty ? pickupAddr : null;
       _dropoff = null;
       _dropoffAddr = null;
       _route = const [];
@@ -752,20 +856,63 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _routing = false;
       _buscandoCentro = false;
       _centroError = null;
+      // El nombre confirmado de la recogida se conserva aunque venga de un POI.
+      _poiFijado =
+          pickup != null && pickupAddr.isNotEmpty && pickupAddr != _sinDireccion
+              ? pickup
+              : null;
       // NO se pone `_pickupTouched = false`: el GPS no debe pisar el punto
       // del rayo ni por accidente.
       _pickupTouched = true;
     });
-    unawaited(_geocodificarCentro());
+    if (!conservarDestino) {
+      _destinoRecordado = null;
+      _destinoAddrRecordado = null;
+    }
+    if (pickup != null) _moveMapTo(pickup, zoom: 16);
+    if (pickupAddr.isEmpty) unawaited(_geocodificarCentro());
+  }
+
+  /// "Editar" del recap: guarda el destino actual y vuelve a la recogida.
+  ///
+  /// Solo guarda el destino si el centro esta realmente lejos de la recogida;
+  /// al entrar en la fase de destino el centro sigue siendo la recogida y no
+  /// tiene sentido recordar ese punto como destino.
+  void _editarRecogida() {
+    if (_currentState != ClientState.selectingRoute || !_pickupConfirmado) {
+      return;
+    }
+    final pickup = _pickup;
+    final candidato = _centroMapa ?? _dropoff;
+    final vale = candidato != null &&
+        (pickup == null ||
+            const Distance().as(LengthUnit.Meter, pickup, candidato) >= 10);
+    _destinoRecordado = vale ? candidato : null;
+    final addr = (_centroAddr ?? _dropoffAddr ?? '').trim();
+    _destinoAddrRecordado = vale && addr.isNotEmpty ? addr : null;
+
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    _searchFocus.unfocus();
+    _cerrarOverlaySugerencias();
+    setState(() {
+      _suggestions = const [];
+      _searching = false;
+      _searchError = null;
+      _searchHelp = null;
+    });
+    _volverARecogida(conservarDestino: true);
   }
 
   /// Muestra/actualiza la ventana flotante de sugerencias debajo del campo.
   ///
   /// No forma parte del `Column` del panel: es una entrada del Overlay, asi
-  /// que aparece ENCIMA del contenido y no empuja ni tapa el TextField.
+  /// que aparece ENCIMA del contenido y no empuja ni tapa el TextField. La
+  /// primera fila ("Usar mi ubicacion actual") se muestra siempre que el campo
+  /// tenga el foco, aunque todavia no haya texto.
   void _actualizarOverlaySugerencias() {
     if (!mounted) return;
-    if (_suggestions.isEmpty || !_searchFocus.hasFocus) {
+    if (!_searchFocus.hasFocus) {
       _cerrarOverlaySugerencias();
       return;
     }
@@ -783,50 +930,61 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     _suggestionsOverlay = null;
   }
 
-  /// Contenido de la ventana flotante: fondo blanco, borde redondeado, sombra,
-  /// maximo 300 px de alto y scroll interno.
+  void _onSearchFocusChanged() {
+    if (!mounted) return;
+    if (_searchFocus.hasFocus) {
+      _actualizarOverlaySugerencias();
+    } else {
+      _cerrarOverlaySugerencias();
+    }
+  }
+
+  /// Texto de estado que se pinta dentro del dropdown.
+  String? get _estadoSugerencias {
+    if (_searching) return 'Buscando direcciones...';
+    if (_searchHelp != null) return _searchHelp;
+    if (_searchError != null) return _searchError;
+    return null;
+  }
+
+  /// Contenido de la ventana flotante: panel translucido con blur, primera
+  /// fila de ubicacion actual y sugerencias apiladas.
   Widget _buildOverlaySugerencias(BuildContext context) {
+    // El ancho se toma del propio buscador ya medido (`leaderSize`) y no del
+    // callback de layout: asi el desplegable siempre coincide con la caja
+    // blanca y no se desborda hacia el borde derecho si el callback llega
+    // tarde o con el ancho anterior.
+    final anchoBuscador = _searchLink.leaderSize?.width ?? _searchFieldWidth;
     return CompositedTransformFollower(
       link: _searchLink,
       showWhenUnlinked: false,
       targetAnchor: Alignment.bottomLeft,
       followerAnchor: Alignment.topLeft,
       offset: const Offset(0, 6),
-      child: SizedBox(
-        width: _searchFieldWidth,
-        child: Material(
-          color: Colors.white,
-          elevation: 8,
-          shadowColor: Colors.black26,
-          borderRadius: BorderRadius.circular(12),
-          clipBehavior: Clip.antiAlias,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 300),
-            child: ListView.separated(
-              shrinkWrap: true,
-              padding: EdgeInsets.zero,
-              itemCount: _suggestions.length,
-              separatorBuilder: (_, _) => const Divider(height: 1),
-              itemBuilder: (ctx, i) {
-                final s = _suggestions[i];
-                return ListTile(
-                  dense: true,
-                  leading: const Icon(Icons.place_outlined,
-                      size: 18, color: AppColors.ambar),
-                  title: Text(
-                    s.shortLabel ?? s.displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                  onTap: () => _onSuggestionSelected(s),
-                );
-              },
-            ),
+      // El dropdown vive en el Overlay raiz, asi que para el TextField del
+      // buscador es "fuera". Sin este grupo, `onTapOutside` quitaba el foco en
+      // el pointer-down y el overlay se eliminaba antes del tap-up: la fila
+      // desaparecia sin ejecutar la seleccion ("el buscador no responde").
+      child: TextFieldTapRegion(
+        child: SizedBox(
+          width: anchoBuscador,
+          child: SuggestionsDropdown(
+            suggestions: _suggestions,
+            status: _estadoSugerencias,
+            onUseMyLocation: _usarUbicacionDesdeDropdown,
+            onSelect: _onSuggestionSelected,
           ),
         ),
       ),
     );
+  }
+
+  /// "Usar mi ubicacion actual" del dropdown: cierra el teclado y delega en la
+  /// misma accion que el FAB (permiso + GPS + centro del mapa).
+  void _usarUbicacionDesdeDropdown() {
+    _searchFocus.unfocus();
+    _cerrarOverlaySugerencias();
+    unawaited(_useMyLocation());
   }
 
   void _onSearchChanged(String text) {
@@ -843,7 +1001,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _searchError = null;
       _searchHelp = null;
     });
-    _cerrarOverlaySugerencias();
+    _actualizarOverlaySugerencias();
 
     if (trimmed.length < 3) return;
 
@@ -877,7 +1035,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
           _searching = false;
           _searchError = 'Error de conexión. Intenta de nuevo';
         });
-        _cerrarOverlaySugerencias();
+        _actualizarOverlaySugerencias();
       }
     });
   }
@@ -911,9 +1069,27 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _centroMapa = place.point;
       _centroAddr = place.shortLabel ?? place.displayName;
       _centroError = null;
+      // El resultado elegido manda: no se reemplaza por la calle que devuelva
+      // el geocodificador inverso (era lo que borraba "Hotel Habana Libre").
+      _poiFijado = place.point;
     });
     _moveMapTo(place.point, zoom: 16);
     _onMapaMovido();
+  }
+
+  /// Boton "X" del buscador: limpia el texto y deja el dropdown abierto con la
+  /// fila de ubicacion actual.
+  void _limpiarBusqueda() {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    setState(() {
+      _suggestions = const [];
+      _searching = false;
+      _searchError = null;
+      _searchHelp = null;
+    });
+    _searchFocus.requestFocus();
+    _actualizarOverlaySugerencias();
   }
 
   double? get _estimatedFare => _backendFare;
@@ -1164,6 +1340,17 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     update.viajeActivo = _viajeEnPantalla;
     await update.revisar();
     if (!mounted) return;
+    if (update.hayActualizacionPendiente) {
+      final hoy = DateTime.now();
+      final day = '${hoy.year}-${hoy.month.toString().padLeft(2, '0')}-${hoy.day.toString().padLeft(2, '0')}';
+      unawaited(_pushLocalNotif(
+        id: 'client_update_$day',
+        type: 'update',
+        title: 'Actualizacion disponible',
+        body: 'Hay una nueva version de RapiTaxi. Actualizala para tener lo ultimo.',
+        once: true,
+      ));
+    }
     await update.mostrarSiHaceFalta(context);
   }
 
@@ -1182,6 +1369,15 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     if (!mounted) return;
     final monto = widget.profile.saldoPromocional;
     final expira = widget.profile.fechaExpiracionPromocional;
+    final hoy = DateTime.now();
+    final day = '${hoy.year}-${hoy.month.toString().padLeft(2, '0')}-${hoy.day.toString().padLeft(2, '0')}';
+    unawaited(_pushLocalNotif(
+      id: 'client_promo_$day',
+      type: 'promo',
+      title: 'Promocion disponible',
+      body: 'Tienes una promocion disponible hoy. Revisa y aprovechala.',
+      once: true,
+    ));
     // El titulo lo define el panel web al lanzar la campana. Solo se cae al
     // texto de siempre si el backend todavia no manda `titulo_promo`.
     final tituloBackend = widget.profile.tituloPromo?.trim();
@@ -1300,6 +1496,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     // Con el inset real quedan debajo de la hora/bateria y clickeables (asi
     // lo hace la app del chofer).
     final topPad = MediaQuery.of(context).padding.top;
+    final enSeleccion = _currentState == ClientState.selectingRoute;
+    final enRecogida = !_pickupConfirmado;
 
     return Scaffold(
       key: _scaffoldKey,
@@ -1309,43 +1507,44 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       drawerScrimColor: Colors.transparent,
       body: Stack(
         children: [
-          ClientMapView(
-            controller: _mapController,
-            initialCenter: _myLoc,
-            initialZoom: ApiConfig.defaultZoom,
-            minZoom: ApiConfig.minZoom.toDouble(),
-            maxZoom: ApiConfig.maxZoom.toDouble(),
-            route: _route,
-            // Sin pines de origen/destino ni recta provisional: durante la
-            // selección solo existe el rayo central, y tras confirmar el
-            // destino solo la línea azul de la ruta.
-            routeColor: const Color(0xFF007AFF),
-            routeHaloColor: const Color(0xE6FFFFFF),
-            routeWidth: 4,
-            pins: [
-              // Punto azul de "mi ubicacion" (GPS). Es pequeno a proposito:
-              // antes media 40 px + halo de 70 px y se confundia con un
-              // circulo de carga atascado en el centro del mapa.
-              MapPin(
-                _myLoc,
-                color: const Color(0xFF007AFF),
-                radius: 7,
-                haloRadius: 16,
-                haloColor: const Color(0x2E007AFF),
-              ),
-            ],
-            // Cada movimiento reinicia la espera de 2 s; al detenerse, el rayo
-            // hace un pulso (ver `_onMapaMovido` / `_onMapaQuieto`).
-            onCameraMove: _onMapaMovido,
-            onCameraIdle: _onMapaQuieto,
+          MapBackground(
+            child: ClientMapView(
+              controller: _mapController,
+              initialCenter: _myLoc,
+              initialZoom: ApiConfig.defaultZoom,
+              minZoom: ApiConfig.minZoom.toDouble(),
+              maxZoom: ApiConfig.maxZoom.toDouble(),
+              route: _route,
+              // Sin pines de origen/destino ni recta provisional: durante la
+              // selección solo existe el rayo central, y tras confirmar el
+              // destino solo la línea azul de la ruta.
+              routeColor: const Color(0xFF007AFF),
+              routeHaloColor: const Color(0xE6FFFFFF),
+              routeWidth: 4,
+              pins: [
+                // Punto azul de "mi ubicacion" (GPS). Es pequeno a proposito:
+                // antes media 40 px + halo de 70 px y se confundia con un
+                // circulo de carga atascado en el centro del mapa.
+                MapPin(
+                  _myLoc,
+                  color: const Color(0xFF007AFF),
+                  radius: 7,
+                  haloRadius: 16,
+                  haloColor: const Color(0x2E007AFF),
+                ),
+              ],
+              // Cada movimiento reinicia la espera de 2 s; al detenerse, el rayo
+              // hace un pulso (ver `_onMapaMovido` / `_onMapaQuieto`).
+              onCameraMove: _onMapaMovido,
+              onCameraIdle: _onMapaQuieto,
+            ),
           ),
           // Rayo flotante mientras se elige el punto: la punta marca el
-          // centro del mapa y flota suavemente (ver `_RayoFlotante`).
-          if (_currentState == ClientState.selectingRoute)
-            _RayoFlotante(key: _rayoKey),
+          // centro del mapa y flota suavemente (ver `PositionMarker`).
+          if (enSeleccion) PositionMarker(key: _rayoKey),
           if (_error != null)
             Positioned(
-              top: topPad + 64,
+              top: topPad + (enSeleccion ? 58 : 64),
               left: 8,
               right: 8,
               child: Material(
@@ -1369,57 +1568,187 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
                 ),
               ),
             ),
-          Positioned(
-            top: topPad + 8,
-            left: 8,
-            child: RoundIconButton(
-              icon: Icons.menu_rounded,
-              tooltip: 'Menú',
-              onTap: () => _scaffoldKey.currentState?.openDrawer(),
+          if (enSeleccion) ...[
+            // Fase de recogida/destino: barra flotante nueva, hoja compacta y
+            // FAB de localizacion. El resto de pantallas conserva el layout
+            // anterior intacto.
+            Positioned(
+              top: topPad + 8,
+              left: 8,
+              right: 8,
+              child: PickerTopBar(
+                controller: _searchController,
+                focusNode: _searchFocus,
+                placeholder: enRecogida
+                    ? 'Buscar la calle de recogida...'
+                    : 'Buscar la calle del destino...',
+                onChanged: _onSearchChanged,
+                onClear: _limpiarBusqueda,
+                searching: _searching,
+                onLogo: () => _scaffoldKey.currentState?.openDrawer(),
+                onBell: _showNotifications,
+                hasUnreadNotifications: _unreadNotifs > 0,
+                searchLink: _searchLink,
+                onSearchWidth: (w) => _searchFieldWidth = w,
+              ),
             ),
-          ),
-          Positioned(
-            top: topPad + 8,
-            right: 8,
-            child: Row(
-              children: [
-                RoundIconButton(
-                  icon: Icons.notifications_none_rounded,
-                  tooltip: 'Notificaciones',
-                  onTap: _showNotifications,
-                ),
-                const SizedBox(width: 8),
-                RoundIconButton(
-                  icon: _gpsState == LocationPermissionState.granted
-                      ? Icons.my_location_rounded
-                      : Icons.location_disabled_rounded,
-                  tooltip: _gpsState == LocationPermissionState.granted
-                      ? 'Mi ubicación'
-                      : 'Activar GPS',
-                  // Recentra en la posicion real y la usa como recogida. La
-                  // funcion pide el permiso si falta, asi que siempre responde.
-                  onTap: _useMyLocation,
-                ),
-              ],
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: 16, bottom: 12),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: LocateFab(
+                        onTap: _useMyLocation,
+                      ),
+                    ),
+                  ),
+                  _buildConfirmSheet(),
+                ],
+              ),
             ),
-          ),
-          Positioned(
-            left: 8,
-            right: 8,
-            bottom: 8,
-            child: _buildBottomPanel(),
-          ),
+          ] else ...[
+            Positioned(
+              top: topPad + 8,
+              left: 8,
+              child: RoundIconButton(
+                icon: Icons.menu_rounded,
+                tooltip: 'Menú',
+                onTap: () => _scaffoldKey.currentState?.openDrawer(),
+              ),
+            ),
+            Positioned(
+              top: topPad + 8,
+              right: 8,
+              child: Row(
+                children: [
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      RoundIconButton(
+                        icon: Icons.notifications_none_rounded,
+                        tooltip: 'Notificaciones',
+                        onTap: _showNotifications,
+                      ),
+                      if (_unreadNotifs > 0)
+                        const Positioned(
+                          right: 6,
+                          top: 6,
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Color(0xFFD62828),
+                                shape: BoxShape.circle,
+                              ),
+                              child: SizedBox(width: 10, height: 10),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(width: 8),
+                  RoundIconButton(
+                    icon: _gpsState == LocationPermissionState.granted
+                        ? Icons.my_location_rounded
+                        : Icons.location_disabled_rounded,
+                    tooltip: _gpsState == LocationPermissionState.granted
+                        ? 'Mi ubicación'
+                        : 'Activar GPS',
+                    // Recentra en la posicion real y la usa como recogida. La
+                    // funcion pide el permiso si falta, asi que siempre responde.
+                    onTap: _useMyLocation,
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 8,
+              right: 8,
+              bottom: 8,
+              child: _buildBottomPanel(),
+            ),
+          ],
         ],
       ),
     );
   }
 
-  void _showNotifications() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(const SnackBar(
-        content: Text('No tienes notificaciones por el momento'),
-      ));
+  /// Hoja inferior compacta de la fase de recogida/destino.
+  ///
+  /// Solo pinta direccion, recap de la recogida (cuando ya esta confirmada) y
+  /// el CTA. La logica de confirmar, editar y volver sigue viviendo en la
+  /// pantalla; este widget no la duplica.
+  Widget _buildConfirmSheet() {
+    final enRecogida = !_pickupConfirmado;
+    final direccion = (_centroAddr ?? '').trim();
+    final recogida = (_pickupAddr ?? '').trim();
+
+    return ConfirmSheet(
+      title: enRecogida ? 'Ubica tu recogida' : 'Ubica tu destino',
+      address: direccion.isEmpty ? null : direccion,
+      emptyLabel: 'Mueve el mapa para elegir el punto',
+      loading: _buscandoCentro,
+      ctaLabel: enRecogida ? 'Confirmar recogida' : 'Confirmar destino',
+      onConfirm: _buscandoCentro
+          ? null
+          : (enRecogida ? _confirmarRecogida : _confirmarDestino),
+      ctaLoading: !enRecogida && (_routing || _estFareBusy),
+      recapAddress: !enRecogida && recogida.isNotEmpty ? recogida : null,
+      onEdit: !enRecogida ? _editarRecogida : null,
+      bottomInset: MediaQuery.of(context).padding.bottom,
+    );
+  }
+
+  final NotificationStore _notifStore = NotificationStore.instance;
+  int _unreadNotifs = 0;
+
+  Future<void> _refreshUnreadNotifs() async {
+    final n = await _notifStore.unreadCount();
+    if (!mounted) return;
+    setState(() => _unreadNotifs = n);
+  }
+
+  Future<void> _pushLocalNotif({
+    required String id,
+    required String type,
+    required String title,
+    required String body,
+    Map<String, dynamic> data = const <String, dynamic>{},
+    bool once = false,
+  }) async {
+    final item = AppNotificationItem(
+      id: id,
+      type: type,
+      title: title,
+      body: body,
+      createdAt: DateTime.now(),
+      read: false,
+      data: data,
+    );
+    bool added = true;
+    if (once) {
+      added = await _notifStore.addOnce(item);
+    } else {
+      await _notifStore.add(item);
+    }
+    if (added) {
+      await _refreshUnreadNotifs();
+    }
+  }
+
+  Future<void> _showNotifications() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const NotificationsScreen(),
+      ),
+    );
+    await _refreshUnreadNotifs();
   }
 
   /// Clave de SharedPreferences donde se guarda la última lista de tarifas.
@@ -2215,94 +2544,3 @@ class _VehicleSelectorStatefulState extends State<_VehicleSelectorStateful> {
   }
 }
 
-/// Marcador 3D del centro del mapa, con dos animaciones independientes:
-///
-///  * **Flotar**: sube y baja ±5 px en bucle (1 s por tramo) para que el rayo
-///    respire sobre el mapa en vez de quedarse clavado.
-///  * **Pulso**: al soltar el mapa (`onCameraIdle`) escala 1.0 → 1.2 → 1.0 en
-///    medio segundo, como confirmación de que la vista se detuvo.
-///
-/// La escala se ancla en `bottomCenter` para que la punta siga marcando el
-/// centro exacto del mapa mientras el rayo crece.
-class _RayoFlotante extends StatefulWidget {
-  const _RayoFlotante({super.key});
-
-  @override
-  State<_RayoFlotante> createState() => _RayoFlotanteState();
-}
-
-class _RayoFlotanteState extends State<_RayoFlotante>
-    with SingleTickerProviderStateMixin {
-  static const double _tamano = 32.5;
-  static const double _anclaje = -16.25; // mitad del tamaño: punta al centro
-
-  late final AnimationController _flotar;
-  late final AnimationController _pulso;
-  late final Animation<double> _escala;
-
-  @override
-  void initState() {
-    super.initState();
-    _flotar = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 1),
-    )..repeat(reverse: true);
-    _pulso = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 500),
-    );
-    _escala = TweenSequence<double>([
-      TweenSequenceItem(
-        tween: Tween(begin: 1.0, end: 1.2)
-            .chain(CurveTween(curve: Curves.easeOut)),
-        weight: 50,
-      ),
-      TweenSequenceItem(
-        tween: Tween(begin: 1.2, end: 1.0)
-            .chain(CurveTween(curve: Curves.easeIn)),
-        weight: 50,
-      ),
-    ]).animate(_pulso);
-  }
-
-  /// Rebote de confirmación al detenerse la cámara.
-  void pulso() {
-    if (mounted) _pulso.forward(from: 0);
-  }
-
-  @override
-  void dispose() {
-    _flotar.dispose();
-    _pulso.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: Align(
-        alignment: Alignment.center,
-        child: AnimatedBuilder(
-          animation: Listenable.merge([_flotar, _pulso]),
-          builder: (context, child) {
-            return Transform.translate(
-              // -5 a +5 px alrededor del anclaje original.
-              offset: Offset(0, _anclaje + (_flotar.value * 10 - 5)),
-              child: Transform.scale(
-                scale: _escala.value,
-                alignment: Alignment.bottomCenter,
-                child: child,
-              ),
-            );
-          },
-          child: Image.asset(
-            'assets/icons/rayo_3d.png',
-            width: _tamano,
-            height: _tamano,
-            cacheWidth: 150,
-          ),
-        ),
-      ),
-    );
-  }
-}

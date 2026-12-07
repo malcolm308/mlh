@@ -47,6 +47,14 @@ class FiltroGps {
   /// Avance maximo por muestra en la recuperacion tras varios descartes.
   static const double pasoRecuperacionMetros = 25.0;
 
+  /// Hueco a partir del cual la velocidad aprendida ya no sirve para predecir.
+  ///
+  /// Con el GPS perdido varios segundos, proyectar el vector viejo durante todo
+  /// el hueco deja el marcador 10-30 m por delante del punto medido y el fix
+  /// nuevo apenas lo corrige. Pasado este umbral el fix manda: se acepta tal
+  /// cual, que es lo que evita el salto hacia atras al recuperar senal.
+  static const double huecoConfianzaSegundos = 3.0;
+
   LatLng? _ultimoCrudo;
   DateTime? _ultimoInstante;
   LatLng? _ultimoFiltrado;
@@ -118,21 +126,35 @@ class FiltroGps {
     final distancia = _distancia(anterior, punto);
     final (dx, dy) = _desplazamientoMetros(anterior, punto);
 
-    // Un fix con precision pesima o un salto imposible no mueve el marcador.
+    // Dos fixes con la misma marca de tiempo (por ejemplo GPS + red en el mismo
+    // instante) no son un fix MALO: es un evento repetido. Antes `dt <= 0` caia
+    // en el descarte, y dos muestras simultaneas congelaban el marcador y
+    // gastaban uno de los descartes tolerados.
+    if (dt <= 0) {
+      if (distancia > 1.0) _moverAncla(punto, t, instanteAnterior);
+      return filtradoAnterior;
+    }
+
+    // Un fix con precision pesima o un salto imposible no mueve el marcador,
     // PERO el ancla crudo SI avanza: antes se descartaba el fix sin tocar el
     // ancla, y el siguiente fix bueno se comparaba con una posicion de hace
     // varios segundos, volvia a parecer un salto y se descartaba tambien. Ese
     // bucle era el marcador congelado hasta que llegaba un recalculo de ruta.
-    final saltoImposible =
-        dt > 0 && dt < ventanaSaltoSegundos && distancia > saltoMaximoMetros;
-    final descartable =
-        precision > precisionInservibleMetros || saltoImposible || dt <= 0;
+    final saltoImposible = dt < ventanaSaltoSegundos && distancia > saltoMaximoMetros;
+    final descartable = precision > precisionInservibleMetros || saltoImposible;
 
     if (descartable) {
       _descartesConsecutivos++;
+      _moverAncla(punto, t, instanteAnterior);
+
+      // Mientras el fix no es utilizable se sigue avanzando con el vector de
+      // velocidad ya aprendido, con un tope. Antes se devolvia el mismo punto y,
+      // en un canion urbano de 2-3 fixes seguidos, el coche se veia clavado.
       if (_descartesConsecutivos < maxDescartesConsecutivos) {
-        _moverAncla(punto, t, instanteAnterior);
-        return filtradoAnterior;
+        final (avanceX, avanceY) = _avancePorVelocidad(dt);
+        final predicho = _desplazar(filtradoAnterior, avanceX, avanceY);
+        _ultimoFiltrado = predicho;
+        return predicho;
       }
 
       // Tres o mas fixes malos seguidos: el canyon GPS no se va a arreglar solo.
@@ -146,8 +168,6 @@ class FiltroGps {
         dx * fraccion,
         dy * fraccion,
       );
-      _ultimoCrudo = punto;
-      _ultimoInstante = t;
       _ultimoFiltrado = recuperado;
       _vx = 0;
       _vy = 0;
@@ -178,7 +198,11 @@ class FiltroGps {
       _vy = _vy * (1 - alfaVelocidad) + (dy / dt) * alfaVelocidad;
     }
 
-    final predicho = _desplazar(filtradoAnterior, _vx * dt, _vy * dt);
+    final predicho = _desplazar(
+      filtradoAnterior,
+      _vx * math.min(dt, ventanaSaltoSegundos),
+      _vy * math.min(dt, ventanaSaltoSegundos),
+    );
 
     // Peso del fix nuevo. En marcha se confia en el GPS; parado se suaviza.
     var alfa = switch (velocidad) {
@@ -202,12 +226,33 @@ class FiltroGps {
       alfa = math.max(alfa, 0.88);
     }
 
+    // Tras un hueco largo la prediccion es una suposicion, no una medida: el
+    // fix recien llegado es la unica verdad y el marcador debe ir a el sin
+    // arrastrar los metros que proyecto el vector viejo.
+    if (dt >= huecoConfianzaSegundos) alfa = 1.0;
+
     final salida = _interpolar(predicho, punto, alfa);
 
     _ultimoCrudo = punto;
     _ultimoInstante = t;
     _ultimoFiltrado = salida;
     return salida;
+  }
+
+  /// Desplazamiento que se aplica en un fix descartado, con la velocidad
+  /// aprendida. Se limita para que un dt largo (GPS perdido 10 s) no dispare el
+  /// punto cientos de metros.
+  (double, double) _avancePorVelocidad(double dt) {
+    const pasoMaximoMetros = 40.0;
+    var dx = _vx * dt;
+    var dy = _vy * dt;
+    final modulo = math.sqrt(dx * dx + dy * dy);
+    if (modulo > pasoMaximoMetros && modulo > 0) {
+      final f = pasoMaximoMetros / modulo;
+      dx *= f;
+      dy *= f;
+    }
+    return (dx, dy);
   }
 
   /// Desplazamiento en metros: (este, norte).

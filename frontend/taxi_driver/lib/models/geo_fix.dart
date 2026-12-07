@@ -77,6 +77,14 @@ class GeoFix {
 
   double get velocidadKmh => (speedMps ?? 0.0) * 3.6;
 
+  /// Velocidad en km/h, o `null` si el GPS no la reporto.
+  ///
+  /// A diferencia de [velocidadKmh], no convierte "sin dato" en 0. Ese 0 hacia
+  /// que `FiltroGps` lo tomara como coche parado, suavizara de mas y anulara la
+  /// prediccion justo cuando el GPS no publica `speed` (habitual en el S10).
+  double? get velocidadKmhSiHay =>
+      speedMps == null ? null : speedMps! * 3.6;
+
   /// Copia con el rumbo del sensor incorporado.
   ///
   /// El sensor es un dato independiente del fix GPS, asi que se combina aqui

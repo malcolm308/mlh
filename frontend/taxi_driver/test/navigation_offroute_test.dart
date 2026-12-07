@@ -139,16 +139,26 @@ void main() {
       nav.apagar();
     });
 
-    testWidgets('sin fix en 4 s vuelve al punto real y avisa de GPS débil',
+    testWidgets('sin fix 5 s se queda en el tope y no vuelve atrás',
         (tester) async {
       final nav = await _fueraDeRuta(tester);
       addTearDown(() => _limpiar(nav));
 
       final real = nav.posicionFiltrada;
-      NavigationModeService.relojPruebaMs = 6000;
-      await tester.pump(const Duration(milliseconds: 16));
 
-      expect(_distancia(real, nav.posicion), closeTo(0.0, 1e-9));
+      // Cinco segundos sin GPS: la extrapolación llega a su tope de 30 m.
+      NavigationModeService.relojPruebaMs = 7000;
+      await tester.pump(const Duration(milliseconds: 16));
+      final enTope = _distancia(real, nav.posicion);
+      expect(enTope, greaterThan(20.0));
+      expect(enTope, lessThan(31.0));
+      expect(nav.gpsDebil, isTrue);
+
+      // Dos segundos más: ni sigue volando ni salta hacia atrás. El marcador
+      // se queda donde llegó hasta que vuelva un fix de verdad.
+      NavigationModeService.relojPruebaMs = 9000;
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(_distancia(real, nav.posicion), closeTo(enTope, 0.5));
       expect(nav.gpsDebil, isTrue);
       nav.apagar();
     });

@@ -1,0 +1,708 @@
+﻿[
+    {
+        "id":  "Tourism",
+        "type":  "symbol",
+        "source":  "maptiler_planet",
+        "source-layer":  "poi",
+        "minzoom":  14,
+        "layout":  {
+                       "icon-image":  [
+                                          "match",
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "apartment",
+                                              "aquarium",
+                                              "attraction",
+                                              "campsite",
+                                              "camp_site",
+                                              "caravan_site",
+                                              "castle",
+                                              "chalet",
+                                              "guest_house",
+                                              "hotel",
+                                              "hostel",
+                                              "information",
+                                              "lodging",
+                                              "motel",
+                                              "reservoir",
+                                              "ruins",
+                                              "theme_park",
+                                              "zoo"
+                                          ],
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "case",
+                                              [
+                                                  "has",
+                                                  "class"
+                                              ],
+                                              "",
+                                              "dot"
+                                          ]
+                                      ],
+                       "icon-size":  1,
+                       "symbol-sort-key":  [
+                                               "to-number",
+                                               [
+                                                   "get",
+                                                   "rank"
+                                               ]
+                                           ],
+                       "text-anchor":  "top",
+                       "text-field":  "{name}",
+                       "text-font":  [
+                                         "Roboto Regular",
+                                         "Noto Sans Regular"
+                                     ],
+                       "text-max-width":  8,
+                       "text-offset":  [
+                                           0,
+                                           0.8
+                                       ],
+                       "text-optional":  true,
+                       "text-padding":  2,
+                       "text-size":  {
+                                         "stops":  [
+                                                       [
+                                                           12,
+                                                           10
+                                                       ],
+                                                       [
+                                                           16,
+                                                           12
+                                                       ],
+                                                       [
+                                                           22,
+                                                           14
+                                                       ]
+                                                   ]
+                                     },
+                       "visibility":  "visible"
+                   },
+        "paint":  {
+                      "icon-color":  "hsl(283, 55%, 35%)",
+                      "icon-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.8,
+                                             16,
+                                             0
+                                         ],
+                      "icon-halo-color":  "hsl(0, 0%, 100%)",
+                      "icon-halo-width":  2,
+                      "icon-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "attraction"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "attraction",
+                                                   "castle",
+                                                   "hotel",
+                                                   "zoo"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ],
+                      "text-color":  "hsl(283, 55%, 35%)",
+                      "text-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.5,
+                                             16,
+                                             0
+                                         ],
+                      "text-halo-color":  "hsl(0, 0%, 100%)",
+                      "text-halo-width":  2,
+                      "text-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "attraction"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "attraction",
+                                                   "castle",
+                                                   "hotel",
+                                                   "zoo"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ]
+                  },
+        "metadata":  {
+
+                     },
+        "filter":  [
+                       "all",
+                       [
+                           "==",
+                           "$type",
+                           "Point"
+                       ],
+                       [
+                           "in",
+                           "class",
+                           "apartment",
+                           "aquarium",
+                           "attraction",
+                           "campsite",
+                           "camp_site",
+                           "caravan_site",
+                           "castle",
+                           "chalet",
+                           "guest_house",
+                           "hotel",
+                           "hostel",
+                           "information",
+                           "lodging",
+                           "motel",
+                           "reservoir",
+                           "ruins",
+                           "theme_park",
+                           "zoo"
+                       ],
+                       [
+                           "!=",
+                           "subclass",
+                           "board"
+                       ],
+                       [
+                           "has",
+                           "name"
+                       ]
+                   ]
+    },
+    {
+        "id":  "Food",
+        "type":  "symbol",
+        "source":  "maptiler_planet",
+        "source-layer":  "poi",
+        "minzoom":  14,
+        "maxzoom":  22,
+        "layout":  {
+                       "icon-image":  [
+                                          "match",
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "bar",
+                                              "beer",
+                                              "cafe",
+                                              "fast_food",
+                                              "ice_cream",
+                                              "restaurant"
+                                          ],
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "biergarten",
+                                              "pub"
+                                          ],
+                                          "beer",
+                                          "",
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "food_court"
+                                          ],
+                                          "restaurant",
+                                          "dot"
+                                      ],
+                       "icon-size":  1,
+                       "symbol-sort-key":  [
+                                               "to-number",
+                                               [
+                                                   "get",
+                                                   "rank"
+                                               ]
+                                           ],
+                       "text-anchor":  "top",
+                       "text-field":  "{name}",
+                       "text-font":  [
+                                         "Roboto Regular",
+                                         "Noto Sans Regular"
+                                     ],
+                       "text-max-width":  8,
+                       "text-offset":  [
+                                           0,
+                                           0.8
+                                       ],
+                       "text-optional":  true,
+                       "text-padding":  2,
+                       "text-size":  {
+                                         "stops":  [
+                                                       [
+                                                           12,
+                                                           10
+                                                       ],
+                                                       [
+                                                           16,
+                                                           12
+                                                       ],
+                                                       [
+                                                           22,
+                                                           14
+                                                       ]
+                                                   ]
+                                     },
+                       "visibility":  "visible"
+                   },
+        "paint":  {
+                      "icon-color":  "hsl(18, 24%, 44%)",
+                      "icon-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.8,
+                                             16,
+                                             0
+                                         ],
+                      "icon-halo-color":  "hsl(0, 0%, 100%)",
+                      "icon-halo-width":  2,
+                      "icon-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   20
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           15,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   99
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   499
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ],
+                      "text-color":  "hsl(18, 24%, 44%)",
+                      "text-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.5,
+                                             16,
+                                             0
+                                         ],
+                      "text-halo-color":  "hsl(0, 0%, 100%)",
+                      "text-halo-width":  2,
+                      "text-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   20
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           15,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   99
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "case",
+                                               [
+                                                   "\u003c=",
+                                                   [
+                                                       "get",
+                                                       "rank"
+                                                   ],
+                                                   499
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ]
+                  },
+        "metadata":  {
+
+                     },
+        "filter":  [
+                       "all",
+                       [
+                           "==",
+                           "$type",
+                           "Point"
+                       ],
+                       [
+                           "in",
+                           "class",
+                           "bar",
+                           "beer",
+                           "biergarten",
+                           "cafe",
+                           "fast_food",
+                           "food_court",
+                           "ice_cream",
+                           "pub",
+                           "restaurant"
+                       ],
+                       [
+                           "has",
+                           "name"
+                       ]
+                   ]
+    },
+    {
+        "id":  "Healthcare",
+        "type":  "symbol",
+        "source":  "maptiler_planet",
+        "source-layer":  "poi",
+        "minzoom":  14,
+        "layout":  {
+                       "icon-image":  [
+                                          "match",
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "clinic",
+                                              "dentist",
+                                              "doctors",
+                                              "doctor",
+                                              "first_aid",
+                                              "hospital",
+                                              "pharmacy",
+                                              "veterinary"
+                                          ],
+                                          [
+                                              "get",
+                                              "class"
+                                          ],
+                                          [
+                                              "case",
+                                              [
+                                                  "has",
+                                                  "class"
+                                              ],
+                                              "",
+                                              "dot"
+                                          ]
+                                      ],
+                       "icon-size":  1,
+                       "symbol-sort-key":  [
+                                               "to-number",
+                                               [
+                                                   "get",
+                                                   "rank"
+                                               ]
+                                           ],
+                       "text-anchor":  "top",
+                       "text-field":  "{name}",
+                       "text-font":  [
+                                         "Roboto Regular",
+                                         "Noto Sans Regular"
+                                     ],
+                       "text-max-width":  8,
+                       "text-offset":  [
+                                           0,
+                                           0.8
+                                       ],
+                       "text-optional":  true,
+                       "text-padding":  2,
+                       "text-size":  {
+                                         "stops":  [
+                                                       [
+                                                           12,
+                                                           10
+                                                       ],
+                                                       [
+                                                           16,
+                                                           12
+                                                       ],
+                                                       [
+                                                           22,
+                                                           14
+                                                       ]
+                                                   ]
+                                     },
+                       "visibility":  "visible"
+                   },
+        "paint":  {
+                      "icon-color":  "hsl(6, 96%, 35%)",
+                      "icon-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.8,
+                                             16,
+                                             0
+                                         ],
+                      "icon-halo-color":  "hsl(0, 0%, 100%)",
+                      "icon-halo-width":  2,
+                      "icon-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "hospital"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "class"
+                                               ],
+                                               [
+                                                   "clinic",
+                                                   "hospital"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ],
+                      "text-color":  "hsl(6, 96%, 35%)",
+                      "text-halo-blur":  [
+                                             "interpolate",
+                                             [
+                                                 "linear"
+                                             ],
+                                             [
+                                                 "zoom"
+                                             ],
+                                             12,
+                                             1,
+                                             14,
+                                             0.5,
+                                             16,
+                                             0
+                                         ],
+                      "text-halo-color":  "hsl(0, 0%, 100%)",
+                      "text-halo-width":  2,
+                      "text-opacity":  [
+                                           "step",
+                                           [
+                                               "zoom"
+                                           ],
+                                           0,
+                                           14,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "subclass"
+                                               ],
+                                               [
+                                                   "hospital"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           16,
+                                           [
+                                               "match",
+                                               [
+                                                   "get",
+                                                   "class"
+                                               ],
+                                               [
+                                                   "clinic",
+                                                   "hospital"
+                                               ],
+                                               1,
+                                               0
+                                           ],
+                                           17,
+                                           1
+                                       ]
+                  },
+        "metadata":  {
+
+                     },
+        "filter":  [
+                       "all",
+                       [
+                           "==",
+                           "$type",
+                           "Point"
+                       ],
+                       [
+                           "in",
+                           "class",
+                           "clinic",
+                           "dentist",
+                           "doctors",
+                           "first_aid",
+                           "hospital",
+                           "pharmacy",
+                           "veterinary"
+                       ],
+                       [
+                           "has",
+                           "name"
+                       ]
+                   ]
+    }
+]

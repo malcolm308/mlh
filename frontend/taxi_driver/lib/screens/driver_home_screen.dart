@@ -30,6 +30,8 @@ import '../models/geo_fix.dart';
 import '../services/route_recalculation_service.dart';
 import '../services/trip_notification_service.dart';
 import '../services/update_service.dart';
+import '../notifications/notification_store.dart';
+import '../notifications/notifications_screen.dart';
 import '../services/ofertas_background_service.dart';
 import '../services/token_store.dart';
 import '../services/asistente_ruta.dart';
@@ -122,6 +124,14 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// MapLibreMapController exige maplibrePlatform, que es interno del
   /// paquete. El seguimiento continuo NO lo usa: de eso se encarga el widget.
   MapLibreMapController? _controlador;
+
+  /// Tick que repinta SOLO el mapa.
+  ///
+  /// Antes cada frame (~60 Hz) llamaba a `setState` y reconstruia la pantalla
+  /// entera: paneles, drawers, banners... El mapa es lo unico que cambia a esa
+  /// frecuencia, asi que el repintado se aisla aqui y el resto de la UI solo se
+  /// reconstruye cuando de verdad cambia su estado.
+  final ValueNotifier<int> _mapTick = ValueNotifier<int>(0);
   final WhatsAppService _whatsappService = WhatsAppService();
   final Map<String, String> _addrCache = {};
 
@@ -155,6 +165,22 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     if (_tripPhase) return _route.length >= 2 ? _route : const [];
     return _routeToPickup.length >= 2 ? _routeToPickup : const [];
   }
+
+  /// Punto de recogida que lleva el rayo animado, o `null` si ya no toca.
+  ///
+  /// Se oculta al pulsar "He llegado" (`driver_arrived`): a partir de ahi el
+  /// chofer ya esta en el punto y lo que importa es el destino.
+  LatLng? get _rayoRecogida {
+    final viaje = _activeTrip;
+    if (viaje == null) return _selectedOffer?.pickup;
+    if (viaje.status == 'driver_arrived' || viaje.status == 'in_progress') {
+      return null;
+    }
+    return viaje.pickup;
+  }
+
+  /// Destino que lleva el rayo animado.
+  LatLng? get _rayoDestino => (_activeTrip ?? _selectedOffer)?.dropoff;
 
   /// Camara de navegacion: sigue al vehiculo, rota con su rumbo y aplica el
   /// tilt. Necesita el `TickerProvider` del State, asi que no se puede
@@ -248,6 +274,10 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// siempre un falso positivo contra su propia peticion.
   bool _isAccepting = false;
 
+  /// Ya se aviso en esta sesion que falta "Mostrar sobre otras apps". Evita
+  /// repetir el dialogo en cada oferta.
+  bool _overlayAvisado = false;
+
   /// Servicio en primer plano (notificacion persistente + relevo del sondeo
   /// en segundo plano). Se configura en `initState`.
   final OfertasBackgroundService _bg = OfertasBackgroundService.instancia;
@@ -329,6 +359,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// la tarjeta de aqui mismo. El servicio solo hace que el telefono suene y
   /// que quede constancia en el panel.
   final TripNotificationService _notif = TripNotificationService.create();
+  final NotificationStore _notifStore = NotificationStore.instance;
+  int _unreadNotifs = 0;
 
   StreamSubscription<TripNoticeEvent>? _subNotif;
 
@@ -462,6 +494,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _tiposVehiculo.cargar();
 
     _loadTodayEarnings();
+    unawaited(_refreshUnreadNotifs());
     // Reloj del servidor: el telefono puede ir una hora adelantado (Cuba no
     // retraso la hora en 2026) y eso hacia que un viaje recien aceptado
     // pareciera obsoleto.
@@ -580,7 +613,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// el `tilt` nativo hace que el motor situe el punto focal en el tercio
   /// inferior, sin desplazar la camara a mano.
   void _alCambiarCamara() {
-    if (mounted) setState(() {});
+    if (mounted) _mapTick.value++;
   }
 
   /// Llega una posicion nueva del GPS (1 Hz) y se la pasa al detector de desvios.
@@ -837,6 +870,17 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     update.viajeActivo = _activeTrip != null;
     await update.revisar();
     if (!mounted) return;
+    if (update.hayActualizacionPendiente) {
+      final hoy = DateTime.now();
+      final day = '${hoy.year}-${hoy.month.toString().padLeft(2, '0')}-${hoy.day.toString().padLeft(2, '0')}';
+      unawaited(_pushLocalNotif(
+        id: 'driver_update_$day',
+        type: 'update',
+        title: 'Actualizacion disponible',
+        body: 'Hay una nueva version de RapiTaxi Chofer. Actualizala para tener lo ultimo.',
+        once: true,
+      ));
+    }
     await update.mostrarSiHaceFalta(context);
   }
 
@@ -855,6 +899,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _subNotif?.cancel();
     _notif.dispose();
     _nav.dispose();
+    _mapTick.dispose();
 
     _tiposVehiculo.dispose();
     _subRecalc?.cancel();
@@ -985,7 +1030,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
 
     _notif
       ..onExpired = _alExpirarOferta
-      ..onTakenByOther = _alTomarOtroOferta;
+      ..onTakenByOther = _alTomarOtroOferta
+      ..onOverlayReject = _alRechazarDesdeOverlay;
 
     // Si el panel no acepta el aviso, la tarjeta de la app sigue siendo la que
     // manda. Solo se informa en el log, no se rompe nada.
@@ -1175,10 +1221,18 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     if (!mounted) return;
     // Solo la oferta que el chofer tiene en pantalla justifica cerrar algo.
     if (_selectedOffer?.tripId != offer.tripId) return;
+    unawaited(_notif.handleTripExpired(offer.tripId));
+    unawaited(_pushLocalNotif(
+      id: 'offer_expired_${offer.tripId}',
+      type: 'offer_expired',
+      title: 'Solicitud vencida',
+      body: 'La solicitud de viaje vencio. No se acepto a tiempo.',
+      data: {'tripId': offer.tripId},
+      once: true,
+    ));
     _cerrarOfertaExpirada(offer);
-    _mostrarAviso('La oferta a ${_destino(offer)} expiró sin respuesta');
+    _mostrarAviso('La oferta a ${_destino(offer)} expiro sin respuesta');
   }
-
   /// Cierra la tarjeta de una oferta vencida SIN marcarla como perdida.
   ///
   /// La tarjeta roja de "Aceptado por otro chofer" es para la carrera de
@@ -1195,8 +1249,12 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         _lostOffer = null;
         _lostCountdown = 0;
       }
+      _offerCountdown = 0;
+      _offerDeadlineAt = null;
     });
     _refreshRoutes();
+    // Si hay más ofertas en cola, mostrar la siguiente sin esperar al ticker.
+    unawaited(_tick());
   }
 
   /// Otro conductor se llevo el viaje. Para este chofer ya no existe.
@@ -1265,6 +1323,14 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         return _FinOferta.esMia;
       }
       await _notif.handleTripTakenByOther(tripId);
+      unawaited(_pushLocalNotif(
+        id: 'offer_taken_$tripId',
+        type: 'offer_taken',
+        title: 'Viaje tomado por otro chofer',
+        body: 'Otro chofer aceptó el viaje primero.',
+        data: {'tripId': tripId},
+        once: true,
+      ));
       return _FinOferta.tomadaPorOtro;
     }
     if (status == 'cancelled' || status == 'rejected') {
@@ -1272,6 +1338,14 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       return _FinOferta.cancelada;
     }
     await _notif.handleTripExpired(tripId);
+    unawaited(_pushLocalNotif(
+      id: 'offer_expired_$tripId',
+      type: 'offer_expired',
+      title: 'Solicitud vencida',
+      body: 'La solicitud de viaje venció. No se aceptó a tiempo.',
+      data: {'tripId': tripId},
+      once: true,
+    ));
     return _FinOferta.expirada;
   }
 
@@ -1681,7 +1755,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // `fix.rumbo` ya combina sensor y GPS (ver `GeoFix`). Mientras el coche
       // va despacio o esta parado el rumbo no vale nada: mejor no enviarlo y
       // que el cliente conserve el ultimo valido.
-      final rumbo = (fix.velocidadKmh > 3.0 && fix.rumbo != null)
+      final rumbo = ((fix.velocidadKmhSiHay ?? 0) > 3.0 && fix.rumbo != null)
           ? fix.rumbo
           : null;
       // El rumbo que se publica al cliente (WS y /drivers/location) es el
@@ -1692,7 +1766,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       _setDriverPos(
         fix.position,
         rumbo: rumboFiltrado ?? rumbo,
-        velocidadKmh: fix.velocidadKmh,
+        velocidadKmh: fix.velocidadKmhSiHay,
         precisionMetros: fix.accuracy,
       );
     });
@@ -2043,6 +2117,46 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
 
   // ---------------- OFERTA SELECCIONADA ----------------
 
+  /// Asegura el permiso "Mostrar sobre otras apps" al llegar una solicitud.
+  ///
+  /// Sin este permiso, la oferta puede quedar oculta detras de Waze/Maps u
+  /// otras apps. Solo se avisa una vez por sesion para no molestar.
+  Future<void> _asegurarOverlayParaOferta() async {
+    if (_overlayAvisado || !mounted) return;
+    bool puede = false;
+    try {
+      puede = await LocationService.canDrawOverlays();
+    } catch (_) {
+      return;
+    }
+    if (!mounted || puede) return;
+    _overlayAvisado = true;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Mostrar sobre otras apps'),
+        content: const Text(
+          'Para que las solicitudes de viaje aparezcan por encima de otras '
+          'apps (por ejemplo Waze o Google Maps), activa "Mostrar sobre otras '
+          'apps" para RapiTaxi.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Ahora no'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              unawaited(LocationService.requestOverlayPermission());
+            },
+            child: const Text('Abrir ajustes'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _selectOffer(TripOffer offer) {
     // Una oferta vencida no se presenta ni se deja aceptar.
     final restantes = offer.offerExpiresInSecs;
@@ -2063,6 +2177,28 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     });
     _startOfferCountdown();
     _refreshRoutes();
+    unawaited(_asegurarOverlayParaOferta());
+    unawaited(OfertasBackgroundService.mostrarOverlayOferta(
+      tripId: offer.tripId,
+      pickup: (offer.requestAddress?.trim().isNotEmpty == true)
+          ? offer.requestAddress!.trim()
+          : 'Dirección pendiente de confirmar',
+      dropoff: offer.dropoffAddress?.trim(),
+      fare: offer.totalFare?.toStringAsFixed(0),
+      currency: offer.currency,
+      expiresInSecs: _offerCountdown > 0 ? _offerCountdown : maxSecs,
+    ));
+    if (offer.tieneCampana) {
+      final hoy = DateTime.now();
+      final day = '${hoy.year}-${hoy.month.toString().padLeft(2, '0')}-${hoy.day.toString().padLeft(2, '0')}';
+      unawaited(_pushLocalNotif(
+        id: 'driver_bonus_$day',
+        type: 'bonus',
+        title: 'Bonificacion disponible',
+        body: 'Hay bonificaciones disponibles hoy. Entra y revisa.',
+        once: true,
+      ));
+    }
   }
 
   DateTime? _offerDeadlineRaw(TripOffer o) {
@@ -2315,6 +2451,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   bool get _saldoNegativo => (_saldo ?? 0) < 0;
 
   double? _saldo;
+  double? _ultimoSaldoConocido;
+  DateTime? _silenciarAumentoSaldoHasta;
 
   /// Vuelca el estado de la sonda en el widget flotante de red.
   void _alCambiarRed() {
@@ -2331,6 +2469,22 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // arco; el `_saldo` de la pantalla sigue mandando en el bloqueo de
       // aceptacion y en el menu lateral.
       _flotante.actualizarSaldo(valor);
+      final previo = _ultimoSaldoConocido;
+      if (valor != null) {
+        final ahora = DateTime.now();
+        final silenciado = _silenciarAumentoSaldoHasta != null &&
+            ahora.isBefore(_silenciarAumentoSaldoHasta!);
+        if (previo != null && valor > previo + 0.01 && !silenciado) {
+          final delta = valor - previo;
+          unawaited(_pushLocalNotif(
+            id: 'wallet_in_${ahora.millisecondsSinceEpoch}',
+            type: 'wallet_transfer',
+            title: 'Billetera actualizada',
+            body: 'Recibiste ${delta.toStringAsFixed(2)} CUP en tu billetera.',
+          ));
+        }
+        _ultimoSaldoConocido = valor;
+      }
       if (valor != _saldo) setState(() => _saldo = valor);
     } catch (_) {
       // Si el saldo no se puede leer no se bloquea al chofer: el servidor es
@@ -2450,6 +2604,23 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       return e.message.replaceAll(RegExp(r'\s*\(HTTP \d+\)$'), '');
     }
     return '$e';
+  }
+
+  /// El chofer cerro el overlay nativo: equivale a rechazar la oferta.
+  void _alRechazarDesdeOverlay(String tripId) {
+    if (_isAccepting) return;
+    final offer = _ofertaCache[tripId] ??
+        ((_selectedOffer?.tripId == tripId) ? _selectedOffer : null);
+    if (offer != null) {
+      unawaited(_declineOffer(offer));
+      return;
+    }
+    // Sin la oferta en memoria (p. ej. el overlay se mostro en segundo plano):
+    // se marca como rechazada y se cierra el aviso en el acto.
+    _declinedTripIds.add(tripId);
+    _ofertaCache.remove(tripId);
+    unawaited(_notif.resolveTrip(tripId));
+    unawaited(widget.api.declineTrip(tripId, widget.driverId));
   }
 
   Future<void> _declineOffer(TripOffer offer) async {
@@ -2749,6 +2920,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   Future<void> _completeTrip() async {
     final trip = _activeTrip;
     if (trip == null) return;
+    _silenciarAumentoSaldoHasta = DateTime.now().add(const Duration(minutes: 2));
     setState(() {
       _loading = true;
       _error = null;
@@ -2778,6 +2950,16 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // Unico camino al recibo: [_mostrarReciboDeViaje] tiene la guardia
       // `_recibosMostrados`. Antes se abria aqui en directo y, al llegar casi
       // al mismo tiempo el evento WS y el sondeo, aparecia el recibo dos veces.
+      final nHoy = await _incrementarViajesHoy();
+      final shortId = trip.tripId.length > 6 ? trip.tripId.substring(trip.tripId.length - 6).toUpperCase() : trip.tripId.toUpperCase();
+      unawaited(_pushLocalNotif(
+        id: 'trip_completed_${trip.tripId}',
+        type: 'trip_completed',
+        title: 'Viaje completado #$shortId',
+        body: 'Completaste el viaje #$shortId. Hoy llevas $nHoy viaje${nHoy == 1 ? '' : 's'}.',
+        data: {'tripId': trip.tripId, 'shortId': shortId, 'countToday': nHoy},
+        once: true,
+      ));
       await _mostrarReciboDeViaje(trip.tripId, reciboListo: done);
       await _tick();
       await _refreshRoutes();
@@ -3276,37 +3458,41 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
             // Toda la UI flotante de este Stack (menu, GPS, banners, panel
             // inferior) queda como hermana FUERA del mapa.
             Positioned.fill(
-              child: NavigationMapView(
-                // Sin viaje: pitch fijo 45, bearing por movimiento y zoom
-                // dinamico. Los props son informativos porque el widget no
-                // aplica su `moveCamera` en este modo: la animacion la lanza
-                // [_aplicarCamaraLibre] con `animateCamera`.
-                tilt: libre ? CamaraLibre.pitch : _nav.tiltActual,
-                bearing: libre
-                    ? (_bearingLibre ?? 0.0)
-                    : (_nav.rotacionActual ?? 0.0),
-                center: libre
-                    ? _centroLibre
-                    : (_nav.centroActual ?? _driverPos),
-                zoom: libre
-                    ? _zoomLibre
-                    : (_nav.zoomActual ?? ApiConfig.defaultZoom),
-                // Una sola posición dibujada para todos los casos: la del
-                // servicio, ya encajada sobre la calle/ruta y suavizada por
-                // frame. Antes con viaje se pintaba el objetivo sin suavizar y
-                // sin viaje el punto del último anclaje, que se congelaba y
-                // saltaba cada vez que llegaba una respuesta de Supabase.
-                // Lo que se publica al backend y al pasajero sigue siendo la
-                // posición REAL filtrada, no esta.
-                posicionVehiculo: _nav.tieneFix
-                    ? _nav.posicionVisual
-                    : _driverPos,
-                rumboVehiculo: libreActiva
-                    ? (_bearingLibre ?? _rumboParaFlecha())
-                    : _rumboParaFlecha(),
-                camaraLibre: libre,
-                ruta: _rutaVisible,
-                onControlador: (c) => _controlador = c,
+              child: ValueListenableBuilder<int>(
+                valueListenable: _mapTick,
+                builder: (context, _, child) => NavigationMapView(
+                  // Sin viaje: pitch fijo 45, bearing por movimiento y zoom
+                  // dinamico. Los props son informativos porque el widget no
+                  // aplica su `moveCamera` en este modo: la animacion la lanza
+                  // [_aplicarCamaraLibre] con `animateCamera`.
+                  tilt: libre ? CamaraLibre.pitch : _nav.tiltActual,
+                  bearing: libre
+                      ? (_bearingLibre ?? 0.0)
+                      : (_nav.rotacionActual ?? 0.0),
+                  center: libre
+                      ? _centroLibre
+                      : (_nav.centroActual ?? _driverPos),
+                  zoom: libre
+                      ? _zoomLibre
+                      : (_nav.zoomActual ?? ApiConfig.defaultZoom),
+                  // Una sola posición dibujada para todos los casos: la del
+                  // servicio, ya encajada sobre la calle/ruta y suavizada por
+                  // frame. Antes con viaje se pintaba el objetivo sin suavizar y
+                  // sin viaje el punto del último anclaje, que se congelaba y
+                  // saltaba cada vez que llegaba una respuesta de Supabase.
+                  // Lo que se publica al backend y al pasajero sigue siendo la
+                  // posición REAL filtrada, no esta.
+                  posicionVehiculo:
+                      _nav.tieneFix ? _nav.posicionVisual : _driverPos,
+                  rumboVehiculo: libreActiva
+                      ? (_bearingLibre ?? _rumboParaFlecha())
+                      : _rumboParaFlecha(),
+                  camaraLibre: libre,
+                  ruta: _rutaVisible,
+                  rayoRecogida: _rayoRecogida,
+                  rayoDestino: _rayoDestino,
+                  onControlador: (c) => _controlador = c,
+                ),
               ),
             ),
             // El asistente de ruta paso a paso (Fase 3): arriba y centrado,
@@ -3398,8 +3584,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                 child: TopBar(
                   saldo: _saldo,
                   onMenu: () => _scaffoldKey.currentState?.openDrawer(),
-                  onNotifications: _showNotifications,
+                  onNotifications: () => unawaited(_showNotifications()),
                   onSaldoTap: () => unawaited(_refrescarSaldo()),
+                  unreadNotifications: _unreadNotifs,
                 ),
               ),
             if (_activeTrip == null &&
@@ -3530,15 +3717,57 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     );
   }
 
-  void _showNotifications() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(
-          content: Text('No tienes notificaciones por el momento'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+  Future<int> _incrementarViajesHoy() async {
+    final prefs = await SharedPreferences.getInstance();
+    final now = DateTime.now();
+    final key =
+        'driver_trips_done_${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final n = (prefs.getInt(key) ?? 0) + 1;
+    await prefs.setInt(key, n);
+    return n;
+  }
+
+  Future<void> _refreshUnreadNotifs() async {
+    final n = await _notifStore.unreadCount();
+    if (!mounted) return;
+    setState(() => _unreadNotifs = n);
+  }
+
+  Future<void> _pushLocalNotif({
+    required String id,
+    required String type,
+    required String title,
+    required String body,
+    Map<String, dynamic> data = const <String, dynamic>{},
+    bool once = false,
+  }) async {
+    final item = AppNotificationItem(
+      id: id,
+      type: type,
+      title: title,
+      body: body,
+      createdAt: DateTime.now(),
+      read: false,
+      data: data,
+    );
+    bool added = true;
+    if (once) {
+      added = await _notifStore.addOnce(item);
+    } else {
+      await _notifStore.add(item);
+    }
+    if (added) {
+      await _refreshUnreadNotifs();
+    }
+  }
+
+  Future<void> _showNotifications() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const NotificationsScreen(),
+      ),
+    );
+    await _refreshUnreadNotifs();
   }
 
   Widget _buildOfferOverlay() {

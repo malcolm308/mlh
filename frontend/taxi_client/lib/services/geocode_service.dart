@@ -52,9 +52,124 @@ class GeocodeService {
     if (trimmed.length < 2) return const [];
     final nearLat = near?.latitude;
     final nearLon = near?.longitude;
-    final key = '${trimmed.toLowerCase()}|${nearLat ?? ''}|${nearLon ?? ''}|$limit';
+    final key =
+        '${trimmed.toLowerCase()}|${nearLat ?? ''}|${nearLon ?? ''}|$limit';
     if (_cache.containsKey(key)) return _cache[key]!;
 
+    final tieneKey = ApiConfig.mapTilerApiKey.isNotEmpty;
+
+    List<GeoPlace> backend = const [];
+    Object? backendError;
+    List<GeoPlace> externos = const [];
+
+    if (tieneKey) {
+      // Consulta en paralelo: el backend prioriza calles locales y MapTiler
+      // cubre POIs/lugares por nombre ("Hotel Habana Libre", "El Laurel",
+      // etc.). No se toca el backend ni sus endpoints.
+      await Future.wait([
+        () async {
+          try {
+            backend = await _searchBackend(
+              trimmed,
+              nearLat: nearLat,
+              nearLon: nearLon,
+              limit: limit,
+            );
+          } catch (e) {
+            backendError = e;
+          }
+        }(),
+        () async {
+          externos = await _searchMapTiler(
+            trimmed,
+            nearLat: nearLat,
+            nearLon: nearLon,
+            limit: limit,
+          );
+        }(),
+      ]);
+    } else {
+      try {
+        backend = await _searchBackend(
+          trimmed,
+          nearLat: nearLat,
+          nearLon: nearLon,
+          limit: limit,
+        );
+      } catch (e) {
+        backendError = e;
+      }
+    }
+
+    var places = backend;
+    if (tieneKey) {
+      final hayMatchExterno = externos.any((e) => _coincideNombre(e, trimmed));
+      final priorizarExternos = backend.isEmpty ||
+          _pareceBusquedaDeLugar(trimmed) ||
+          backendError != null ||
+          hayMatchExterno;
+      places = priorizarExternos
+          ? _mergePlaces(externos, backend, limit)
+          : _mergePlaces(backend, externos, limit);
+    }
+
+    final err = backendError;
+    if (places.isEmpty && err != null) {
+      if (err is GeocodeException) throw err;
+      throw GeocodeException('No se pudo consultar el servidor: $err');
+    }
+
+    _cache[key] = places;
+    return places;
+  }
+
+  /// Heurística barata: nombres con varias palabras o palabras típicas de
+  /// lugar suelen ser POIs, no calles.
+  static bool _pareceBusquedaDeLugar(String q) {
+    final lower = q.toLowerCase();
+    const pistas = [
+      'hotel',
+      'restaurante',
+      'bar',
+      'cafeteria',
+      'cafe',
+      'hospital',
+      'clinica',
+      'parque',
+      'escuela',
+      'universidad',
+      'tienda',
+      'mercado',
+      'aeropuerto',
+      'terminal',
+      'museo',
+      'habana libre',
+    ];
+    if (pistas.any(lower.contains)) return true;
+    return q.trim().split(RegExp(r'\s+')).length >= 3;
+  }
+
+  /// `true` cuando el resultado externo coincide claramente con lo buscado.
+  /// Evita que POIs como "El Laurel" queden enterrados bajo resultados de
+  /// calles del backend.
+  static bool _coincideNombre(GeoPlace p, String query) {
+    final q = query.toLowerCase().trim();
+    if (q.length < 3) return false;
+    final name = p.displayName.toLowerCase();
+    final short = (p.shortLabel ?? '').toLowerCase();
+    if (name.contains(q) || short.contains(q)) return true;
+    final tokens = q.split(RegExp(r'\s+')).where((t) => t.length >= 3).toList();
+    if (tokens.isEmpty) return false;
+    final hits = tokens.where((t) => name.contains(t) || short.contains(t)).length;
+    return hits >= tokens.length && hits >= 1;
+  }
+
+  static Future<List<GeoPlace>> _searchBackend(
+    String trimmed, {
+    double? nearLat,
+    double? nearLon,
+    required int limit,
+  }) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}/geo/buscar').replace(
       queryParameters: {
         'q': trimmed,
@@ -68,9 +183,7 @@ class GeocodeService {
       final resp = await http
           .get(uri, headers: {'Accept': 'application/json'})
           .timeout(const Duration(seconds: 12));
-      if (resp.statusCode != 200) {
-        throw http.ClientException('HTTP ${resp.statusCode} en /geo/buscar');
-      }
+      if (resp.statusCode != 200) return const [];
       final json = jsonDecode(resp.body) as Map<String, dynamic>;
       if (json['ok'] != true) return const [];
       final resultados = json['resultados'] as List? ?? const [];
@@ -80,20 +193,94 @@ class GeocodeService {
         final latv = (r['lat'] as num?)?.toDouble();
         final lngv = (r['lng'] as num?)?.toDouble();
         if (latv == null || lngv == null) continue;
-        final short = r['short_label']?.toString() ?? r['display_name']?.toString();
+        final short =
+            r['short_label']?.toString() ?? r['display_name']?.toString();
         final display = r['display_name']?.toString() ?? short ?? '';
-        places.add(GeoPlace(lat: latv, lng: lngv, displayName: display, shortLabel: short));
+        places.add(GeoPlace(
+          lat: latv,
+          lng: lngv,
+          displayName: display,
+          shortLabel: short,
+        ));
       }
-      _cache[key] = places;
       return places;
     } catch (e) {
-      // Se propaga el error para que la UI pueda avisar al usuario.
+      // Si el backend falla, el caller puede usar el fallback externo.
       throw GeocodeException('No se pudo consultar el servidor: $e');
     }
   }
 
+  static Future<List<GeoPlace>> _searchMapTiler(
+    String trimmed, {
+    double? nearLat,
+    double? nearLon,
+    required int limit,
+  }) async {
+    final key = ApiConfig.mapTilerApiKey;
+    if (key.isEmpty) return const [];
+    final params = <String, String>{
+      'key': key,
+      'limit': '$limit',
+      'language': 'es',
+      'country': 'cu',
+      'types': 'poi,address,place,street',
+    };
+    if (nearLon != null && nearLat != null) {
+      params['proximity'] = '$nearLon,$nearLat';
+    }
+    final uri = Uri.https('api.maptiler.com', '/geocoding/$trimmed.json', params);
+    try {
+      final resp = await http
+          .get(uri, headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return const [];
+      final json = jsonDecode(resp.body) as Map<String, dynamic>;
+      final features = json['features'] as List? ?? const [];
+      final places = <GeoPlace>[];
+      for (final f in features) {
+        if (f is! Map) continue;
+        final center = f['center'];
+        if (center is! List || center.length < 2) continue;
+        final lngv = (center[0] as num?)?.toDouble();
+        final latv = (center[1] as num?)?.toDouble();
+        if (latv == null || lngv == null) continue;
+        final display = (f['place_name'] ?? f['text'] ?? '').toString().trim();
+        final short = (f['text'] ?? display).toString().trim();
+        if (display.isEmpty) continue;
+        places.add(GeoPlace(
+          lat: latv,
+          lng: lngv,
+          displayName: display,
+          shortLabel: short.isEmpty ? display : short,
+        ));
+      }
+      return places;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static List<GeoPlace> _mergePlaces(
+    List<GeoPlace> primary,
+    List<GeoPlace> secondary,
+    int limit,
+  ) {
+    final out = <GeoPlace>[...primary];
+    for (final p in secondary) {
+      final yaEsta = out.any((e) {
+        final cerca = (e.lat - p.lat).abs() < 0.0005 &&
+            (e.lng - p.lng).abs() < 0.0005;
+        final mismoNombre = e.displayName.toLowerCase().trim() ==
+            p.displayName.toLowerCase().trim();
+        return cerca || mismoNombre;
+      });
+      if (!yaEsta) out.add(p);
+      if (out.length >= limit) break;
+    }
+    return out.take(limit).toList();
+  }
+
   static Future<String?> reverse(LatLng p) async {
-    if (!ApiConfig.inMapArea(p)) return null;
     try {
       final res = await _guarded(
         () => ApiClient.get('/geo/direccion?lat=${p.latitude}&lon=${p.longitude}'),

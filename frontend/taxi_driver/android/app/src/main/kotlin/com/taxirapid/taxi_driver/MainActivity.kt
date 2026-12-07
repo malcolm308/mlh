@@ -16,10 +16,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
+import android.view.View
+import android.view.ViewGroup
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.maplibre.android.maps.MapView
+import org.maplibre.android.offline.OfflineManager
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -91,9 +95,23 @@ class MainActivity : FlutterActivity() {
 
         /** Etiqueta de posicion del modo flota y de las consultas puntuales. */
         const val MODO_FLOTA = "flota"
+
+        /** Canal para ampliar la cache nativa del mapa. */
+        const val TUNING_CHANNEL = "taxirapid/map_tuning"
+
+        /**
+         * Tamano maximo de la cache ambiental de MapLibre.
+         *
+         * El valor por defecto (50 MB) se llena con pocas vueltas por la ciudad
+         * y obliga a volver a descargar teselas ya vistas. 512 MB guarda de
+         * sobra el area urbana y las fuentes/sprites sin reservar memoria RAM.
+         * No aumenta peticiones: solo evita repetir las que ya se hicieron.
+         */
+        const val AMBIENT_CACHE_BYTES = 512L * 1024 * 1024
     }
 
     private var channel: MethodChannel? = null
+    private var tuningChannel: MethodChannel? = null
     private var pendingPermission: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastFix = AtomicReference<Location?>(null)
@@ -113,6 +131,7 @@ class MainActivity : FlutterActivity() {
 
     /** Listener del MODO NAVEGACION (1 Hz). Ver [listener]. */
     private var listenerNav: LocationListener? = null
+    private var listenerNavNetwork: LocationListener? = null
 
     private var currentTimeout: Runnable? = null
 
@@ -157,30 +176,16 @@ class MainActivity : FlutterActivity() {
     private var ultimoEnMarchaMs = 0L
 
     /**
-     * Tarea periodica que evalua la pausa por parado y reengancha el GPS.
+     * Mantiene vivo el GPS de navegacion.
      *
-     * Corre cada 2 s, suficiente para no penalizar la bateria y para que la
-     * reanudacion tras arrancar sea casi inmediata.
+     * Antes se pausaba tras 10 s parado y se reanudaba con un detector de 5 m,
+     * lo que retrasaba el arranque/giro. En navegacion se mantiene 1 Hz activo.
      */
     private val tareaParado = object : Runnable {
         override fun run() {
             if (!navActivo) return
-            val ahora = SystemClock.elapsedRealtime()
-
             if (listenerNav == null) {
-                // El GPS de navegacion esta en pausa por parado. Sin listener no
-                // llegan fixes, asi que `ultimoEnMarchaMs` (y con el la rama de
-                // reanudacion de mas abajo) se quedaba congelado en el pasado y
-                // el GPS nunca volvia a arrancar: la ubicacion quedaba estatica
-                // para siempre. Aqui se deja un sondeo minimo que detecta el
-                // arranque.
-                detectarMovimiento()
-            } else if (ahora - ultimoEnMarchaMs >= PAUSA_PARADO_MS) {
-                // Mas de 10 s sin moverse: pausar el GPS a 1 Hz. El detector
-                // barato (1,5 s / 5 m) consume casi nada mientras este parado.
-                runCatching { locationManager?.removeUpdates(listenerNav!!) }
-                listenerNav = null
-                detectarMovimiento()
+                reanudarNavegacion()
             }
             mainHandler.postDelayed(this, 2000L)
         }
@@ -194,6 +199,22 @@ class MainActivity : FlutterActivity() {
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).apply {
             setMethodCallHandler { call, result -> onCall(call, result) }
         }
+        tuningChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TUNING_CHANNEL).apply {
+                setMethodCallHandler { call, result ->
+                    if (call.method == "tune") {
+                        tuneMapLibre(0)
+                        result.success(true)
+                    } else {
+                        result.notImplemented()
+                    }
+                }
+            }
+        // Overlay real de ofertas (SYSTEM_ALERT_WINDOW). Registrado aquí para el
+        // engine de UI; GeneratedPluginRegistrant lo registra en engines de background.
+        try {
+            flutterEngine.plugins.add(OfferOverlayPlugin())
+        } catch (_: Throwable) {}
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     }
 
@@ -204,8 +225,65 @@ class MainActivity : FlutterActivity() {
         sensorListener = null
         channel?.setMethodCallHandler(null)
         channel = null
+        tuningChannel?.setMethodCallHandler(null)
+        tuningChannel = null
         sensorManager = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    // ---------------- RENDIMIENTO DEL MAPA ----------------
+
+    /**
+     * Aumenta la cache ambiental de teselas y deja activa la cache en memoria.
+     *
+     * Se hace desde nativo porque maplibre_gl 0.27.1 no expone el tamano de la
+     * cache ambiental en Dart. No se activa precarga ni se suben las descargas
+     * simultaneas: la cache SOLO evita repetir peticiones ya hechas.
+     * La vista del mapa puede tardar unos frames en colgarse del arbol, asi
+     * que se reintenta brevemente.
+     */
+    private fun tuneMapLibre(attempt: Int) {
+        try {
+            OfflineManager.getInstance(applicationContext).setMaximumAmbientCacheSize(
+                AMBIENT_CACHE_BYTES,
+                object : OfflineManager.FileSourceCallback {
+                    override fun onSuccess() {}
+                    override fun onError(message: String) {}
+                }
+            )
+        } catch (_: Throwable) {
+            // Sin cache ampliada el mapa sigue funcionando con el valor previo.
+        }
+
+        val mapViews = ArrayList<MapView>()
+        collectMapViews(window.decorView, mapViews)
+        if (mapViews.isEmpty()) {
+            if (attempt < 12) {
+                mainHandler.postDelayed({ tuneMapLibre(attempt + 1) }, 250L)
+            }
+            return
+        }
+        for (view in mapViews) {
+            view.getMapAsync { map ->
+                try {
+                    map.setTileCacheEnabled(true)
+                } catch (_: Throwable) {
+                    // Un motor que rechace el ajuste sigue renderizando igual.
+                }
+            }
+        }
+    }
+
+    private fun collectMapViews(view: View, out: MutableList<MapView>) {
+        if (view is MapView) {
+            out.add(view)
+            return
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                collectMapViews(view.getChildAt(i), out)
+            }
+        }
     }
 
     private fun onCall(call: MethodCall, result: MethodChannel.Result) {
@@ -252,6 +330,15 @@ class MainActivity : FlutterActivity() {
                 startActivity(intent)
                 result.success(true)
             }
+            // "Mostrar sobre otras apps": necesario para que la oferta se vea
+            // por encima de Waze/Maps/otras apps cuando el chofer esta
+            // navegando. Se comprueba y, si falta, se abre la pantalla de
+            // ajustes del sistema para que el chofer lo conceda.
+            "canDrawOverlays" -> result.success(canDrawOverlays())
+            "requestOverlayPermission" -> {
+                requestOverlayPermission()
+                result.success(true)
+            }
             else -> result.notImplemented()
         }
     }
@@ -286,6 +373,47 @@ class MainActivity : FlutterActivity() {
             ),
             REQ_LOCATION
         )
+    }
+
+    // ---------------- OVERLAY (mostrar sobre otras apps) ----------------
+
+    /**
+     * `true` si la app puede dibujar sobre otras apps.
+     *
+     * Necesario para que una solicitud de viaje se vea aunque el chofer este
+     * en Waze/Maps u otra app. En < Android M se concede al instalar.
+     */
+    private fun canDrawOverlays(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return android.provider.Settings.canDrawOverlays(this)
+    }
+
+    /**
+     * Abre la pantalla del sistema donde el chofer concede "Mostrar sobre
+     * otras apps" para esta app. No se puede conceder por dialogo normal:
+     * Android exige que el usuario lo active en Ajustes.
+     */
+    private fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (canDrawOverlays()) return
+        try {
+            val intent = android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:$packageName")
+            )
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Throwable) {
+            // En algunos ROMs la pantalla por paquete falla; abrimos la lista
+            // general de apps con permiso de overlay.
+            try {
+                val intent = android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION
+                )
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            } catch (_: Throwable) {}
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -487,24 +615,47 @@ class MainActivity : FlutterActivity() {
     /** Registra (o reactiva) las actualizaciones de posicion a 1 Hz. */
     private fun reanudarNavegacion() {
         if (!navActivo) return
-        // Si ya esta escuchando, no se toca: el detector de movimiento llama a
-        // este metodo cada vez que avanza, y re-registrar el listener en cada
-        // llamada lo que haria es desconectar y reconectar el GPS sin parar.
-        if (listenerNav != null) return
+        // Si ya esta escuchando, no se toca.
+        if (listenerNav != null || listenerNavNetwork != null) return
         val lm = locationManager ?: return
-        val provider = pickProvider() ?: return
-        // Solo se sustituye el listener de NAVEGACION. El del modo flota se
-        // respeta: ambos estan activos a la vez y cada uno con su ritmo.
-        listenerNav?.let { runCatching { lm.removeUpdates(it) } }
-        val l = object : LocationListener {
+
+        val gps = object : LocationListener {
             override fun onLocationChanged(location: Location) = emit(location, MODO_NAV)
             override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
             override fun onProviderEnabled(p: String) {}
             override fun onProviderDisabled(p: String) {}
         }
-        runCatching {
-            lm.requestLocationUpdates(provider, NAV_INTERVAL_MS, 0f, l, mainLooper)
-        }.onSuccess { listenerNav = l }
+        val net = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                // Red solo como complemento: si GPS ya dio un fix reciente, evita ruido.
+                val last = lastFix.get()
+                val reciente = last != null &&
+                    (SystemClock.elapsedRealtime() - (last.elapsedRealtimeNanos / 1000000L)) < 2500L &&
+                    last.provider == LocationManager.GPS_PROVIDER
+                if (!reciente) emit(location, MODO_NAV)
+            }
+            override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+            override fun onProviderEnabled(p: String) {}
+            override fun onProviderDisabled(p: String) {}
+        }
+
+        var registrado = false
+        if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            runCatching {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, NAV_INTERVAL_MS, 0f, gps, mainLooper)
+            }.onSuccess { listenerNav = gps; registrado = true }
+        }
+        if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            runCatching {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, net, mainLooper)
+            }.onSuccess { listenerNavNetwork = net; registrado = true }
+        }
+        if (!registrado) {
+            val provider = pickProvider() ?: return
+            runCatching {
+                lm.requestLocationUpdates(provider, NAV_INTERVAL_MS, 0f, gps, mainLooper)
+            }.onSuccess { listenerNav = gps }
+        }
     }
 
     /** Corta GPS y sensor: el viaje se termino, cancelo o la app se cierra. */
@@ -514,6 +665,8 @@ class MainActivity : FlutterActivity() {
         mainHandler.removeCallbacks(tareaVigilarSensor)
         listenerNav?.let { runCatching { locationManager?.removeUpdates(it) } }
         listenerNav = null
+        listenerNavNetwork?.let { runCatching { locationManager?.removeUpdates(it) } }
+        listenerNavNetwork = null
         detenerDetector()
         sensorManager?.unregisterListener(sensorListener)
         sensorListener = null

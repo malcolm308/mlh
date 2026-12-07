@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show DartPluginRegistrant;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
@@ -20,7 +21,7 @@ import 'token_store.dart';
 /// "Bad notification for startForeground" y la app se cierra en el instante
 /// de activar "En linea". Se crea con importancia `low`: silencioso y
 /// silencio, solo el "RapiTaxi: Buscando viajes..."; las ofertas usan el
-/// canal `trip_offers_v3` con el tono spacebell.
+/// canal `trip_offers_v5` con el tono spacebell.
 Future<void> crearCanalServicio() async {
   final plugin = FlutterLocalNotificationsPlugin();
   await plugin
@@ -56,7 +57,7 @@ Future<void> crearCanalServicio() async {
 ///  * Mientras el latido corre (app viva), el servicio no consulta nada: una
 ///    sola maquina sondea, sin peticiones duplicadas ni avisos dobles.
 ///
-/// Los avisos usan el MISMO canal (`trip_offers_v3`) y el mismo id numérico
+/// Los avisos usan el MISMO canal (`trip_offers_v5`) y el mismo id numérico
 /// que los de la pantalla (hash del `trip_id`), de modo que si llegan a
 /// solaparse, Android reemplaza uno por otro en lugar de acumular dos.
 class OfertasBackgroundService {
@@ -110,7 +111,7 @@ class OfertasBackgroundService {
     _configurado = true;
     // La notificacion persistente usa su propio canal sin sonido ni
     // vibracion: SOLO avisa de que el servicio vive. Las ofertas usan el
-    // canal `trip_offers_v3` del plugin de notificaciones, con el tono
+    // canal `trip_offers_v5` del plugin de notificaciones, con el tono
     // `spacebell`.
     await _service.configure(
       androidConfiguration: AndroidConfiguration(
@@ -146,6 +147,7 @@ class OfertasBackgroundService {
   }
 
   Future<void> detener() async {
+    unawaited(OfertasBackgroundService.ocultarTodosOverlays());
     try {
       if (await _service.isRunning()) {
         _service.invoke('stopService');
@@ -218,6 +220,42 @@ class OfertasBackgroundService {
       await prefs.remove(prefViajeAsignado);
     } catch (_) {}
   }
+
+  static const MethodChannel _overlayCanal = MethodChannel('taxirapid/overlay');
+
+  static Future<void> ocultarOverlayOferta(String tripId) async {
+    try {
+      await _overlayCanal.invokeMethod<bool>('hideOffer', <String, dynamic>{
+        'tripId': tripId,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> ocultarTodosOverlays() async {
+    try {
+      await _overlayCanal.invokeMethod<bool>('hideAll');
+    } catch (_) {}
+  }
+
+  static Future<void> mostrarOverlayOferta({
+    required String tripId,
+    required String pickup,
+    String? dropoff,
+    String? fare,
+    String? currency,
+    required int expiresInSecs,
+  }) async {
+    try {
+      await _overlayCanal.invokeMethod<bool>('showOffer', <String, dynamic>{
+        'tripId': tripId,
+        'pickup': pickup,
+        'dropoff': dropoff,
+        'fare': fare,
+        'currency': currency,
+        'expiresInSecs': expiresInSecs,
+      });
+    } catch (_) {}
+  }
 }
 
 /// Punto de entrada del isolate background. El icono `@pragma` evita que
@@ -252,6 +290,7 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
   // Estado local del servicio: ofertas que avisaron y a la que hay que
   // retirar al caducar. Vive SOLO en este isolate.
   final Map<String, Timer> timers = {};
+  final Map<String, Timer> repetidores = {};
   final Set<String> avisadas = {};
 
   // Asignaciones ya avisadas. Se siembra con la ultima persistida para que un
@@ -260,15 +299,27 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
     if (yaNotificado != null && yaNotificado.isNotEmpty) yaNotificado,
   };
 
-  void retirar(String tripId) {
+  void retirar(String tripId, {bool registrarExpirada = false}) {
     timers.remove(tripId)?.cancel();
+    repetidores.remove(tripId)?.cancel();
     if (avisadas.remove(tripId)) {
       unawaited(aviso.cancelar(tripId));
+      if (registrarExpirada) {
+        unawaited(_guardarNotificacionLocal(
+          id: 'offer_expired_$tripId',
+          type: 'offer_expired',
+          title: 'Solicitud vencida',
+          body: 'La solicitud de viaje vencio. No se acepto a tiempo.',
+        ));
+      }
     }
+    unawaited(_ocultarOverlayOferta(tripId));
   }
 
   // Marca de corte: si el latido de la pantalla corre, no sondeamos ofertas.
-  const corteLatido = Duration(seconds: 15);
+  // 6s: si la UI se congela al pasar a background, el servicio toma relevo rapido
+  // para mostrar overlay/notificacion sin esperar tanto.
+  const corteLatido = Duration(seconds: 6);
   Future<bool> latidoFresco() async {
     final p = await SharedPreferences.getInstance();
     final ts = p.getInt(OfertasBackgroundService._prefPollTs) ?? 0;
@@ -289,6 +340,43 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
     return latidoFresco();
   }
 
+  /// El chofer pulso "Cerrar" en el overlay: se rechaza la carrera.
+  ///
+  /// Si la UI esta viva, ella tiene la oferta en memoria y actualiza la
+  /// tarjeta; aqui solo se hace el rechazo cuando la pantalla esta congelada
+  /// o cerrada.
+  Future<void> rechazarDesdeOverlay(String tripId) async {
+    if (await enPrimerPlano()) return;
+    timers.remove(tripId)?.cancel();
+    repetidores.remove(tripId)?.cancel();
+    avisadas.remove(tripId);
+    unawaited(aviso.cancelar(tripId));
+    unawaited(_ocultarOverlayOferta(tripId));
+    if (driverId.isEmpty) return;
+    try {
+      final t = (await TokenStore.instance.leerAccess()) ?? token;
+      if (t.isEmpty) return;
+      await http
+          .post(
+            Uri.parse(
+                '${ApiConfig.baseUrl}/trips/$tripId/decline?driver_id=$driverId'),
+            headers: {'Authorization': 'Bearer $t'},
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {}
+  }
+
+  // El boton "Cerrar" del overlay nativo llega por el mismo canal.
+  _overlayChannel.setMethodCallHandler((call) async {
+    if (call.method == 'offerRejected') {
+      final tripId = call.arguments?.toString();
+      if (tripId != null && tripId.isNotEmpty) {
+        unawaited(rechazarDesdeOverlay(tripId));
+      }
+    }
+    return null;
+  });
+
   /// Notificacion local de alta prioridad: el viaje ya es de este chofer.
   Future<void> avisarAsignado(String tripId, String recogida) async {
     if (!asignadasAvisadas.add(tripId)) return;
@@ -296,6 +384,7 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
     // El viaje ya no es una oferta: retirar el aviso de oferta del mismo id,
     // que se calcula con otro espacio numerico.
     await aviso.cancelar(tripId);
+    await _ocultarOverlayOferta(tripId);
     final p = await SharedPreferences.getInstance();
     await p.setString(OfertasBackgroundService._prefForceNotified, tripId);
     await p.setString(OfertasBackgroundService.prefViajeAsignado, tripId);
@@ -378,19 +467,21 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
 
   servicio.on('stopService').listen((_) {
     ws.detener();
+    unawaited(_ocultarTodosOverlays());
     servicio.stopSelf();
   });
 
   Timer.periodic(const Duration(seconds: 4), (_) async {
     try {
+      final primerPlano = await enPrimerPlano();
       // En segundo plano (o con la app congelada) se vigila la asignacion
-      // manual aunque el latido siga fresco: un telefono minimizado no es un
-      // telefono visible.
-      if (!await enPrimerPlano()) {
+      // manual y se sondea ofertas. Si la UI está activa en primer plano, ella
+      // se encarga.
+      if (!primerPlano) {
         await revisarAsignacionPorHttp();
+      } else {
+        return;
       }
-
-      if (await latidoFresco()) return;
 
       final p = await SharedPreferences.getInstance();
       final lat = p.getDouble(OfertasBackgroundService._prefLastLat);
@@ -435,18 +526,25 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
         if (!idsVivos.contains(id)) retirar(id);
       }
 
-      // Lo nuevo: avisar.
+      // Una sola oferta activa a la vez (cola): si ya hay una sonando/mostrada,
+      // no se superponen otras. Al expirar/rechazarse desaparecerá del listado
+      // y el siguiente ciclo tomará la próxima.
+      if (avisadas.isNotEmpty) return;
+
+      // Lo nuevo: avisar (primera oferta válida).
       for (final j in list) {
         if (j is! Map) continue;
         final tripId = j['trip_id']?.toString();
         if (tripId == null || tripId.isEmpty || avisadas.contains(tripId)) {
           continue;
         }
-        final rec = _recogidaDe(j);
         final segs = _expiresDe(j);
-        await aviso.mostrar(tripId, rec);
+        // Sin notificacion del sistema: el aviso y el timbre los da el overlay
+        // nativo (que los repite por su cuenta cada 10 s).
+        await _mostrarOverlayOferta(tripId, j, segs);
         avisadas.add(tripId);
-        timers[tripId] = Timer(Duration(seconds: segs), () => retirar(tripId));
+        timers[tripId] = Timer(Duration(seconds: segs), () => retirar(tripId, registrarExpirada: true));
+        break;
       }
     } catch (_) {
       // Un ciclo que falle se reintenta en el siguiente; el chofer no debe
@@ -571,6 +669,72 @@ int _expiresDe(Map j) {
   return 360;
 }
 
+const MethodChannel _overlayChannel = MethodChannel('taxirapid/overlay');
+const String _kLocalNotifs = 'local_notifications_v1';
+
+Future<void> _guardarNotificacionLocal({
+  required String id,
+  required String type,
+  required String title,
+  required String body,
+}) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kLocalNotifs);
+    final list = <Map<String, dynamic>>[];
+    if (raw != null && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final e in decoded) {
+          if (e is Map) list.add(e.map((k, v) => MapEntry(k.toString(), v)));
+        }
+      }
+    }
+    list.removeWhere((e) => e['id']?.toString() == id);
+    list.insert(0, {
+      'id': id,
+      'type': type,
+      'title': title,
+      'body': body,
+      'createdAt': DateTime.now().toIso8601String(),
+      'read': false,
+      'data': <String, dynamic>{},
+    });
+    if (list.length > 120) list.removeRange(120, list.length);
+    await prefs.setString(_kLocalNotifs, jsonEncode(list));
+  } catch (_) {}
+}
+
+Future<void> _mostrarOverlayOferta(String tripId, Map j, int segs) async {
+  try {
+    final fare = j['total_fare'];
+    await _overlayChannel.invokeMethod<bool>('showOffer', <String, dynamic>{
+      'tripId': tripId,
+      'pickup': _recogidaDe(j),
+      'dropoff': j['dropoff_address']?.toString(),
+      'fare': fare?.toString(),
+      'currency': j['currency']?.toString(),
+      'expiresInSecs': segs,
+    });
+  } catch (_) {
+    // Overlay no disponible (permiso, canal, o engine): la notificación sigue.
+  }
+}
+
+Future<void> _ocultarOverlayOferta(String tripId) async {
+  try {
+    await _overlayChannel.invokeMethod<bool>('hideOffer', <String, dynamic>{
+      'tripId': tripId,
+    });
+  } catch (_) {}
+}
+
+Future<void> _ocultarTodosOverlays() async {
+  try {
+    await _overlayChannel.invokeMethod<bool>('hideAll');
+  } catch (_) {}
+}
+
 /// Panel de notificaciones del isolate del servicio.
 ///
 /// Se instancia aparte del `PlatformNotificationPort` de la pantalla a
@@ -587,12 +751,13 @@ class _AvisosService {
       android: AndroidInitializationSettings('@mipmap/ic_launcher'),
     ));
     final canal = AndroidNotificationChannel(
-      'trip_offers_v3',
+      'trip_offers_v5',
       'Ofertas de viaje',
       description: 'Aviso de una nueva oferta de viaje.',
       importance: Importance.max,
       playSound: true,
       sound: RawResourceAndroidNotificationSound('spacebell'),
+      audioAttributesUsage: AudioAttributesUsage.alarm,
       enableVibration: true,
       vibrationPattern: Int64List.fromList([0, 700, 400, 700]),
       enableLights: true,
@@ -602,16 +767,17 @@ class _AvisosService {
             AndroidFlutterLocalNotificationsPlugin>()
         ?.createNotificationChannel(canal);
 
-    // Canal PROPIO del viaje asignado. No se reutiliza `trip_offers_v3`
+    // Canal PROPIO del viaje asignado. No se reutiliza `trip_offers_v5`
     // porque Android fija la importancia y el texto del canal al crearlo, y
     // aqui el aviso es mas urgente y persistente que una oferta.
     final canalAsignado = AndroidNotificationChannel(
-      'trip_assigned_v1',
+      'trip_assigned_v2',
       'Viajes asignados',
       description: 'Aviso de un viaje asignado manualmente por el administrador.',
       importance: Importance.max,
       playSound: true,
       sound: RawResourceAndroidNotificationSound('spacebell'),
+      audioAttributesUsage: AudioAttributesUsage.alarm,
       enableVibration: true,
       vibrationPattern: Int64List.fromList([0, 900, 300, 900, 300, 900]),
       enableLights: true,
@@ -629,33 +795,6 @@ class _AvisosService {
   int _idAsignado(String tripId) =>
       ('force_$tripId').hashCode & 0x7fffffff;
 
-  Future<void> mostrar(String tripId, String rec) async {
-    await init();
-    final detalles = AndroidNotificationDetails(
-      'trip_offers_v3',
-      'Ofertas de viaje',
-      channelDescription: 'Aviso de una nueva oferta de viaje.',
-      importance: Importance.max,
-      priority: Priority.max,
-      playSound: true,
-      sound: RawResourceAndroidNotificationSound('spacebell'),
-      enableVibration: true,
-      vibrationPattern: Int64List.fromList([0, 700, 400, 700]),
-      enableLights: true,
-      visibility: NotificationVisibility.public,
-      timeoutAfter: OfertasBackgroundService.ttlAviso * 1000,
-      styleInformation:
-          BigTextStyleInformation('Recogida en: $rec'),
-    );
-    await _plugin.show(
-      _idDe(tripId),
-      '¡Nuevo Viaje!',
-      'Recogida en: $rec',
-      NotificationDetails(android: detalles),
-      payload: tripId,
-    );
-  }
-
   Future<void> cancelar(String tripId) => _plugin.cancel(_idDe(tripId));
 
   /// Aviso de alta prioridad: el administrador te asigno este viaje.
@@ -665,7 +804,7 @@ class _AvisosService {
   Future<void> mostrarAsignado(String tripId, String rec) async {
     await init();
     final detalles = AndroidNotificationDetails(
-      'trip_assigned_v1',
+      'trip_assigned_v2',
       'Viajes asignados',
       channelDescription:
           'Aviso de un viaje asignado manualmente por el administrador.',
@@ -673,6 +812,7 @@ class _AvisosService {
       priority: Priority.max,
       playSound: true,
       sound: RawResourceAndroidNotificationSound('spacebell'),
+      audioAttributesUsage: AudioAttributesUsage.alarm,
       enableVibration: true,
       vibrationPattern: Int64List.fromList([0, 900, 300, 900, 300, 900]),
       enableLights: true,

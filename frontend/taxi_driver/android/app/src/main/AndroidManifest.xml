@@ -29,6 +29,11 @@
          primer plano (mas abajo) es solo para seguir en linea y con GPS. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- Mostrar sobre otras apps: al llegar una solicitud de viaje, la app
+         puede aparecer por encima de Waze/Maps u otras apps si el chofer
+         concede este permiso en Ajustes (Android lo pide como acceso especial,
+         no con un dialogo normal). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
 
     <!-- ================= Servicio en primer plano =================
          Mantiene el sondeo de ofertas vivo cuando la app pasa a segundo

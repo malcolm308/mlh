@@ -10,10 +10,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.maplibre.android.maps.MapView
+import org.maplibre.android.offline.OfflineManager
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -26,11 +30,24 @@ class MainActivity : FlutterActivity() {
 
     private companion object {
         const val CHANNEL = "taxirapid/location"
+        const val TUNING_CHANNEL = "taxirapid/map_tuning"
         const val REQ_LOCATION = 4711
         const val DEFAULT_TIMEOUT_MS = 12000L
+
+        /**
+         * Tamano maximo de la cache ambiental de MapLibre.
+         *
+         * El valor por defecto (50 MB) se llena con pocas vueltas por la ciudad
+         * y obliga a volver a descargar teselas ya vistas. 512 MB guarda de
+         * sobra el area urbana y las fuentes/sprites sin reservar memoria RAM:
+         * es un limite en disco del que el motor va purgando lo mas viejo.
+         * No aumenta peticiones: solo evita repetir las que ya se hicieron.
+         */
+        const val AMBIENT_CACHE_BYTES = 512L * 1024 * 1024
     }
 
     private var channel: MethodChannel? = null
+    private var tuningChannel: MethodChannel? = null
     private var pendingPermission: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastFix = AtomicReference<Location?>(null)
@@ -45,13 +62,81 @@ class MainActivity : FlutterActivity() {
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).apply {
             setMethodCallHandler { call, result -> onCall(call, result) }
         }
+        tuningChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TUNING_CHANNEL).apply {
+                setMethodCallHandler { call, result ->
+                    if (call.method == "tune") {
+                        tuneMapLibre(0)
+                        result.success(true)
+                    } else {
+                        result.notImplemented()
+                    }
+                }
+            }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         stopUpdates()
         channel?.setMethodCallHandler(null)
         channel = null
+        tuningChannel?.setMethodCallHandler(null)
+        tuningChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    // ---------------- RENDIMIENTO DEL MAPA ----------------
+
+    /**
+     * Aumenta la cache ambiental de teselas y deja activa la cache en memoria.
+     *
+     * Se hace desde nativo porque maplibre_gl 0.27.1 no expone el tamano de la
+     * cache ambiental en Dart. No se activa precarga ni se suben las descargas
+     * simultaneas: la cache SOLO evita repetir peticiones ya hechas.
+     * La vista del mapa puede tardar unos frames en colgarse del arbol, asi
+     * que se reintenta brevemente.
+     */
+    private fun tuneMapLibre(attempt: Int) {
+        try {
+            OfflineManager.getInstance(applicationContext).setMaximumAmbientCacheSize(
+                AMBIENT_CACHE_BYTES,
+                object : OfflineManager.FileSourceCallback {
+                    override fun onSuccess() {}
+                    override fun onError(message: String) {}
+                }
+            )
+        } catch (_: Throwable) {
+            // Sin cache ampliada el mapa sigue funcionando con el valor previo.
+        }
+
+        val mapViews = ArrayList<MapView>()
+        collectMapViews(window.decorView, mapViews)
+        if (mapViews.isEmpty()) {
+            if (attempt < 12) {
+                mainHandler.postDelayed({ tuneMapLibre(attempt + 1) }, 250L)
+            }
+            return
+        }
+        for (view in mapViews) {
+            view.getMapAsync { map ->
+                try {
+                    map.setTileCacheEnabled(true)
+                } catch (_: Throwable) {
+                    // Un motor que rechace el ajuste sigue renderizando igual.
+                }
+            }
+        }
+    }
+
+    private fun collectMapViews(view: View, out: MutableList<MapView>) {
+        if (view is MapView) {
+            out.add(view)
+            return
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                collectMapViews(view.getChildAt(i), out)
+            }
+        }
     }
 
     private fun onCall(call: MethodCall, result: MethodChannel.Result) {

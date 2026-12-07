@@ -115,9 +115,14 @@ class NavigationModeService {
 
   /// Tope de extrapolacion entre fixes.
   ///
-  /// 3 s. Pasado esto ya no se sabe donde esta el coche, y seguir proyectando
-  /// lo saca de la calle.
-  static const double _extrapolacionMaxima = 3.0;
+  /// 5 s. Pasado ese tiempo ya no se sabe donde esta el coche. A partir de
+  /// [_extrapolacionDecaimientoDesde] la velocidad estimada se reduce de forma
+  /// lineal hasta 0 en el tope, en vez de congelar de golpe: el punto sigue
+  /// moviendose un poco mientras el GPS vuelve y nunca da un salto hacia atras.
+  static const double _extrapolacionMaxima = 5.0;
+
+  /// A partir de aqui la extrapolacion empieza a decaer, en segundos.
+  static const double _extrapolacionDecaimientoDesde = 2.5;
 
   /// Tope del avance recto cuando el coche esta FUERA de ruta.
   ///
@@ -134,12 +139,9 @@ class NavigationModeService {
 
   /// Constante de tiempo del suavizado del MARCADOR, en segundos.
   ///
-  /// El objetivo cambia a 1 Hz con el GPS (y cuando llega el anclaje de la calle,
-  /// que puede tardar varios segundos). Con 0,30 s el punto recorre el 96 % del
-  /// camino antes del siguiente fix y ningun cambio se ve como un salto. Es el
-  /// mismo orden de magnitud que el suavizado de la camara (~0,14 s), asi que el
-  /// coche no se queda descolgado del centro del mapa.
-  static const double _suavizadoMarcadorSegundos = 0.30;
+  /// Más bajo = menos retraso visual (mejor para giros), a costa de algo menos
+  /// de suavidad. 0.12 acompaña el fix de 1 Hz sin sentirse congelado.
+  static const double _suavizadoMarcadorSegundos = 0.12;
 
   /// Distancia a partir de la cual se recoloca el marcador sin interpolar.
   ///
@@ -295,6 +297,14 @@ class NavigationModeService {
   // no en el del fix: `_extrapolar` corre en cada frame del ticker y necesita
   // comparar siempre contra la misma referencia.
   int? _ultimoFixRelojServicioMs;
+
+  /// Diferencia entre el reloj del servicio y `elapsedRealtimeMs` del fix.
+  ///
+  /// Los dos son monotonos y comparten base (CLOCK_MONOTONIC), asi que el
+  /// desfase es constante. Se calcula con el primer fix y sirve para saber
+  /// CUANDO se midio la posicion, no cuando llego: Android suele entregarla
+  /// 0,3-1 s despues y ese retraso se dibujaba como coche siempre atrasado.
+  int? _desfaseRelojFixMs;
 
   /// `true` cuando llevamos demasiado tiempo sin un fix de posicion.
   ///
@@ -459,7 +469,10 @@ class NavigationModeService {
       _filtroGps.reiniciar();
       _precisionMetros = null;
       if (posicionConocida != null) {
-        _posicionFiltrada = _filtroGps.filtrar(posicionConocida);
+        _posicionFiltrada = _filtroGps.filtrar(
+          posicionConocida,
+          ahora: DateTime.fromMillisecondsSinceEpoch(_ahoraMs, isUtc: true),
+        );
       } else {
         _posicionFiltrada = null;
       }
@@ -753,7 +766,12 @@ class NavigationModeService {
     if (!pedirAnclajeAutomatico) return;
     final ahora = DateTime.now();
     final ultima = _ultimaPeticionAnclaje;
-    if (ultima != null && ahora.difference(ultima) < const Duration(seconds: 5)) {
+    // En marcha la calle que hay bajo el coche cambia rápido: 2 s. Parado o
+    // lento el barrido de edificios no justifica pedir más, y 4 s ahorra red.
+    final intervalo = _velocidadKmh >= 10
+        ? const Duration(seconds: 2)
+        : const Duration(seconds: 4);
+    if (ultima != null && ahora.difference(ultima) < intervalo) {
       return;
     }
     _ultimaPeticionAnclaje = ahora;
@@ -803,10 +821,15 @@ class NavigationModeService {
     // Filtro de posicion. Se alimenta con TODOS los fixes, tambien con los que
     // dan un salto: es el filtro quien los rechaza y conserva la ultima
     // posicion buena, incluida su precision.
+    // El filtro usa el mismo reloj monotono que la extrapolacion. Antes tomaba
+    // `DateTime.now()`, asi que el `dt` que veia no era el del GPS (latencia,
+    // reloj del test) y un hueco de 5 s podia parecer de milisegundos: la
+    // prediccion no se corregia y el marcador se quedaba metros por delante.
     _posicionFiltrada = _filtroGps.filtrar(
       fix.position,
+      ahora: DateTime.fromMillisecondsSinceEpoch(_ahoraMs, isUtc: true),
       accuracyMetros: fix.accuracy,
-      velocidadKmh: fix.velocidadKmh,
+      velocidadKmh: fix.velocidadKmhSiHay,
     );
     _precisionMetros = _filtroGps.precisionMetros ?? fix.accuracy;
 
@@ -841,7 +864,11 @@ class NavigationModeService {
     // El buffer se sigue alimentando para leer la velocidad suavizada (la que
     // decide el zoom y el indicador). El rumbo ya no se toma de aqui: la
     // orientacion sale de [_rumboGps].
-    final speedMps = fix.speedMps ?? 0.0;
+    // Si el fix no trae `speed`, se usa la velocidad observada por el filtro
+    // (desplazamiento / tiempo) en vez de 0: un 0 hacia que la extrapolacion no
+    // avanzara y el marcador se viera congelado entre fixes.
+    final speedMps = fix.speedMps ??
+        ((_filtroGps.velocidadKmh ?? 0.0) / 3.6);
     _buffer.add(
       rumbo: _rumboGps.rumbo ?? 0.0,
       velocidadMps: speedMps,
@@ -850,10 +877,28 @@ class NavigationModeService {
 
     // Instante del ultimo fix en el reloj del servicio. La extrapolacion se
     // recalcula en cada frame, asi que mide el tiempo desde AQUI con el mismo
-    // reloj monotono. Antes se guardaba el `elapsedRealtimeMs` del propio fix y
-    // se comparaba contra ese mismo valor: el delta daba siempre 0 y la flecha
-    // nunca avanzaba entre fixes.
-    _ultimoFixRelojServicioMs = _ahoraMs;
+    // reloj monotono. Antes se guardaba la hora de LLEGADA del fix: el coche se
+    // dibujaba siempre retrasado por la latencia de Android y, en cada fix,
+    // retrocedia al punto medido y volvia a avanzar.
+    //
+    // `elapsedRealtimeMs` dice cuando se MIDIO. Los dos relojes son monotonos y
+    // comparten base, asi que el desfase es constante; se calcula una vez y solo
+    // se recalibra si se desvia mas de 2 s (reinicio del proceso, etc.).
+    final servicioAhora = _ahoraMs;
+    final medidoMs = fix.elapsedRealtimeMs;
+    if (medidoMs != null) {
+      final candidato = servicioAhora - medidoMs;
+      final desfase = _desfaseRelojFixMs;
+      if (desfase == null || (candidato - desfase).abs() > 2000) {
+        _desfaseRelojFixMs = candidato;
+      }
+      final medicion = medidoMs + _desfaseRelojFixMs!;
+      _ultimoFixRelojServicioMs =
+          medicion <= servicioAhora ? medicion : servicioAhora;
+    } else {
+      _desfaseRelojFixMs = null;
+      _ultimoFixRelojServicioMs = servicioAhora;
+    }
     _gpsDebil = false;
 
     // El marcador se interpola por frame TAMBIÉN sin viaje: se arranca el mismo
@@ -1097,34 +1142,61 @@ class NavigationModeService {
     _gpsDebil = dtReal >= _avisoGpsDebilSegundos;
 
     if (!ajuste.enRuta) {
-      // Con anclaje a calle activo, un fix que rebota contra un edificio NO debe
-      // mover el marcador en línea recta: se conserva el último punto que sí
-      // caía sobre la vía. Es mejor congelarlo un instante que verlo entrar en
-      // la manzana.
+      // Si hay un anclaje a calle y el ajuste aún está cerca, úsalo; si no,
+      // prefiere la posición real/filtrada para no congelar el marcador.
       final sobreCalle = (_matchingActual ?? _mapMatching).ultimoAjuste;
       if (_anclajeCalle != null &&
           (!_hayViajeActivo || !_mapMatching.tieneRuta) &&
-          sobreCalle != null) {
+          sobreCalle != null &&
+          LocationService.distanceBetween(sobreCalle, ajuste.posicion) <= 25.0) {
+        // Permite avance corto para que no se sienta pegado.
+        if (dtReal > 0) {
+          return _extrapolarFueraRuta(
+            PuntoRuta(
+              posicion: sobreCalle,
+              posicionCruda: ajuste.posicionCruda,
+              tramo: ajuste.tramo,
+              fraccion: ajuste.fraccion,
+              distanciaMetros: ajuste.distanciaMetros,
+              confiable: ajuste.confiable,
+              enRuta: false,
+            ),
+            dtReal,
+          );
+        }
         return sobreCalle;
       }
-      // Fuera de ruta NO se avanza por la polilínea: seguiría moviendo el coche
-      // por la calle que acaba de abandonar. Pero quedarse clavado en el último
-      // fix tampoco: se avanza en línea recta con el último rumbo y velocidad,
-      // con tope de 30 m y solo mientras el fix tenga menos de 3 s.
-      if (dtReal <= 0 || dtReal > _extrapolacionMaxima) {
-        return ajuste.posicion;
-      }
+      // Fuera de ruta: avanzar en línea recta con rumbo/velocidad reciente,
+      // con tope corto, para que giros/arranques no se vean congelados.
+      if (dtReal <= 0) return ajuste.posicion;
       return _extrapolarFueraRuta(ajuste, dtReal);
     }
 
     final v = _velocidadKmh > 0 ? _velocidadKmh / 3.6 : (fix.speedMps ?? 0.0);
     if (v <= 0.5) return ajuste.posicion;
 
-    if (dtReal <= 0 || dtReal > _extrapolacionMaxima) {
-      return ajuste.posicion;
-    }
+    if (dtReal <= 0) return ajuste.posicion;
 
-    return (_matchingActual ?? _mapMatching).avanzar(ajuste, v * dtReal);
+    final metros = _distanciaExtrapolada(v, dtReal);
+    if (metros <= 0) return ajuste.posicion;
+    return (_matchingActual ?? _mapMatching).avanzar(ajuste, metros);
+  }
+
+  /// Metros que debe avanzar el marcador tras [dt] segundos a [vMps].
+  ///
+  /// Hasta [_extrapolacionDecaimientoDesde] avanza a velocidad plena; despues
+  /// la velocidad estimada cae linealmente hasta 0 en [_extrapolacionMaxima].
+  /// El resultado es la integral de esa rampa, no `v * dt`: multiplicar por dt
+  /// haria que al llegar al tope el punto retrocediera hacia el ultimo fix.
+  static double _distanciaExtrapolada(double vMps, double dt) {
+    if (dt <= 0 || vMps <= 0) return 0;
+    final t0 = _extrapolacionDecaimientoDesde;
+    final tm = _extrapolacionMaxima;
+    if (dt <= t0) return vMps * dt;
+    final extra = math.min(dt, tm) - t0;
+    if (extra <= 0) return vMps * t0;
+    final factorMedio = 1 - extra / (2 * (tm - t0));
+    return vMps * (t0 + extra * factorMedio);
   }
 
   /// Avance estimado en línea recta cuando el GPS se pierde fuera de ruta.
@@ -1142,7 +1214,10 @@ class NavigationModeService {
     final vMps = vKmh.clamp(0.0, _velocidadMaximaExtrapoladaKmh) / 3.6;
     if (vMps <= 0.5) return ajuste.posicion;
 
-    final metros = math.min(vMps * dtReal, _avanceFueraRutaMaximoMetros);
+    final metros = math.min(
+      _distanciaExtrapolada(vMps, dtReal),
+      _avanceFueraRutaMaximoMetros,
+    );
     if (metros <= 0) return ajuste.posicion;
 
     const metrosPorGrado = 111320.0;
@@ -1216,9 +1291,11 @@ class NavigationModeService {
       _ultimoTicVisualMicros = elapsed.inMicroseconds;
       _reiniciarDeltaVisual = false;
     }
-    final objetivo = _hayViajeActivo && _mapMatching.tieneRuta
-        ? _pos
-        : posicionAnclada;
+    // En TODOS los modos el objetivo es [_pos], la posicion extrapolada entre
+    // fixes. Antes sin viaje era `posicionAnclada`, que solo cambia al llegar un
+    // fix o una respuesta de Supabase: el marcador avanzaba ~0,3 s y se quedaba
+    // clavado el resto del segundo. Ese era el "congelamiento" en recta.
+    final objetivo = _fix == null ? posicionAnclada : _pos;
     final actual = _posicionVisual;
     if (actual == null ||
         LocationService.distanceBetween(actual, objetivo) >
@@ -1252,6 +1329,10 @@ class NavigationModeService {
   /// Un tic del bucle de animacion. Mueve el marcador siempre y la camara solo
   /// cuando el chofer no ha cogido el mapa con la mano.
   void _alTic(Duration elapsed) {
+    // La posicion extrapolada se recalcula en cada frame en TODOS los modos,
+    // tambien con el chofer libre. Es barato: el map-matching solo se repite
+    // cuando cambia el fix; aqui solo se avanza por la geometria.
+    _recalcularObjetivo();
     final suavizadoPendiente = _alTicVisual(elapsed);
     if (_modo != ModoNavegacion.siguiendo) {
       // Sin viaje no hay camara que animar; se cortan los frames en cuanto el
@@ -1260,8 +1341,6 @@ class NavigationModeService {
       return;
     }
     _contadorTics++;
-
-    _recalcularObjetivo();
 
     final centroObjetivo = _centroObjetivo;
     final zoomObjetivo = _zoomObjetivo;

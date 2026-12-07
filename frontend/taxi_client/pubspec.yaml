@@ -76,6 +76,7 @@ flutter:
   assets:
     - assets/images/login_bg.png
     - assets/icons/
+    - assets/estilo/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

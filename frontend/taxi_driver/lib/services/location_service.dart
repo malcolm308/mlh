@@ -199,6 +199,26 @@ class LocationService {
     } catch (_) {}
   }
 
+  /// `true` si la app puede dibujar sobre otras apps.
+  ///
+  /// Permite que una solicitud de viaje aparezca por encima de Waze/Maps u
+  /// otras apps. Es un acceso especial de Android: no se concede con el
+  /// dialogo normal, sino en Ajustes.
+  static Future<bool> canDrawOverlays() async {
+    try {
+      return await _channel.invokeMethod<bool>('canDrawOverlays') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Abre Ajustes para conceder "Mostrar sobre otras apps".
+  static Future<void> requestOverlayPermission() async {
+    try {
+      await _channel.invokeMethod('requestOverlayPermission');
+    } catch (_) {}
+  }
+
   /// Posicion actual. Devuelve null si el GPS no responde a tiempo.
   static Future<LatLng?> current({
     Duration timeout = const Duration(seconds: 12),

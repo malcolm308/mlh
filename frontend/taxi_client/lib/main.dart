@@ -40,6 +40,11 @@ Future<void> main() async {
   // VirtualDisplayController no existe. Cuesta algo mas de render; es el
   // precio de no perder viajes por crash.
   MapLibreMap.useHybridComposition = true;
+  // Precalienta el motor nativo (libreria, file source y cache) antes del
+  // primer mapa: el primer paneo/zoom no paga esa inicializacion.
+  try {
+    await MapLibreMap.preWarm();
+  } catch (_) {}
 
   // Red de seguridad: si la sesion caduca en una pantalla que no sea el home,
   // se vuelve al Login. El home instala su propio aviso para limpiar el viaje.

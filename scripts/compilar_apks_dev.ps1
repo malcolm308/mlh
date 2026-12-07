@@ -38,12 +38,9 @@ if (-not [string]::IsNullOrWhiteSpace($env:MAPTILER_API_KEY)) {
     $dartDefineMAPTILER = ''
 }
 
-# Mientras el Martin de produccion no se actualice, los APKs DEV cargan la
-# copia publica del estilo que sirve el backend (se regenera con
-# scripts\exportar_estilo_publico.py). Se puede sobreescribir con MAP_STYLE_URL.
-if ([string]::IsNullOrWhiteSpace($env:MAP_STYLE_URL)) {
-    $env:MAP_STYLE_URL = 'https://rapitaxi-api-fws6.onrender.com/static/styles/taxi.json'
-}
+# MAP_STYLE_URL es opcional. Si se define, sobreescribe el estilo por defecto
+# (OpenFreeMap Liberty sin 3D) en los APKs DEV.
+# Ejemplo: $env:MAP_STYLE_URL = 'https://.../styles/taxi.json'
 
 function Invoke-Flutter {
     param([string[]]$Argumentos)

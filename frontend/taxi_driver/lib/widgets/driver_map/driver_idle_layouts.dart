@@ -9,12 +9,14 @@ class TopBar extends StatelessWidget {
     required this.onMenu,
     required this.onNotifications,
     this.onSaldoTap,
+    this.unreadNotifications = 0,
   });
 
   final double? saldo;
   final VoidCallback onMenu;
   final VoidCallback onNotifications;
   final VoidCallback? onSaldoTap;
+  final int unreadNotifications;
 
   @override
   Widget build(BuildContext context) {
@@ -31,10 +33,28 @@ class TopBar extends StatelessWidget {
           _SquareIconButton(
             label: 'Notificaciones',
             onTap: onNotifications,
-            child: const Icon(
-              Icons.notifications_none_rounded,
-              size: 21,
-              color: DriverMapColors.negro,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Icon(
+                  Icons.notifications_none_rounded,
+                  size: 21,
+                  color: DriverMapColors.negro,
+                ),
+                if (unreadNotifications > 0)
+                  Positioned(
+                    right: -4,
+                    top: -4,
+                    child: Container(
+                      width: 10,
+                      height: 10,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFD62828),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ],

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MethodChannel, rootBundle;
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../api_config.dart';
@@ -70,6 +72,12 @@ class NavigationMapView extends StatefulWidget {
   /// mismo que cambiar la posicion: solo reenviar el source.
   final double? rumboVehiculo;
 
+  /// Rayo animado en el punto de recogida, o `null` si ya no toca mostrarlo.
+  final LatLng? rayoRecogida;
+
+  /// Rayo animado en el punto de destino.
+  final LatLng? rayoDestino;
+
   /// Se invoca en cuanto el estilo ha cargado y las capas estan listas.
   final VoidCallback? onListo;
 
@@ -91,6 +99,8 @@ class NavigationMapView extends StatefulWidget {
     this.ruta = const [],
     this.posicionVehiculo,
     this.rumboVehiculo,
+    this.rayoRecogida,
+    this.rayoDestino,
     this.onListo,
     this.onControlador,
   });
@@ -219,6 +229,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   @override
   void dispose() {
     _temporizadorMapa?.cancel();
+    _timerRayo?.cancel();
     super.dispose();
   }
 
@@ -228,6 +239,49 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   /// recogida a la del destino (o tras un recalculo) el numero de puntos puede
   /// coincidir y, si solo se mira el largo, MapLibre se queda con la vieja.
   List<LatLng>? _rutaEnviada;
+
+  /// Ruta ya recortada que se esta dibujando y la base sobre la que se calculo.
+  ///
+  /// El recorte se hace por detras del vehiculo dejando [_rastroRutaMetros] de
+  /// cola. Se cachea porque la posicion cambia en cada frame y recalcular toda
+  /// la polilinea a 60 Hz seria tirar CPU; solo se rehace al cambiar la ruta o
+  /// al avanzar mas de 2 m.
+  List<LatLng>? _rutaRecortada;
+  List<LatLng>? _rutaRecortadaBase;
+  LatLng? _posRecorte;
+
+  /// Cola de ruta que se conserva DETRAS del vehiculo, en metros.
+  ///
+  /// Sin este rastro la linea desaparece justo debajo de la flecha y da la
+  /// sensacion de que la ruta se corta. 12 m son unos dos coches.
+  static const double _rastroRutaMetros = 12.0;
+
+  /// Mas alla de esta distancia el vehiculo se considera fuera de la ruta y no
+  /// se recorta nada: seguir cortando por la geometria vieja seria un error.
+  static const double _distanciaMaximaRecorteMetros = 60.0;
+
+  // ---------------- rayo de recogida/destino ----------------
+
+  /// La imagen del rayo ya se registro en el estilo.
+  bool _rayoImagenLista = false;
+
+  /// La fuente y el circulo del rayo ya existen.
+  bool _rayosCreados = false;
+
+  /// La capa de simbolos del rayo ya existe (solo si la imagen se registro).
+  bool _rayoSimboloCreado = false;
+
+  /// Ultimos puntos de rayo enviados, para no reenviar el source por frame.
+  List<LatLng> _rayosEnviados = const [];
+
+  /// Timer del flotado. Solo corre mientras hay rayos visibles.
+  Timer? _timerRayo;
+
+  /// Fase del flotado, en radianes.
+  double _faseRayo = 0.0;
+
+  /// Amplitud del flotado, en pixeles de pantalla.
+  static const double _amplitudRayoPx = 4.0;
 
   static bool _mismaRuta(List<LatLng> a, List<LatLng> b) {
     if (a.length != b.length) return false;
@@ -284,6 +338,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     }
     _aplicarCamara();
     _aplicarRuta();
+    _aplicarRayos();
     _aplicarVehiculo();
   }
 
@@ -566,6 +621,15 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     _estiloListo = true;
     _temporizadorMapa?.cancel();
 
+    // El estilo se recarga (rotacion, segundo plano, reintento): las capas
+    // anteriores ya no existen. Se marcan como no creadas para volver a
+    // anadirlas y se detiene el flotado hasta que la nueva capa este lista.
+    _rayosCreados = false;
+    _rayoSimboloCreado = false;
+    _rayoImagenLista = false;
+    _timerRayo?.cancel();
+    _timerRayo = null;
+
     try {
       // Capa de la ruta.
       //
@@ -577,7 +641,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       // rotulos siguen escribiendose por encima. El nombre cambia segun el
       // estilo (Martin o MapTiler), por eso se busca entre los existentes.
       final debajo = await _debajoDeEtiquetas(ctl);
-      await ctl.addGeoJsonSource(_idRuta, _lineaGeoJson(widget.ruta));
+      await ctl.addGeoJsonSource(_idRuta, _lineaGeoJson(_rutaParaDibujo()));
       await ctl.addLineLayer(
         _idRuta,
         _capaRutaHalo,
@@ -637,6 +701,61 @@ class _NavigationMapViewState extends State<NavigationMapView> {
         ),
         belowLayerId: debajo,
       );
+
+      // Rayos de recogida y destino.
+      //
+      // El cliente usa `addImage` + `addSymbolLayer` para el mismo PNG; aqui se
+      // replica con una capa de circulos DEBAJO como respaldo: si por cualquier
+      // motivo la imagen no se registra, el punto sigue marcado en el mapa.
+      // La animacion de flotado se hace con `icon-translate` (ver
+      // [_animarRayo]), no recreando la capa.
+      try {
+        final data = await rootBundle.load('assets/icons/rayo_3d.png');
+        await ctl.addImage(_rayoImagen, data.buffer.asUint8List());
+        _rayoImagenLista = true;
+      } catch (e) {
+        debugPrint('[MAPA] no se pudo registrar el rayo: $e');
+      }
+
+      await ctl.addGeoJsonSource(_idRayos, _geojsonRayos());
+      await ctl.addCircleLayer(
+        _idRayos,
+        _capaRayosHalo,
+        CircleLayerProperties(
+          circleColor: [
+            'match',
+            ['get', 'tipo'],
+            'recogida',
+            '#2E7D32',
+            'destino',
+            '#C62828',
+            '#1A73E8',
+          ],
+          circleRadius: 7.0,
+          circleStrokeColor: '#ffffff',
+          circleStrokeWidth: 2.0,
+        ),
+        belowLayerId: debajo,
+      );
+      _rayosCreados = true;
+
+      if (_rayoImagenLista) {
+        await ctl.addSymbolLayer(
+          _idRayos,
+          _capaRayos,
+          SymbolLayerProperties(
+            iconImage: _rayoImagen,
+            // La punta del PNG coincide con el centro-abajo del lienzo.
+            iconAnchor: 'bottom',
+            iconSize: 0.25,
+            iconAllowOverlap: true,
+            iconIgnorePlacement: true,
+            iconTranslateAnchor: 'viewport',
+          ),
+          belowLayerId: debajo,
+        );
+        _rayoSimboloCreado = true;
+      }
 
       // Flecha de ubicacion del chofer.
       //
@@ -721,8 +840,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       return;
     }
 
-    _rutaEnviada = List<LatLng>.from(widget.ruta);
+    _rutaEnviada = List<LatLng>.from(_rutaParaDibujo());
     _vehiculoEnviado = widget.posicionVehiculo;
+    _aplicarRayos();
 
     _aplicarCamara();
     // Tras recargar el estilo el mapa nativo puede haber perdido el padding:
@@ -736,10 +856,211 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   void _aplicarRuta() {
     final ctl = _controlador;
     if (ctl == null) return;
+    final dibujo = _rutaParaDibujo();
     final enviada = _rutaEnviada;
-    if (enviada != null && _mismaRuta(enviada, widget.ruta)) return;
-    _rutaEnviada = List<LatLng>.from(widget.ruta);
-    ctl.setGeoJsonSource(_idRuta, _lineaGeoJson(widget.ruta));
+    if (enviada != null && _mismaRuta(enviada, dibujo)) return;
+    _rutaEnviada = List<LatLng>.from(dibujo);
+    ctl.setGeoJsonSource(_idRuta, _lineaGeoJson(dibujo));
+  }
+
+  /// Ruta lista para pintar: la completa, o recortada por detras del vehiculo.
+  ///
+  /// El recorte deja [_rastroRutaMetros] de cola para que la linea no
+  /// desaparezca justo bajo la flecha. Se hace aqui y no en el servicio de
+  /// navegacion porque la ruta de matching debe conservar la geometria completa
+  /// (si se recortara, el map-matching perderia los tramos ya recorridos).
+  List<LatLng> _rutaParaDibujo() {
+    final ruta = widget.ruta;
+    final pos = widget.posicionVehiculo;
+    if (ruta.length < 2 || pos == null) return ruta;
+
+    final mismaBase =
+        _rutaRecortadaBase != null && _mismaRuta(_rutaRecortadaBase!, ruta);
+    final anterior = _posRecorte;
+    final movido =
+        anterior == null || _distanciaGeografica(anterior, pos) > 2.0;
+
+    if (_rutaRecortada != null && mismaBase && !movido) return _rutaRecortada!;
+
+    _rutaRecortadaBase = List<LatLng>.from(ruta);
+    _posRecorte = pos;
+    _rutaRecortada = _recortarRuta(ruta, pos, _rastroRutaMetros);
+    return _rutaRecortada!;
+  }
+
+  /// Recorta [ruta] hasta [rastro] metros por detras del punto [pos].
+  ///
+  /// Si el vehiculo esta a mas de [_distanciaMaximaRecorteMetros] de la linea
+  /// (desvio o ruta que aun no llega a su posicion) se devuelve la ruta entera:
+  /// cortar por una proyeccion lejana borraria la linea buena.
+  static List<LatLng> _recortarRuta(
+    List<LatLng> ruta,
+    LatLng pos,
+    double rastro,
+  ) {
+    final acumulado = List<double>.filled(ruta.length, 0);
+    for (var i = 1; i < ruta.length; i++) {
+      acumulado[i] =
+          acumulado[i - 1] + _distanciaGeografica(ruta[i - 1], ruta[i]);
+    }
+
+    var mejorI = 0;
+    var mejorT = 0.0;
+    var mejorD = double.infinity;
+    for (var i = 0; i < ruta.length - 1; i++) {
+      final (t, d) = _proyectarEnSegmento(pos, ruta[i], ruta[i + 1]);
+      if (d < mejorD) {
+        mejorD = d;
+        mejorI = i;
+        mejorT = t;
+      }
+    }
+    if (mejorD > _distanciaMaximaRecorteMetros) return ruta;
+
+    final largo = acumulado[mejorI + 1] - acumulado[mejorI];
+    final progreso = acumulado[mejorI] + largo * mejorT;
+    final inicio = progreso - rastro;
+    if (inicio <= 0) return ruta;
+
+    var idx = 0;
+    while (idx < ruta.length - 2 && acumulado[idx + 1] <= inicio) {
+      idx++;
+    }
+    final largoInicio = acumulado[idx + 1] - acumulado[idx];
+    final t = largoInicio <= 1e-6
+        ? 0.0
+        : ((inicio - acumulado[idx]) / largoInicio).clamp(0.0, 1.0);
+    final primero = LatLng(
+      ruta[idx].latitude + (ruta[idx + 1].latitude - ruta[idx].latitude) * t,
+      ruta[idx].longitude +
+          (ruta[idx + 1].longitude - ruta[idx].longitude) * t,
+    );
+
+    final salida = <LatLng>[primero];
+    for (var i = idx + 1; i < ruta.length; i++) {
+      salida.add(ruta[i]);
+    }
+    return salida.length >= 2 ? salida : ruta;
+  }
+
+  /// Proyeccion de [p] sobre el segmento [a]-[b]: `(fraccion, metros)`.
+  static (double, double) _proyectarEnSegmento(LatLng p, LatLng a, LatLng b) {
+    const m = 111320.0;
+    final cosLat = math.cos(((a.latitude + b.latitude) / 2) * math.pi / 180);
+    final ax = a.longitude * m * cosLat;
+    final ay = a.latitude * m;
+    final bx = b.longitude * m * cosLat;
+    final by = b.latitude * m;
+    final px = p.longitude * m * cosLat;
+    final py = p.latitude * m;
+    final dx = bx - ax;
+    final dy = by - ay;
+    final len2 = dx * dx + dy * dy;
+    if (len2 < 1e-9) return (0.0, _distanciaGeografica(p, a));
+    var t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    t = t.clamp(0.0, 1.0);
+    final qx = ax + t * dx;
+    final qy = ay + t * dy;
+    return (t, math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy)));
+  }
+
+  static double _distanciaGeografica(LatLng a, LatLng b) {
+    const metrosPorGrado = 111320.0;
+    final dLat = (a.latitude - b.latitude) * metrosPorGrado;
+    final dLng = (a.longitude - b.longitude) *
+        metrosPorGrado *
+        math.cos(a.latitude * math.pi / 180.0);
+    return math.sqrt(dLat * dLat + dLng * dLng);
+  }
+
+  /// Pinta los rayos de recogida/destino y decide si el flotado debe correr.
+  void _aplicarRayos() {
+    final ctl = _controlador;
+    if (ctl == null || !_rayosCreados) return;
+
+    final puntos = <LatLng>[
+      if (widget.rayoRecogida != null) widget.rayoRecogida!,
+      if (widget.rayoDestino != null) widget.rayoDestino!,
+    ];
+    if (!_mismasCoordenadas(puntos, _rayosEnviados)) {
+      _rayosEnviados = puntos;
+      ctl.setGeoJsonSource(_idRayos, _geojsonRayos());
+    }
+    _refrescarTimerRayo();
+  }
+
+  Map<String, dynamic> _geojsonRayos() {
+    final features = <dynamic>[];
+    void agregar(LatLng? punto, String tipo) {
+      if (punto == null) return;
+      features.add({
+        'type': 'Feature',
+        'properties': {'tipo': tipo},
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [punto.longitude, punto.latitude],
+        },
+      });
+    }
+
+    agregar(widget.rayoRecogida, 'recogida');
+    agregar(widget.rayoDestino, 'destino');
+    return {'type': 'FeatureCollection', 'features': features};
+  }
+
+  static bool _mismasCoordenadas(List<LatLng> a, List<LatLng> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if ((a[i].latitude - b[i].latitude).abs() > 1e-7 ||
+          (a[i].longitude - b[i].longitude).abs() > 1e-7) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Arranca o para el flotado segun haya rayos visibles.
+  void _refrescarTimerRayo() {
+    final hay = _rayoSimboloCreado && _rayosEnviados.isNotEmpty;
+    if (hay) {
+      _timerRayo ??= Timer.periodic(
+        const Duration(milliseconds: 33),
+        (_) => _animarRayo(),
+      );
+      return;
+    }
+    _timerRayo?.cancel();
+    _timerRayo = null;
+    final ctl = _controlador;
+    if (_rayoSimboloCreado && ctl != null) {
+      // Sin rayos se deja el icono en su sitio para la proxima vez.
+      ctl
+          .setLayerProperties(
+            _capaRayos,
+            const SymbolLayerProperties(
+              iconTranslate: [0.0, 0.0],
+              iconTranslateAnchor: 'viewport',
+            ),
+          )
+          .catchError((_) {});
+    }
+  }
+
+  /// Un paso del flotado: sube y baja el icono +/- [_amplitudRayoPx].
+  void _animarRayo() {
+    final ctl = _controlador;
+    if (ctl == null || !_rayoSimboloCreado) return;
+    _faseRayo += 0.11;
+    final dy = math.sin(_faseRayo) * _amplitudRayoPx;
+    ctl
+        .setLayerProperties(
+          _capaRayos,
+          SymbolLayerProperties(
+            iconTranslate: [0.0, dy],
+            iconTranslateAnchor: 'viewport',
+          ),
+        )
+        .catchError((_) {});
   }
 
   /// Envia la posicion del vehiculo si ha cambiado de verdad.
@@ -765,8 +1086,8 @@ class _NavigationMapViewState extends State<NavigationMapView> {
         pos == null && prev == null ||
         (pos != null &&
             prev != null &&
-            (prev.latitude - pos.latitude).abs() < 1e-5 &&
-            (prev.longitude - pos.longitude).abs() < 1e-5 &&
+            (prev.latitude - pos.latitude).abs() < 1e-6 &&
+            (prev.longitude - pos.longitude).abs() < 1e-6 &&
             (prevRumbo - rumbo).abs() < 1.0 &&
             (_zoomEnviado == null ||
                 (_zoomEnviado! - widget.zoom).abs() < 0.01));
@@ -817,6 +1138,12 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   static const String _idRuta = 'taxi-ruta';
   static const String _capaRutaHalo = 'taxi-ruta-halo';
   static const String _capaRuta = 'taxi-ruta-linea';
+
+  /// Source y capas de los rayos de recogida/destino.
+  static const String _idRayos = 'taxi-rayos';
+  static const String _capaRayos = 'taxi-rayos-simbolo';
+  static const String _capaRayosHalo = 'taxi-rayos-halo';
+  static const String _rayoImagen = 'rayo_pin';
   static const String _idFlecha = 'taxi-flecha';
   static const String _capaVehiculo = 'taxi-vehiculo-capa';
 
@@ -850,6 +1177,29 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   static const String _idFondoVehiculo = 'taxi-flecha-fondo';
   static const String _capaFondoVehiculo = 'taxi-vehiculo-fondo-capa';
 
+  /// Ajusta el motor para el paneo/zoom.
+  ///
+  /// Solo se sube el objetivo de refresco a 60 fps y se aplica en nativo una
+  /// cache ambiental mayor (512 MB), que EVITA volver a descargar teselas ya
+  /// vistas. No se tocan las descargas simultaneas ni la precarga: se dejan
+  /// los valores por defecto de MapLibre para no gastar peticiones de mas.
+  Future<void> _configurarRendimiento(MapLibreMapController ctl) async {
+    try {
+      await ctl.setMaximumFps(60);
+    } catch (_) {
+      // El motor puede no aceptar el ajuste; el mapa funciona igual.
+    }
+    // Cache ambiental ampliada (512 MB). Se hace en nativo porque el plugin no
+    // la expone en Dart; si el canal no existe el mapa sigue con los ajustes
+    // previos.
+    try {
+      await _canalMapa.invokeMethod<void>('tune');
+    } catch (_) {}
+  }
+
+  /// Canal nativo de ajustes de MapLibre (ver MainActivity.kt).
+  static const MethodChannel _canalMapa = MethodChannel('taxirapid/map_tuning');
+
   @override
   Widget build(BuildContext context) {
     // Centro de partida: La Habana. Solo se usa el primer frame, antes de que
@@ -873,6 +1223,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       onMapCreated: (ctl) {
         if (intento != _intentoMapa) return;
         _controlador = ctl;
+        unawaited(_configurarRendimiento(ctl));
         // Se entrega para los movimientos puntuales de camara de la pantalla.
         widget.onControlador?.call(ctl);
         // El estilo puede haber cargado antes de que llegara aqui. Es un caso

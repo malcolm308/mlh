@@ -94,6 +94,13 @@ android {
     }
 }
 
+dependencies {
+    // Misma version que trae maplibre_gl. Se declara aqui para poder ajustar
+    // desde MainActivity la cache ambiental y el prefetch de teselas, que el
+    // plugin no expone en Dart.
+    implementation("org.maplibre.gl:android-sdk-opengl:13.5.0")
+}
+
 flutter {
     source = "../.."
 }

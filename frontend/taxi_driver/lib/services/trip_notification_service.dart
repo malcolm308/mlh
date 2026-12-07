@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:app_badge_plus/app_badge_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../models/models.dart';
@@ -56,12 +57,12 @@ class TripNotificationService {
 
   /// Canal de las notificaciones de oferta.
   ///
-  /// `trip_offers_v3` (no `trip_offers` ni `_v2`): Android congela la
+  /// `trip_offers_v5` (no `trip_offers` ni versiones anteriores): Android congela la
   /// importancia y el sonido de un canal en el momento de crearlo y no deja
   /// cambiarlos después; un id nuevo hace que el teléfono cree el canal con
   /// `Importance.max` y el `spacebell` actuales en lugar de reutilizar uno
   /// anterior con parámetros viejos.
-  static const String channelId = 'trip_offers_v3';
+  static const String channelId = 'trip_offers_v5';
   static const String channelName = 'Ofertas de viaje';
 
   /// Timbres en `android/app/src/main/res/raw`. Sin el prefijo `android.resource`
@@ -70,6 +71,7 @@ class TripNotificationService {
 
   /// Temporizador de expiracion por oferta.
   final Map<String, Timer> _timers = {};
+  final Map<String, Timer> _repeaters = {};
 
   /// Reloj monotono de cada oferta.
   final Map<String, Stopwatch> _clocks = {};
@@ -110,9 +112,23 @@ class TripNotificationService {
   /// Otro conductor se llevo el viaje que estabamos viendo.
   void Function(TripOffer offer)? onTakenByOther;
 
+  /// El chofer pulso "Cerrar" en el overlay nativo: se rechaza la carrera.
+  void Function(String tripId)? onOverlayReject;
+
   Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
+    try {
+      _overlayChannel.setMethodCallHandler((call) async {
+        if (call.method == 'offerRejected') {
+          final tripId = call.arguments?.toString();
+          if (tripId != null && tripId.isNotEmpty) {
+            onOverlayReject?.call(tripId);
+          }
+        }
+        return null;
+      });
+    } catch (_) {}
     _badgeSupported = await _isBadgeSupported();
   }
 
@@ -209,7 +225,13 @@ class TripNotificationService {
   Future<void> showTripRequest(TripOffer offer) async {
     await init();
 
-    if (_active.contains(offer.tripId)) return;
+    if (_active.contains(offer.tripId)) {
+      // La UI retoma una oferta que ya estaba activa (por ejemplo, al volver
+      // del segundo plano): solo se refresca el dato. El overlay y el sonido
+      // los mantiene el objeto nativo, que es idempotente por `trip_id`.
+      _offersById[offer.tripId] = offer;
+      return;
+    }
 
     final segs = _expiresIn(offer);
     if (segs <= 0) {
@@ -222,14 +244,20 @@ class TripNotificationService {
     await _incrementBadge();
     _startClock(offer.tripId, segs);
 
+    // Sin notificacion del sistema: la oferta se anuncia solo con el overlay
+    // nativo, que tambien reproduce el timbre (y lo repite cada 10 s).
     try {
-      await _notifier.show(offer);
-    } catch (e) {
-      // Si el panel falla, el badge y el aviso interno siguen. La tarjeta de
-      // la app es la que manda: perderla seria peor que un aviso sin sonido.
-      debugPrint('[NOTIF] no se pudo mostrar el aviso de ${offer.tripId}: $e');
-      _events.add(TripNoticeEvent.showFailed(offer));
-    }
+      await _overlayChannel.invokeMethod<bool>('showOffer', <String, dynamic>{
+        'tripId': offer.tripId,
+        'pickup': (offer.requestAddress?.trim().isNotEmpty == true)
+            ? offer.requestAddress!.trim()
+            : 'Dirección pendiente de confirmar',
+        'dropoff': offer.dropoffAddress?.trim(),
+        'fare': offer.totalFare?.toStringAsFixed(0),
+        'currency': offer.currency,
+        'expiresInSecs': segs,
+      });
+    } catch (_) {}
   }
 
   /// Segundos de vida que quedaban al recibir la oferta.
@@ -266,6 +294,7 @@ class TripNotificationService {
 
   void _stopClock(String tripId) {
     _timers.remove(tripId)?.cancel();
+    _repeaters.remove(tripId)?.cancel();
     _clocks.remove(tripId)?.stop();
   }
 
@@ -336,6 +365,17 @@ class TripNotificationService {
     await _retire(tripId);
   }
 
+  static const MethodChannel _overlayChannel =
+      MethodChannel('taxirapid/overlay');
+
+  Future<void> _hideOverlay(String tripId) async {
+    try {
+      await _overlayChannel.invokeMethod<bool>('hideOffer', <String, dynamic>{
+        'tripId': tripId,
+      });
+    } catch (_) {}
+  }
+
   /// Retira el aviso y limpia el estado. No avisa a nadie.
   Future<void> _retire(String tripId) async {
     _stopClock(tripId);
@@ -346,6 +386,7 @@ class TripNotificationService {
     } catch (e) {
       debugPrint('[NOTIF] no se pudo retirar el aviso de $tripId: $e');
     }
+    await _hideOverlay(tripId);
 
     if (_active.remove(tripId)) {
       await _decrementBadge();
@@ -363,7 +404,11 @@ class TripNotificationService {
     for (final t in _timers.values) {
       t.cancel();
     }
+    for (final t in _repeaters.values) {
+      t.cancel();
+    }
     _timers.clear();
+    _repeaters.clear();
     _clocks.clear();
     _ttls.clear();
     _offersById.clear();
@@ -373,6 +418,9 @@ class TripNotificationService {
     } catch (_) {
       // Nada que hacer: ya se va a cerrar igual.
     }
+    try {
+      await _overlayChannel.invokeMethod<bool>('hideAll');
+    } catch (_) {}
     _unread = 0;
     await _applyBadge();
   }
@@ -506,6 +554,7 @@ class PlatformNotificationPort extends NotificationPort {
       importance: Importance.max,
       playSound: true,
       sound: RawResourceAndroidNotificationSound(TripNotificationService.ringtone),
+      audioAttributesUsage: AudioAttributesUsage.alarm,
       enableVibration: true,
       vibrationPattern: _vibracion,
       enableLights: true,
@@ -543,6 +592,7 @@ class PlatformNotificationPort extends NotificationPort {
       priority: Priority.max,
       playSound: true,
       sound: RawResourceAndroidNotificationSound(TripNotificationService.ringtone),
+      audioAttributesUsage: AudioAttributesUsage.alarm,
       enableVibration: true,
       vibrationPattern: _vibracion,
       enableLights: true,
@@ -555,6 +605,8 @@ class PlatformNotificationPort extends NotificationPort {
       ),
     );
 
+    // Cancelar antes de mostrar para forzar sonido/vibración también en repeticiones.
+    await _plugin.cancel(idOf(offer.tripId));
     await _plugin.show(
       idOf(offer.tripId),
       '¡Nuevo Viaje!',

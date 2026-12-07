@@ -1,10 +1,54 @@
+import 'package:flutter/services.dart';
 import 'package:taxi_driver/models/models.dart';
 import 'package:taxi_driver/services/trip_notification_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Puerto de notificaciones falso. Cuenta lo que se le pidio para poder
-/// comprobar que el ciclo de vida del aviso es el esperado sin depender de
-/// Android ni de que el plugin este disponible en el host.
+/// Overlay nativo falso.
+///
+/// Desde que la oferta se anuncia SOLO con el overlay (sin notificacion del
+/// sistema), el contrato que hay que comprobar es lo que se manda por el canal
+/// `taxirapid/overlay`: mostrar, ocultar y ocultar todo.
+class FakeOverlay {
+  static const MethodChannel _channel = MethodChannel('taxirapid/overlay');
+
+  final List<String> shown = [];
+  final List<String> hidden = [];
+  final List<Map<String, dynamic>> payloads = [];
+  int hideAllCalls = 0;
+  bool failOnShow = false;
+
+  void attach() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, (call) async {
+      final args = (call.arguments as Map?) ?? const <String, dynamic>{};
+      switch (call.method) {
+        case 'showOffer':
+          if (failOnShow) throw StateError('sin canal');
+          final id = args['tripId']?.toString();
+          if (id != null) shown.add(id);
+          payloads.add(Map<String, dynamic>.from(args));
+          return true;
+        case 'hideOffer':
+          final id = args['tripId']?.toString();
+          if (id != null) hidden.add(id);
+          return true;
+        case 'hideAll':
+          hideAllCalls++;
+          return true;
+      }
+      return null;
+    });
+  }
+
+  void detach() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, null);
+  }
+}
+
+/// Puerto de notificaciones falso. Ya no se usa para MOSTRAR ofertas (eso lo
+/// hace el overlay), pero si para comprobar que se retiran del panel las que
+/// pudieran quedar de versiones anteriores.
 class FakeNotificationPort extends NotificationPort {
   final List<String> shown = [];
   final List<String> cancelled = [];
@@ -71,26 +115,44 @@ TripNotificationService _servicio({
     TripNotificationService.create(badge: badge, notifier: noti);
 
 void main() {
-  group('TripNotificationService - aviso en el panel', () {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('TripNotificationService - aviso en el overlay', () {
     late FakeNotificationPort noti;
     late FakeBadgePort badge;
+    late FakeOverlay overlay;
     late TripNotificationService s;
 
     setUp(() {
       noti = FakeNotificationPort();
       badge = FakeBadgePort();
+      overlay = FakeOverlay()..attach();
       s = _servicio(noti: noti, badge: badge);
     });
 
-    tearDown(() => s.dispose());
+    tearDown(() {
+      overlay.detach();
+      s.dispose();
+    });
 
-    test('una oferta nueva muestra aviso y sube el contador', () async {
+    test('una oferta nueva muestra el overlay y sube el contador', () async {
       await s.showTripRequest(_oferta());
 
-      expect(noti.shown, ['t1']);
+      expect(overlay.shown, ['t1']);
       expect(s.activeTripIds, {'t1'});
       expect(s.unreadCount, 1);
       expect(badge.updates.last, 1);
+      expect(noti.shown, isEmpty, reason: 'ya no se usa el panel');
+    });
+
+    test('el overlay recibe los datos de la oferta', () async {
+      await s.showTripRequest(_oferta());
+
+      expect(overlay.payloads.last['pickup'], 'Habana Vieja');
+      expect(overlay.payloads.last['dropoff'], 'Habana Vieja');
+      expect(overlay.payloads.last['fare'], '350');
+      expect(overlay.payloads.last['currency'], 'CUP');
+      expect(overlay.payloads.last['expiresInSecs'], 60);
     });
 
     test('la misma oferta no vuelve a sonar cada cuatro segundos', () async {
@@ -98,7 +160,7 @@ void main() {
       await s.showTripRequest(_oferta());
       await s.showTripRequest(_oferta());
 
-      expect(noti.shown.length, 1, reason: 'el sondeo repite la oferta viva');
+      expect(overlay.shown.length, 1, reason: 'el sondeo repite la oferta viva');
       expect(s.unreadCount, 1);
     });
 
@@ -106,7 +168,7 @@ void main() {
       await s.showTripRequest(_oferta(tripId: 't1'));
       await s.showTripRequest(_oferta(tripId: 't2'));
 
-      expect(noti.shown, ['t1', 't2']);
+      expect(overlay.shown, ['t1', 't2']);
       expect(s.unreadCount, 2);
       expect(badge.updates.last, 2);
     });
@@ -216,8 +278,8 @@ void main() {
       expect(abierta, isNull);
     });
 
-    test('si el panel falla, el badge y la tarjeta siguen', () async {
-      noti.failOnShow = StateError('sin canal');
+    test('si el overlay falla, el badge y la tarjeta siguen', () async {
+      overlay.failOnShow = true;
 
       await s.showTripRequest(_oferta());
 
@@ -249,7 +311,7 @@ void main() {
       expect(await s.requestPermission(), isFalse);
       await s.showTripRequest(_oferta());
 
-      expect(noti.shown, ['t1']);
+      expect(overlay.shown, ['t1']);
       expect(s.activeTripIds, {'t1'});
     });
 
@@ -258,7 +320,7 @@ void main() {
 
       await s.showTripRequest(_oferta());
 
-      expect(noti.shown, ['t1']);
+      expect(overlay.shown, ['t1']);
       expect(s.unreadCount, 1);
       expect(badge.updates, isEmpty);
     });
@@ -272,7 +334,7 @@ void main() {
 
       await s2.showTripRequest(_oferta());
 
-      expect(noti.shown, ['t1']);
+      expect(overlay.shown, ['t1']);
       expect(s2.unreadCount, 1);
     });
   });

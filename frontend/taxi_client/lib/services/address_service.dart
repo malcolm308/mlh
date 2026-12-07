@@ -47,10 +47,12 @@ class AddressService {
       '${p.latitude.toStringAsFixed(5)},${p.longitude.toStringAsFixed(5)}';
 
   /// Direccion del punto, esperando lo que se pueda.
+  ///
+  /// No se descarta por caer fuera del area de tiles: el backend responde con
+  /// MapTiler/Nominatim en el resto del pais y, si aun asi no hay calle, el
+  /// llamador usa su texto de respaldo. Antes un punto fuera de La Habana
+  /// devolvia vacio y el panel mostraba siempre "Ubicacion seleccionada".
   static Future<Direccion> de(LatLng p) async {
-    if (!ApiConfig.inMapArea(p)) {
-      return const Direccion(texto: '', origen: 'fuera');
-    }
     final guardada = _cache[_clave(p)];
     if (guardada != null) return guardada;
 

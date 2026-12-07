@@ -1,7 +1,8 @@
 import 'dart:async';
+import 'dart:math' show Point;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show MethodChannel, rootBundle;
 import 'package:latlong2/latlong.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' as mlib;
 
@@ -29,6 +30,117 @@ class MapPin {
     this.haloRadius = 0,
     this.haloColor = const Color(0x2E007AFF),
   });
+}
+
+/// Nombres que el mapa dibuja bajo el rayo (centro de la vista).
+///
+/// [poi] es un lugar con nombre propio (hotel, restaurante, parque...). La
+/// [etiqueta] es cualquier nombre aceptable —incluidas calles— y solo se usa
+/// como respaldo cuando el geocodificador inverso no devuelve nada.
+class NombreMapa {
+  final String? poi;
+  final String? etiqueta;
+
+  const NombreMapa({this.poi, this.etiqueta});
+
+  bool get vacio => poi == null && etiqueta == null;
+}
+
+/// Tipos administrativos que no sirven como punto de recogida/destino:
+/// congelar "La Habana" o "Cuba" como direccion no ayuda a nadie.
+const Set<String> _tiposNoPoi = {
+  'country', 'state', 'province', 'region', 'county', 'city', 'town',
+  'village', 'municipality', 'suburb', 'neighbourhood', 'quarter',
+  'locality', 'island', 'water', 'ocean', 'sea', 'river', 'lake',
+};
+
+/// Clases de via: su etiqueta es el nombre de la calle, no un POI. Para esos
+/// puntos se prefiere la direccion completa del geocodificador inverso.
+const Set<String> _clasesVia = {
+  'street', 'road', 'highway', 'motorway', 'trunk', 'primary', 'secondary',
+  'tertiary', 'residential', 'service', 'living_street', 'pedestrian',
+  'footway', 'path', 'track', 'unclassified',
+};
+
+String? _textoDeProps(Map props, List<String> claves) {
+  for (final clave in claves) {
+    final valor = props[clave];
+    if (valor == null) continue;
+    final texto = valor.toString().trim();
+    if (texto.isNotEmpty) return texto;
+  }
+  return null;
+}
+
+/// Nombre propio del POI, o `null` si la feature es una via o una etiqueta
+/// administrativa.
+String? _nombrePoi(Map f) {
+  final props = f['properties'];
+  if (props is! Map) return null;
+  final tipo =
+      (props['type'] ?? props['class'] ?? '').toString().toLowerCase();
+  if (_tiposNoPoi.contains(tipo) || _clasesVia.contains(tipo)) return null;
+  return _textoDeProps(
+      props, const ['name:es', 'name_es', 'name', 'name:latin']);
+}
+
+/// Cualquier nombre aceptable, incluida una via con su portal.
+String? _etiquetaMapa(Map f) {
+  final props = f['properties'];
+  if (props is! Map) return null;
+  final tipo =
+      (props['type'] ?? props['class'] ?? '').toString().toLowerCase();
+  if (_tiposNoPoi.contains(tipo)) return null;
+  final nombre = _textoDeProps(
+      props, const ['name:es', 'name_es', 'name', 'name:latin']);
+  if (nombre != null) return nombre;
+  final calle = _textoDeProps(props, const ['street']);
+  if (calle == null) return null;
+  final numero = _textoDeProps(props, const ['housenumber']);
+  return numero == null ? calle : '$calle $numero';
+}
+
+LatLng? _puntoDeFeature(Map f) {
+  final geom = f['geometry'];
+  if (geom is! Map) return null;
+  if ((geom['type'] ?? '').toString() != 'Point') return null;
+  final coords = geom['coordinates'];
+  if (coords is! List || coords.length < 2) return null;
+  final lng = (coords[0] as num?)?.toDouble();
+  final lat = (coords[1] as num?)?.toDouble();
+  if (lat == null || lng == null) return null;
+  if (lat.abs() > 90 || lng.abs() > 180) return null;
+  return LatLng(lat, lng);
+}
+
+double _distancia2(LatLng a, LatLng b) {
+  final dLat = a.latitude - b.latitude;
+  final dLng = a.longitude - b.longitude;
+  return dLat * dLat + dLng * dLng;
+}
+
+/// Extrae el POI mas cercano a [centro] y la primera etiqueta aceptable.
+NombreMapa _nombresDeFeatures(List features, LatLng? centro) {
+  String? poi;
+  double? mejor;
+  String? etiqueta;
+  for (final f in features) {
+    if (f is! Map) continue;
+    etiqueta ??= _etiquetaMapa(f);
+    final nombre = _nombrePoi(f);
+    if (nombre == null) continue;
+    final punto = _puntoDeFeature(f);
+    if (punto != null && centro != null) {
+      final d = _distancia2(punto, centro);
+      if (mejor == null || d < mejor) {
+        mejor = d;
+        poi = nombre;
+      }
+    } else {
+      poi ??= nombre;
+    }
+  }
+  return NombreMapa(poi: poi, etiqueta: etiqueta ?? poi);
 }
 
 /// Fotograma pendiente de la vista 3D (ver [ClientMapController.animar3D]).
@@ -89,6 +201,47 @@ class ClientMapController {
   void _anotarCamara(mlib.CameraPosition cam) {
     _zoom = cam.zoom;
     _center = LatLng(cam.target.latitude, cam.target.longitude);
+  }
+
+  /// Tamano en pixeles de la vista del mapa.
+  ///
+  /// Lo actualiza el widget en cada layout. Es lo que permite preguntar por lo
+  /// que hay bajo el rayo: el centro de la vista.
+  Size? _tamanoPx;
+
+  /// Nombres que el mapa dibuja bajo el rayo.
+  ///
+  /// La seleccion del pasajero es el rayo, no un toque: se consulta el centro
+  /// de la vista. Primero se busca un POI (hotel, restaurante...) y, si no hay,
+  /// cualquier etiqueta aceptable (una calle) como respaldo cuando el
+  /// geocodificador inverso no devuelve direccion.
+  Future<NombreMapa> nombresBajoElRayo() async {
+    final ctl = _ctl;
+    final tam = _tamanoPx;
+    if (ctl == null || tam == null || tam.isEmpty) return const NombreMapa();
+    final centroPx = Point<double>(tam.width / 2, tam.height / 2);
+    final centroGeo = _center;
+    try {
+      final features =
+          await ctl.queryRenderedFeatures(centroPx, const [], null);
+      final encontrados = _nombresDeFeatures(features, centroGeo);
+      if (!encontrados.vacio) return encontrados;
+
+      // La etiqueta puede estar desplazada unos pixeles por colision. Se
+      // ensancha la consulta a un cuadrado pequeño alrededor del rayo.
+      final rect = Rect.fromCenter(
+        center: Offset(centroPx.x, centroPx.y),
+        width: 40,
+        height: 40,
+      );
+      final alrededor =
+          await ctl.queryRenderedFeaturesInRect(rect, const [], null);
+      return _nombresDeFeatures(alrededor, centroGeo);
+    } catch (_) {
+      // Sin estilo listo no se puede consultar; el llamador usa la direccion
+      // inversa como siempre.
+      return const NombreMapa();
+    }
   }
 
   /// Centra la camara en [p] con el zoom indicado.
@@ -252,6 +405,10 @@ class ClientMapView extends StatefulWidget {
   final List<LatLng> rayoPins;
 
   /// Tap en una zona sin pin.
+  ///
+  /// El toque no sirve para elegir puntos: la seleccion del pasajero es el
+  /// rayo. Se usa solo para avisar a la pantalla (p. ej. salir del seguimiento
+  /// del vehiculo).
   final void Function(LatLng point)? onTap;
 
   /// El usuario ha tocado o arrastrado el mapa.
@@ -667,9 +824,36 @@ class _ClientMapViewState extends State<ClientMapView> {
   ///
   /// MapLibre 0.27.1 no expone `project()`, asi que no se pueden superponer
   /// widgets sobre el mapa: toda la interaccion del toque se resuelve aqui.
+  ///
+  /// El toque NO elige POIs: la seleccion del pasajero es el rayo que se mueve
+  /// con el mapa. Aqui solo se avisa de la coordenada tocada para que la
+  /// pantalla pueda reaccionar (por ejemplo, salir del seguimiento del viaje).
   void _gestionarTap(mlib.LatLng punto) {
     widget.onTap?.call(LatLng(punto.latitude, punto.longitude));
   }
+
+  /// Ajusta el motor para el paneo/zoom.
+  ///
+  /// Solo se sube el objetivo de refresco a 60 fps y se aplica en nativo una
+  /// cache ambiental mayor (512 MB), que EVITA volver a descargar teselas ya
+  /// vistas. No se tocan las descargas simultaneas ni la precarga: se dejan
+  /// los valores por defecto de MapLibre para no gastar peticiones de mas.
+  Future<void> _configurarRendimiento(mlib.MapLibreMapController ctl) async {
+    try {
+      await ctl.setMaximumFps(60);
+    } catch (_) {
+      // El motor puede no aceptar el ajuste; el mapa funciona igual.
+    }
+    // Cache ambiental ampliada (512 MB). Se hace en nativo porque el plugin no
+    // la expone en Dart; si el canal no existe el mapa sigue con los ajustes
+    // previos.
+    try {
+      await _canalMapa.invokeMethod<void>('tune');
+    } catch (_) {}
+  }
+
+  /// Canal nativo de ajustes de MapLibre (ver MainActivity.kt).
+  static const MethodChannel _canalMapa = MethodChannel('taxirapid/map_tuning');
 
   @override
   Widget build(BuildContext context) {
@@ -686,6 +870,7 @@ class _ClientMapViewState extends State<ClientMapView> {
       onMapCreated: (ctl) {
         if (intento != _intentoMapa) return;
         widget.controller._ctl = ctl;
+        unawaited(_configurarRendimiento(ctl));
         // Centro inicial conocido desde el primer frame: sin esto la pantalla
         // no puede geocodificar hasta que el usuario mueva el mapa.
         widget.controller._anotarCamara(mlib.CameraPosition(
@@ -738,39 +923,50 @@ class _ClientMapViewState extends State<ClientMapView> {
       trackCameraPosition: true,
     );
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        mapa,
-        // Aviso mientras el estilo viaja: sin el, el primer arranque contra un
-        // Render dormido parece un fallo de la app.
-        if (!_estiloListo)
-          const IgnorePointer(
-            child: Center(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Color(0xE6FFFFFF),
-                  borderRadius: BorderRadius.all(Radius.circular(20)),
-                ),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // El widget conoce su tamano real: sin el no se puede preguntar por lo
+        // que hay bajo el rayo (el centro de la vista).
+        if (constraints.maxWidth.isFinite && constraints.maxHeight.isFinite) {
+          widget.controller._tamanoPx =
+              Size(constraints.maxWidth, constraints.maxHeight);
+        }
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            mapa,
+            // Aviso mientras el estilo viaja: sin el, el primer arranque contra
+            // un Render dormido parece un fallo de la app.
+            if (!_estiloListo)
+              const IgnorePointer(
+                child: Center(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Color(0xE6FFFFFF),
+                      borderRadius: BorderRadius.all(Radius.circular(20)),
+                    ),
+                    child: Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 10),
+                          Text('Cargando mapa...'),
+                        ],
                       ),
-                      SizedBox(width: 10),
-                      Text('Cargando mapa...'),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
-      ],
+          ],
+        );
+      },
     );
   }
 }

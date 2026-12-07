@@ -69,42 +69,38 @@ class ApiConfig {
   static const String mapStyleUrlOverride =
       String.fromEnvironment('MAP_STYLE_URL');
 
-  /// API Key de MapTiler. Cuando se provee, el estilo usa Streets-V2 de MapTiler
-  /// (overzoom nativo hasta zoom 20+, con POIs y halos incluidos).
+  /// API Key de MapTiler. Se usa solo para el fallback de geocodificación
+  /// (búsqueda de lugares por nombre) en GeocodeService; no para el estilo.
   ///   `--dart-define=MAPTILER_API_KEY=tu_api_key_aqui`
   static const String mapTilerApiKey = String.fromEnvironment('MAPTILER_API_KEY');
 
+  /// Estilo base del mapa: OpenFreeMap Liberty (sin clave, gratis).
+  /// Se descarga y se le quitan capas 3D/fill-extrusion para mantener el mapa
+  /// plano y reducir carga en el hilo nativo.
+  static const String libertyStyleUrl =
+      'https://tiles.openfreemap.org/styles/liberty';
+
   /// URL del estilo del mapa.
   ///
-  /// Por defecto es el estilo propio servido por Martin desde
-  /// `tileserver/styles/taxi.json`, construido sobre `cuba.mbtiles`. No
-  /// depende de MapTiler ni de claves.
-  /// Desarrollo local: `--dart-define=MARTIN_URL=http://10.0.2.2:8010`.
-  ///
-  /// Si está definido [mapTilerApiKey], usa el estilo Streets-V2 de MapTiler:
-  ///   `https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey`
-  static String get mapStyleUrl => mapTilerApiKey.isNotEmpty
-      ? 'https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey'
-      : (mapStyleUrlOverride.isNotEmpty
-          ? mapStyleUrlOverride
-          : '$martinUrl/style/taxi');
+  /// Por defecto usa OpenFreeMap Liberty sin 3D. Se puede sobreescribir con
+  /// `--dart-define=MAP_STYLE_URL=...` o, en desarrollo local, con Martin:
+  ///   `--dart-define=MARTIN_URL=http://10.0.2.2:8010`
+  static String get mapStyleUrl {
+    if (mapStyleUrlOverride.isNotEmpty) return mapStyleUrlOverride;
+    return libertyStyleUrl;
+  }
 
-  /// URL del estilo Streets-V2 de MapTiler, con la API Key ya interpolada.
-  static const String mapTilerStyleUrl =
-      'https://api.maptiler.com/maps/streets-v2/style.json?key=$mapTilerApiKey';
-
-  /// Devuelve el estilo listo para pasar a MapLibre como `styleString`:
+  /// Devuelve el estilo listo para pasar a MapLibre como `styleString`.
   ///
-  /// - Sin API Key devuelve la URL por defecto (estilo servido por el backend).
-  /// - Con API Key descarga el JSON del estilo Streets-V2 y le quita la capa
-  ///   de edificios en 3D (`Building 3D`, `fill-extrusion`): el mapa debe verse
-  ///   plano, sin escenas en 3D. Se devuelve como JSON crudo porque MapLibre
-  ///   acepta el estilo como string (URL, asset, archivo o JSON).
+  /// Descarga Liberty, elimina cualquier capa `fill-extrusion` (mapa plano,
+  /// sin 3D) y devuelve el JSON. Si falla, cae al URL del estilo.
   static Future<String> resolverEstiloMapa() async {
-    if (mapTilerApiKey.isEmpty) return mapStyleUrl;
+    final url = mapStyleUrl;
     try {
-      final respuesta = await http.get(Uri.parse(mapTilerStyleUrl));
-      if (respuesta.statusCode != 200) return mapStyleUrl;
+      final respuesta = await http
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 15));
+      if (respuesta.statusCode != 200) return url;
       final estilo = jsonDecode(respuesta.body) as Map<String, dynamic>;
       final capas = (estilo['layers'] as List? ?? const <dynamic>[])
           .where((capa) => (capa as Map)['type'] != 'fill-extrusion')
@@ -112,7 +108,7 @@ class ApiConfig {
       estilo['layers'] = capas;
       return jsonEncode(estilo);
     } catch (_) {
-      return mapStyleUrl;
+      return url;
     }
   }
 
@@ -206,14 +202,16 @@ class ApiConfig {
   /// las dos apps para que el pasajero y el chofer vean el mismo encuadre.
   static double zoomPorDistancia(double metros) => 20;
 
-  /// Área cubierta por los tiles locales del mapa (La Habana).
+  /// Área cubierta por la malla local de calles (La Habana).
   ///
-  /// La búsqueda de direcciones se acota a esta zona para que solo ofrezca
-  /// calles que existen realmente en el mapa de la app.
+  /// Ya NO limita búsquedas ni viajes: el buscador tiene respaldos que cubren
+  /// todo el país y el pasajero puede pedir un viaje desde/hacia otra
+  /// provincia. Se conserva para el anclaje a la calle cuando el punto sí cae
+  /// dentro de la malla importada.
   static const double mapSouth = 22.89768;
   static const double mapNorth = 23.30190;
   static const double mapWest = -82.60071;
-  static const double mapEast = -82.05;
+  static const double mapEast = -82.19971;
 
   /// `viewbox` de Nominatim (oeste, norte, este, sur) con el área del mapa.
   static String get mapViewBox =>

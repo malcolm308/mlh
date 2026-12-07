@@ -10,6 +10,7 @@ import '../services/api_service.dart';
 import '../services/navegacion_geo.dart';
 import '../services/osrm_service.dart';
 import '../services/ws_cliente.dart';
+import '../notifications/notification_store.dart';
 import '../theme/app_theme.dart';
 import '../widgets/client_map_view.dart';
 import '../widgets/ui/glass_sheet.dart';
@@ -35,6 +36,7 @@ class TripScreen extends StatefulWidget {
 }
 
 class _TripScreenState extends State<TripScreen> {
+  bool _notifiedCompleted = false;
   final ClientMapController _mapController = ClientMapController();
   ClientTrip? _trip;
   bool _cancelling = false;
@@ -250,6 +252,18 @@ class _TripScreenState extends State<TripScreen> {
           t.status == 'cancelled' ||
           t.status == 'expired') {
         _poll?.cancel();
+      }
+      if (t.status == 'completed' && !_notifiedCompleted) {
+        _notifiedCompleted = true;
+        final shortId = t.tripId.length > 6 ? t.tripId.substring(t.tripId.length - 6).toUpperCase() : t.tripId.toUpperCase();
+        unawaited(NotificationStore.instance.addOnce(AppNotificationItem(
+          id: 'client_trip_completed_${t.tripId}',
+          type: 'trip_completed',
+          title: 'Viaje completado',
+          body: 'Tu viaje #$shortId se completo. Gracias por usar RapiTaxi.',
+          createdAt: DateTime.now(),
+          read: false,
+        )));
       }
       if (t.status == 'cancelled' &&
           t.cancelledBy == 'driver' &&

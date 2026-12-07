@@ -41,8 +41,17 @@ except Exception:  # la busqueda normal sigue funcionando sin shapely
 router = APIRouter()
 
 # Mismo area que los tiles locales y que AppConfig en la app Flutter.
+# Esta caja solo delimita lo que TIENE MALLA LOCAL (calles de La Habana y
+# anclaje del chofer). El buscador y la geocodificacion inversa ya no se
+# limitan a ella: el pasajero puede pedir un viaje desde/hacia otra provincia.
 MAP_SOUTH, MAP_NORTH = 22.89768, 23.30190
 MAP_WEST, MAP_EAST = -82.60071, -82.19971
+
+# Caja de Cuba (oeste, sur, este, norte) para los respaldos externos de
+# geocodificacion. Photon/MapTiler pueden reconocer POIs y direcciones fuera de
+# La Habana (Guanabo, Varadero, Santiago...), pero no deben devolver resultados
+# de otros paises.
+CUBA_BBOX = (-85.0, 19.7, -74.0, 23.5)
 
 _geo = MongoClient(os.getenv("MONGODB_URI", "mongodb://localhost:27017"))["Geo"]
 _calles = _geo["calles"]
@@ -794,8 +803,12 @@ def _desde_opencage(results: List[Dict]) -> List[Dict]:
 
 async def _maptiler(q: str, lat: float, lon: float, limit: int) -> List[Dict]:
     """Tercer respaldo del buscador: MapTiler Geocoding. Lista vacia si no
-    hay clave o si falla. Se restringe con bbox a La Habana para no devolver
-    resultados de otros paises."""
+    hay clave o si falla.
+
+    Se acota a Cuba (no solo a La Habana) y se sesga con `proximity` al punto
+    del pasajero: asi una busqueda en otra provincia devuelve sus propios
+    POIs/direcciones en vez de resultados de la capital.
+    """
     if not MAPTILER_API_KEY:
         return []
     # MapTiler espera el texto en la ruta, no como query param.
@@ -805,7 +818,8 @@ async def _maptiler(q: str, lat: float, lon: float, limit: int) -> List[Dict]:
     params = {
         "key": MAPTILER_API_KEY,
         "limit": str(max(1, min(limit, 10))),
-        "bbox": f"{MAP_WEST},{MAP_SOUTH},{MAP_EAST},{MAP_NORTH}",
+        "bbox": ",".join("%.5f" % v for v in CUBA_BBOX),
+        "proximity": "%.5f,%.5f" % (lon, lat),
         "language": "es",
     }
     try:
@@ -1742,8 +1756,10 @@ async def buscar(q: str = Query(..., min_length=2),
 
     centro_lat = lat if lat is not None else GEO_CENTRO[0]
     centro_lng = lon if lon is not None else GEO_CENTRO[1]
-    if not _en_mapa(centro_lat, centro_lng):
-        centro_lat, centro_lng = GEO_CENTRO
+    # El centro del usuario se respeta aunque caiga fuera de La Habana. Antes se
+    # forzaba el centro de la capital y una busqueda hecha en otra provincia se
+    # sesgaba (o se descartaba) contra La Habana. Solo se usa como referencia
+    # para ordenar resultados; no limita lo que se puede pedir.
 
     entre = _separar_entre(texto)
     if entre:
@@ -1879,6 +1895,22 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
                 "ok": True, "texto": texto, "calle": mt_street,
                 "numero": None, "barrio": mt_barrio, "entre": cruces,
                 "origen": "maptiler", "dist_calle": None, "cache": False,
+            }
+            _a_cache(clave, respuesta)
+            return respuesta
+
+        # MapTiler no siempre trae la via (zonas rurales, POIs). Nominatim
+        # conoce carretera/barrio en todo el pais y es mejor que devolver vacio
+        # y dejar al pasajero con "Ubicacion seleccionada en el mapa".
+        base_nom = _nominatim(lat, lon)
+        if base_nom.get("calle"):
+            texto = _arma_texto(base_nom["calle"], None, [], base_nom["barrio"])
+            if not texto:
+                texto = base_nom["calle"]
+            respuesta = {
+                "ok": True, "texto": texto, "calle": base_nom["calle"],
+                "numero": None, "barrio": base_nom["barrio"], "entre": [],
+                "origen": "nominatim", "dist_calle": None, "cache": False,
             }
             _a_cache(clave, respuesta)
             return respuesta
