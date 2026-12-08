@@ -116,20 +116,27 @@ class GeocodeService {
     }
 
     var places = backend;
-    if (tieneKey) {
-      final hayMatchExterno = externos.any((e) => _coincideNombre(e, trimmed));
+    final externosUtiles = externos; // MapTiler (con key) o Nominatim (sin key)
+    if (externosUtiles.isNotEmpty) {
+      final hayMatchExterno =
+          externosUtiles.any((e) => _coincideNombre(e, trimmed));
       final priorizarExternos = backend.isEmpty ||
           _pareceBusquedaDeLugar(trimmed) ||
           backendError != null ||
           hayMatchExterno;
       places = priorizarExternos
-          ? _mergePlaces(externos, backend, limit)
-          : _mergePlaces(backend, externos, limit);
+          ? _mergePlaces(externosUtiles, backend, limit)
+          : _mergePlaces(backend, externosUtiles, limit);
+    } else {
+      places = _mergePlaces(backend, const [], limit);
     }
 
-    // Fallback sin key (o sin resultados utiles): Nominatim/OSM cubre POIs y
-    // direcciones dentro y fuera de La Habana sin necesidad de API key.
-    if (places.isEmpty || (_pareceBusquedaDeLugar(trimmed) && !places.any((p) => _coincideNombre(p, trimmed)))) {
+    // Fallback extra sin key: si aun no hay match util para un POI, reintentar
+    // Nominatim (cubre hospitales/restaurantes pintados en OSM).
+    if (!tieneKey &&
+        (places.isEmpty ||
+            (_pareceBusquedaDeLugar(trimmed) &&
+                !places.any((p) => _coincideNombre(p, trimmed))))) {
       final osm = await _searchNominatim(
         trimmed,
         nearLat: nearLat,
