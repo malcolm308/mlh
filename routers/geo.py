@@ -349,6 +349,67 @@ def _overpass_cerca(lat: float, lon: float) -> List[Dict]:
 # --------------------------------------------------------------------------
 # Nominatim: numero y barrio
 # --------------------------------------------------------------------------
+# Los 15 municipios de La Habana, normalizados. OSM a veces guarda el
+# municipio en `suburb` (Marianao) y a veces en `municipality` con un valor
+# erroneo (Cayo Hueso, Regla y Guanabacoa salen como "Diez de Octubre" o
+# "Habana del Este"). Esta lista permite reconocer el nombre correcto.
+MUNICIPIOS_LA_HABANA = {
+    "arroyo naranjo", "boyeros", "centro habana", "cerro", "cotorro",
+    "diez de octubre", "guanabacoa", "habana del este", "habana vieja",
+    "la habana del este", "la habana vieja", "la lisa", "lisa", "marianao",
+    "playa", "plaza", "plaza de la revolucion", "regla", "san miguel",
+    "san miguel del padron",
+}
+
+# Correcciones puntuales barrio -> municipio. OSM tiene el municipio mal en
+# estas zonas y el barrio si es fiable.
+MUNICIPIO_POR_BARRIO = {
+    "cayo hueso": "Centro Habana",
+    "villa": "Guanabacoa",
+    "villa i": "Guanabacoa",
+    "villa ii": "Guanabacoa",
+    "villa iii": "Guanabacoa",
+    "villa iv": "Guanabacoa",
+}
+
+# Barrios que OSM inventa para repartos y que al pasajero no le dicen nada.
+# Si aparecen, la direccion termina en el municipio (Guanabacoa, etc.).
+BARRIOS_IGNORADOS = {"villa", "villa i", "villa ii", "villa iii", "villa iv"}
+
+
+def _municipio_nominatim(addr: Dict) -> Optional[str]:
+    """Municipio correcto de un `address` de Nominatim.
+
+    En La Habana el campo `municipality` de OSM esta mal en varias zonas
+    (Marianao, Regla, Guanabacoa y Cayo Hueso salen como "Diez de Octubre" o
+    "Habana del Este"). El municipio fiable esta en `city_district`, `town` o,
+    para Marianao, en el propio `suburb`.
+    """
+    def _(*claves):
+        for c in claves:
+            valor = addr.get(c)
+            if valor:
+                return str(valor).strip()
+        return None
+
+    barrio = _("suburb", "neighbourhood", "quarter")
+    ciudad = _normaliza(_("city") or "")
+    es_habana = (ciudad in ("la habana", "havana")
+                 or str(addr.get("ISO3166-2-lvl4") or "").upper() == "CU-03")
+
+    if es_habana:
+        municipio = _("city_district", "town")
+        if not municipio:
+            suburb = _("suburb")
+            if _normaliza(suburb or "") in MUNICIPIOS_LA_HABANA:
+                municipio = suburb
+        municipio = municipio or _("municipality", "district", "county")
+        return MUNICIPIO_POR_BARRIO.get(_normaliza(barrio or "")) or municipio
+
+    return _("municipality", "city_district", "district", "city", "town",
+             "county")
+
+
 def _nominatim(lat: float, lon: float) -> Dict:
     try:
         r = requests.get(NOMINATIM, params={
@@ -371,12 +432,9 @@ def _nominatim(lat: float, lon: float) -> Dict:
                    "tertiary"),
         "numero": _("house_number"),
         "barrio": _("suburb", "neighbourhood", "quarter"),
-        # El municipio es el ultimo tramo de TODA direccion. En La Habana
-        # Nominatim lo trae en `municipality` ("Plaza de la Revolucion",
-        # "La Habana Vieja"); fuera de la capital a veces solo hay
-        # `city_district`/`district`/`city`/`town`/`county`.
-        "municipio": _("municipality", "city_district", "district",
-                       "city", "town", "county"),
+        # El municipio se resuelve aparte porque OSM lo reparte entre varios
+        # campos y `municipality` no siempre es el correcto.
+        "municipio": _municipio_nominatim(addr),
     }
 
 
@@ -659,6 +717,15 @@ def _unir_partes(partes: List[str]) -> str:
     return ", ".join(salida)
 
 
+def _barrio_mostrable(barrio: Optional[str]) -> Optional[str]:
+    """Barrio que vale la pena pintar, o None para caer al municipio."""
+    if not barrio:
+        return None
+    if _normaliza(barrio) in BARRIOS_IGNORADOS:
+        return None
+    return barrio
+
+
 def _arma_texto(calle, numero, cruces, barrio, municipio=None) -> str:
     partes = []
     if calle:
@@ -668,11 +735,14 @@ def _arma_texto(calle, numero, cruces, barrio, municipio=None) -> str:
         elif len(cruces) == 1:
             base += " cerca de %s" % cruces[0]
         partes.append(base)
+    barrio = _barrio_mostrable(barrio)
     if barrio and _sin_acentos(barrio).lower() not in _sin_acentos(" ".join(partes)).lower():
         partes.append(barrio)
-    # El municipio SIEMPRE cierra la direccion. Si el barrio ya lo contenia
-    # (p. ej. "Centro Habana"), `_unir_partes` evita repetirlo.
-    return _unir_partes(partes + ([municipio] if municipio else []))
+    elif not barrio and municipio:
+        # Sin barrio util, la direccion se acota al municipio. Cuando hay
+        # barrio NO se agrega el municipio: la direccion termina en el barrio.
+        partes.append(municipio)
+    return _unir_partes(partes)
 
 
 # --------------------------------------------------------------------------

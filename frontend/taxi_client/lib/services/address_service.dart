@@ -45,6 +45,96 @@ class AddressService {
   static final Map<String, Direccion> _cache = {};
   static const int _cacheMax = 300;
 
+  /// Barrios que OSM inventa para repartos y que al pasajero no le dicen nada.
+  /// Si aparecen, la direccion se acota al municipio (Guanabacoa, etc.).
+  static const Set<String> _barriosIgnorados = {
+    'villa', 'villa i', 'villa ii', 'villa iii', 'villa iv',
+  };
+
+  /// Correcciones barrio -> municipio cuando OSM trae el municipio mal.
+  static const Map<String, String> _municipioPorBarrio = {
+    'cayo hueso': 'Centro Habana',
+    'villa': 'Guanabacoa',
+    'villa i': 'Guanabacoa',
+    'villa ii': 'Guanabacoa',
+    'villa iii': 'Guanabacoa',
+    'villa iv': 'Guanabacoa',
+  };
+
+  static String _normalizar(String? texto) {
+    const con = 'áàäâãéèëêíìïîóòöôõúùüûñç';
+    const sin = 'aaaaaeeeeiiiiooooouuuunc';
+    final sb = StringBuffer();
+    for (final rune in (texto ?? '').toLowerCase().runes) {
+      final ch = String.fromCharCode(rune);
+      final idx = con.indexOf(ch);
+      sb.write(idx >= 0 ? sin[idx] : ch);
+    }
+    return sb
+        .toString()
+        .replaceAll(RegExp(r'[^a-z0-9 ]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  /// Acota "calle, barrio, municipio, provincia, pais" hasta el barrio.
+  ///
+  /// El backend ya devuelve el texto asi, pero se recorta tambien aqui para
+  /// que una version vieja del servidor no muestre la cadena completa. Si no
+  /// hay barrio util, la direccion termina en el municipio (corregido cuando
+  /// OSM lo trae mal, p. ej. Cayo Hueso o Villa I/II).
+  static String _acotar(String texto, String? barrio, String? municipio) {
+    final partes = texto
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (partes.isEmpty) return texto;
+
+    final b = _normalizar(barrio);
+    final m = _normalizar(municipio);
+    final usarBarrio = b.isNotEmpty && !_barriosIgnorados.contains(b);
+    if (usarBarrio) {
+      final i = partes.indexWhere((p) => _normalizar(p) == b);
+      if (i >= 0) return partes.sublist(0, i + 1).join(', ');
+      // El texto no traia el barrio: se inserta antes del municipio.
+      final corte = m.isEmpty
+          ? -1
+          : partes.indexWhere((p) => _normalizar(p) == m);
+      final conBarrio = corte >= 0
+          ? [...partes.sublist(0, corte), barrio!.trim()]
+          : [...partes, barrio!.trim()];
+      return conBarrio.join(', ');
+    }
+
+    // Base: todo lo anterior al barrio o al municipio viejos.
+    final base = <String>[];
+    for (final p in partes) {
+      final np = _normalizar(p);
+      if ((b.isNotEmpty && np == b) || (m.isNotEmpty && np == m)) break;
+      base.add(p);
+    }
+
+    final destino = _municipioPorBarrio[b] ?? municipio?.trim();
+    if (destino != null &&
+        destino.isNotEmpty &&
+        _normalizar(destino) != b) {
+      return [...base, destino].join(', ');
+    }
+
+    // Ultimo recurso: quitar provincia/pais.
+    final limpio = List<String>.from(partes);
+    while (limpio.length > 1) {
+      final u = _normalizar(limpio.last);
+      if (u == 'cuba' || u == 'la habana' || u == 'havana') {
+        limpio.removeLast();
+      } else {
+        break;
+      }
+    }
+    return limpio.join(', ');
+  }
+
   static String _clave(LatLng p) =>
       '${p.latitude.toStringAsFixed(5)},${p.longitude.toStringAsFixed(5)}';
 
@@ -74,14 +164,16 @@ class AddressService {
       // calles puede tener que preguntar a Overpass, y ese camino tarda. Con
       // el import completo esto no pasa y responde en un par de segundos.
       final j = await ApiClient.get(url);
-      final texto = (j['texto'] ?? '').toString();
+      final barrio = j['barrio']?.toString();
+      final municipio = j['municipio']?.toString();
+      final texto = _acotar((j['texto'] ?? '').toString(), barrio, municipio);
       if (texto.isEmpty) return null;
       return Direccion(
         texto: texto,
         calle: j['calle']?.toString(),
         numero: j['numero']?.toString(),
-        barrio: j['barrio']?.toString(),
-        municipio: j['municipio']?.toString(),
+        barrio: barrio,
+        municipio: municipio,
         entre: ((j['entre'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),
@@ -98,6 +190,6 @@ class AddressService {
     if (addr == null || addr.isEmpty) {
       return const Direccion(texto: '', origen: 'nominatim');
     }
-    return Direccion(texto: addr, origen: 'nominatim');
+    return Direccion(texto: _acotar(addr, null, null), origen: 'nominatim');
   }
 }

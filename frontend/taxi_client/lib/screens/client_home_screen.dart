@@ -157,7 +157,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
 
   /// Nombre propio del lugar elegido en el buscador ("Hotel Nacional").
   /// Se guarda aparte de [_centroAddr] para poder recomponer
-  /// "Nombre, calle, barrio, municipio" cuando llega la dirección inversa.
+  /// "Nombre, calle, barrio" (o municipio si no hay barrio) cuando llega la dirección inversa.
   String? _poiNombre;
 
   /// La geocodificación inversa del centro está en vuelo.
@@ -639,8 +639,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     final fijado = _poiFijado;
     final nombre = (_poiNombre ?? '').trim();
     if (fijado != null && nombre.isNotEmpty && _enElMismoSitio(fijado, centro)) {
-      // Se conserva el nombre del lugar y se le añade la dirección completa
-      // (calle, barrio y municipio al final).
+      // Se conserva el nombre del lugar y se le añade la direccion acotada al
+      // barrio (o al municipio si no hay barrio).
       final dir = await AddressService.de(centro);
       final compuesto = _componerLugar(nombre, dir.texto);
       if (compuesto.isNotEmpty) return compuesto;
@@ -832,7 +832,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
         _enElMismoSitio(_poiFijado!, centro) &&
         (_centroAddr ?? '').trim().isNotEmpty;
     if (fijado && (_poiNombre ?? '').trim().isNotEmpty) {
-      // Lugar del buscador: nombre + dirección completa (municipio al final).
+      // Lugar del buscador: nombre + direccion acotada al barrio (o municipio).
       // `_resolverTextoCentro` compone ambas cosas y usa la caché si la
       // dirección ya se resolvió al elegir la sugerencia.
       final resuelto = await _resolverTextoCentro(centro);
@@ -1140,7 +1140,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     });
     _moveMapTo(place.point, zoom: 16);
     _onMapaMovido();
-    // Completa "Nombre, calle, barrio, municipio" sin perder el nombre del
+    // Completa "Nombre, calle, barrio" (o municipio) sin perder el nombre del
     // lugar. Se hace aparte para que el panel muestre el nombre al instante.
     if (_poiNombre != null) {
       unawaited(_completarDireccionDelLugar(place.point, _poiNombre!));
