@@ -180,7 +180,17 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   }
 
   /// Destino que lleva el rayo animado.
-  LatLng? get _rayoDestino => (_activeTrip ?? _selectedOffer)?.dropoff;
+  ///
+  /// Solo desde "He llegado" en adelante: antes de eso el rayo es el de
+  /// recogida.
+  LatLng? get _rayoDestino {
+    final viaje = _activeTrip;
+    if (viaje == null) return null;
+    if (viaje.status == 'driver_arrived' || viaje.status == 'in_progress') {
+      return viaje.dropoff;
+    }
+    return null;
+  }
 
   /// Camara de navegacion: sigue al vehiculo, rota con su rumbo y aplica el
   /// tilt. Necesita el `TickerProvider` del State, asi que no se puede
@@ -677,15 +687,21 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     final pos = _nav.posicionVisual;
     final velocidad = _nav.velocidadMps * 3.6;
 
-    final rumbo = _rumboLibre.actualizar(
-      posicion: pos,
-      velocidadKmh: velocidad,
-      ahoraMs: DateTime.now().millisecondsSinceEpoch,
-    );
+    final precision = _nav.precisionMetros;
+    final precisionOk = precision == null || precision <= 35.0;
+    final rumbo = precisionOk
+        ? _rumboLibre.actualizar(
+            posicion: pos,
+            velocidadKmh: velocidad,
+            ahoraMs: DateTime.now().millisecondsSinceEpoch,
+          )
+        : _rumboLibre.rumbo;
 
-    // Sin medicion todavia (primer fix, o coche parado desde el arranque) el
-    // mapa se queda norte arriba; nunca se inventa un 0 que gire la vista.
-    final bearing = rumbo ?? _bearingLibre;
+    // Rumbo GPS real gana siempre. Si aun no hay desplazamiento confiable
+    // (parado/cruce lento), se usa la geometria de la calle encajada como
+    // estabilizador; cuando el movimiento GPS confirme el giro, toma el mando.
+    final rumboCalle = rumbo == null ? _nav.rumboPorCalleAnclada : null;
+    final bearing = rumbo ?? rumboCalle ?? _bearingLibre;
     final zoom = CamaraLibre.zoomParaVelocidad(velocidad);
 
     _bearingLibre = bearing;

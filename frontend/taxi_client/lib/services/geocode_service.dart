@@ -89,16 +89,30 @@ class GeocodeService {
         }(),
       ]);
     } else {
-      try {
-        backend = await _searchBackend(
-          trimmed,
-          nearLat: nearLat,
-          nearLon: nearLon,
-          limit: limit,
-        );
-      } catch (e) {
-        backendError = e;
-      }
+      // Sin key de MapTiler en el cliente: consultar backend y Nominatim en
+      // paralelo para no perder POIs del mapa (hoteles, restaurantes, etc.).
+      await Future.wait([
+        () async {
+          try {
+            backend = await _searchBackend(
+              trimmed,
+              nearLat: nearLat,
+              nearLon: nearLon,
+              limit: limit,
+            );
+          } catch (e) {
+            backendError = e;
+          }
+        }(),
+        () async {
+          externos = await _searchNominatim(
+            trimmed,
+            nearLat: nearLat,
+            nearLon: nearLon,
+            limit: limit,
+          );
+        }(),
+      ]);
     }
 
     var places = backend;
@@ -111,6 +125,20 @@ class GeocodeService {
       places = priorizarExternos
           ? _mergePlaces(externos, backend, limit)
           : _mergePlaces(backend, externos, limit);
+    }
+
+    // Fallback sin key (o sin resultados utiles): Nominatim/OSM cubre POIs y
+    // direcciones dentro y fuera de La Habana sin necesidad de API key.
+    if (places.isEmpty || (_pareceBusquedaDeLugar(trimmed) && !places.any((p) => _coincideNombre(p, trimmed)))) {
+      final osm = await _searchNominatim(
+        trimmed,
+        nearLat: nearLat,
+        nearLon: nearLon,
+        limit: limit,
+      );
+      if (osm.isNotEmpty) {
+        places = _mergePlaces(osm, places, limit);
+      }
     }
 
     final err = backendError;
@@ -193,9 +221,11 @@ class GeocodeService {
         final latv = (r['lat'] as num?)?.toDouble();
         final lngv = (r['lng'] as num?)?.toDouble();
         if (latv == null || lngv == null) continue;
-        final short =
-            r['short_label']?.toString() ?? r['display_name']?.toString();
-        final display = r['display_name']?.toString() ?? short ?? '';
+        final shortRaw = (r['short_label'] ?? '').toString().trim();
+        final displayRaw = (r['display_name'] ?? '').toString().trim();
+        final display = displayRaw.isNotEmpty ? displayRaw : shortRaw;
+        final short = shortRaw.isNotEmpty ? shortRaw : display;
+        if (display.isEmpty) continue;
         places.add(GeoPlace(
           lat: latv,
           lng: lngv,
@@ -247,6 +277,75 @@ class GeocodeService {
         final display = (f['place_name'] ?? f['text'] ?? '').toString().trim();
         final short = (f['text'] ?? display).toString().trim();
         if (display.isEmpty) continue;
+        places.add(GeoPlace(
+          lat: latv,
+          lng: lngv,
+          displayName: display,
+          shortLabel: short.isEmpty ? display : short,
+        ));
+      }
+      return places;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Fallback de busqueda sin API key: Nominatim (OSM).
+  ///
+  /// Cubre POIs y direcciones en Cuba (dentro y fuera de La Habana). Se usa
+  /// solo cuando el backend/MapTiler no dieron resultados utiles.
+  static Future<List<GeoPlace>> _searchNominatim(
+    String trimmed, {
+    double? nearLat,
+    double? nearLon,
+    required int limit,
+  }) async {
+    try {
+      final params = <String, String>{
+        'q': trimmed,
+        'format': 'jsonv2',
+        'addressdetails': '1',
+        'limit': '$limit',
+        'countrycodes': 'cu',
+        'accept-language': 'es',
+      };
+      // Sesgo alrededor del usuario sin limitar (no es un bounding box estricto).
+      if (nearLat != null && nearLon != null) {
+        final d = 0.45; // ~50km
+        params['viewbox'] =
+            '${nearLon - d},${nearLat + d},${nearLon + d},${nearLat - d}';
+        params['bounded'] = '0';
+      }
+      final uri = Uri.https('nominatim.openstreetmap.org', '/search', params);
+      final resp = await _guarded(() => http
+          .get(uri, headers: {
+            'Accept': 'application/json',
+            'User-Agent': 'RapiTaxi/1.0 (contact: soporte@rapitaxi.cu)',
+          })
+          .timeout(const Duration(seconds: 10)));
+      if (resp.statusCode != 200) return const [];
+      final data = jsonDecode(resp.body);
+      if (data is! List) return const [];
+      final places = <GeoPlace>[];
+      for (final it in data) {
+        if (it is! Map) continue;
+        final latv = double.tryParse('${it['lat'] ?? ''}');
+        final lngv = double.tryParse('${it['lon'] ?? ''}');
+        if (latv == null || lngv == null) continue;
+        final display = (it['display_name'] ?? '').toString().trim();
+        if (display.isEmpty) continue;
+        final addr = it['address'];
+        String short = (it['name'] ?? '').toString().trim();
+        if (short.isEmpty && addr is Map) {
+          short = (addr['amenity'] ??
+                  addr['tourism'] ??
+                  addr['shop'] ??
+                  addr['road'] ??
+                  addr['neighbourhood'] ??
+                  '')
+              .toString()
+              .trim();
+        }
         places.add(GeoPlace(
           lat: latv,
           lng: lngv,

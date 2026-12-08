@@ -851,9 +851,13 @@ class NavigationModeService {
       _posicionAnclada = null;
     }
 
-    // Rumbo por movimiento GPS + Kalman. Se ignora un fix con salto imposible:
-    // su direccion es ruido y meteria un giro de 180 grados en el mapa.
-    if (!salto) {
+    // Rumbo por movimiento GPS + Kalman. Se ignora un fix con salto imposible
+    // o con precision muy mala: su direccion es ruido y mete giros falsos en
+    // intersecciones (el clasico "gira o sigue recto" por deriva del GPS).
+    // null = precision desconocida (no bloquear; muchos dispositivos/tests).
+    final accuracy = fix.accuracy;
+    final precisionOk = accuracy == null || accuracy <= 35.0;
+    if (!salto && precisionOk) {
       _rumboGps.actualizar(
         posicion: fix.position,
         velocidadKmh: fix.velocidadKmh,
@@ -1257,10 +1261,58 @@ class NavigationModeService {
       return;
     }
 
+    // Sin bearing GPS confiable (parado, interseccion lenta, GPS impreciso):
+    // si hay ruta/ajuste, orientar por la geometria de la via para no girar al
+    // azar ni quedarse "indeciso" en cruces.
+    final rumboRuta = _rumboPorRuta();
+    if (rumboRuta != null) {
+      _rumbo = rumboRuta;
+      _rumboRetenido = rumboRuta;
+      _rotacionObjetivo = normalizarGrados(rumboRuta);
+      return;
+    }
+
     _rumbo = null;
     _rotacionObjetivo = normalizarGrados(
       _rumboRetenido ?? _rotacionActual ?? 0.0,
     );
+  }
+
+  /// Rumbo derivado de la geometria de la ruta/ajuste actual.
+  ///
+  /// Se usa solo como respaldo cuando el GPS no da un bearing confiable. La
+  /// ruta ya conoce si el trayecto gira o sigue recto en una interseccion.
+  double? _rumboPorRuta() {
+    final matching = _matchingActual ?? _mapMatching;
+    final ajuste = _ajusteActual;
+    if (matching.tieneRuta && ajuste != null && ajuste.enRuta) {
+      final adelante = matching.avanzar(ajuste, 15.0);
+      final d = LocationService.distanceBetween(ajuste.posicion, adelante);
+      if (d >= 3.0) {
+        return LocationService.bearingBetween(ajuste.posicion, adelante);
+      }
+    }
+    // Sin ruta de viaje: usar la calle de anclaje si existe.
+    final anclaje = _ajusteAnclaje;
+    if (anclaje != null && anclaje.enRuta) {
+      final adelante = _mapMatchingCalle.avanzar(anclaje, 12.0);
+      final d = LocationService.distanceBetween(anclaje.posicion, adelante);
+      if (d >= 3.0) {
+        return LocationService.bearingBetween(anclaje.posicion, adelante);
+      }
+    }
+    return null;
+  }
+
+  /// Respaldo de rumbo para modo libre (sin viaje): geometria de la calle
+  /// encajada. `null` si no hay anclaje confiable.
+  double? get rumboPorCalleAnclada {
+    final anclaje = _ajusteAnclaje;
+    if (anclaje == null || !anclaje.enRuta) return null;
+    final adelante = _mapMatchingCalle.avanzar(anclaje, 12.0);
+    final d = LocationService.distanceBetween(anclaje.posicion, adelante);
+    if (d < 3.0) return null;
+    return LocationService.bearingBetween(anclaje.posicion, adelante);
   }
 
   /// Visible para las pruebas: rumbo suavizado que orienta el mapa.

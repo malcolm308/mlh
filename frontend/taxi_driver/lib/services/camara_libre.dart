@@ -32,7 +32,11 @@ class RumboMovimiento {
   static const double velocidadMinimaKmh = 2.5;
 
   /// Desplazamiento mínimo entre dos fixes para que la dirección tenga sentido.
-  static const double distanciaMinimaM = 0.8;
+  /// Desplazamiento minimo entre dos fixes para que la direccion tenga sentido.
+  /// 0.8 m era demasiado frente al ruido GPS: en intersecciones el "movimiento"
+  /// era deriva y la flecha giraba al azar. 3 m filtra el ruido sin congelar
+  /// un giro real.
+  static const double distanciaMinimaM = 3.0;
 
   /// Si el ancla es más vieja que esto (por ejemplo el GPS estuvo pausado
   /// parado), se descarta y se vuelve a sembrar con el fix actual. Evita medir
@@ -117,7 +121,17 @@ class RumboMovimiento {
     }
 
     final distancia = LocationService.distanceBetween(ancla, posicion);
-    if (distancia < distanciaMinimaM) return _rumbo;
+    // A baja velocidad el ruido GPS domina: en una interseccion a 5-10 km/h
+    // un salto de 3 m puede ser deriva lateral, no un giro. Exigir mas metros
+    // a baja velocidad evita que la flecha "decida" girar o seguir recto por
+    // ruido. A mayor velocidad 3 m basta.
+    final minimo = velocidad < 12.0 ? 5.0 : distanciaMinimaM;
+    if (distancia < minimo) return _rumbo;
+
+    // Si el desplazamiento es pequeno frente a la incertidumbre GPS, la
+    // direccion medida es ruido (tipico parado en semaforo/interseccion).
+    // No se usa la precision aqui porque no la recibe; el umbral de distancia
+    // ya la cubre para casos normales.
 
     final medicion = LocationService.bearingBetween(ancla, posicion);
 

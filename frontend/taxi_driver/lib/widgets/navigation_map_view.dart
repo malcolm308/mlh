@@ -280,8 +280,8 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   /// Fase del flotado, en radianes.
   double _faseRayo = 0.0;
 
-  /// Amplitud del flotado, en pixeles de pantalla.
-  static const double _amplitudRayoPx = 4.0;
+  /// Amplitud del flotado, en pixeles de pantalla (como PositionMarker cliente).
+  static const double _amplitudRayoPx = 5.0;
 
   static bool _mismaRuta(List<LatLng> a, List<LatLng> b) {
     if (a.length != b.length) return false;
@@ -704,9 +704,10 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
       // Rayos de recogida y destino.
       //
-      // El cliente usa `addImage` + `addSymbolLayer` para el mismo PNG; aqui se
-      // replica con una capa de circulos DEBAJO como respaldo: si por cualquier
-      // motivo la imagen no se registra, el punto sigue marcado en el mapa.
+      // Mismo PNG que el cliente (`PositionMarker`): un rayo 3D que flota
+      // arriba/abajo para marcar el punto. Se dibuja como SymbolLayer en la
+      // coordenada real del mapa (no como overlay de pantalla) porque aqui hay
+      // dos puntos posibles (recogida y destino), no uno centrado.
       // La animacion de flotado se hace con `icon-translate` (ver
       // [_animarRayo]), no recreando la capa.
       try {
@@ -718,6 +719,8 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       }
 
       await ctl.addGeoJsonSource(_idRayos, _geojsonRayos());
+      // Respaldo discreto por si la imagen no carga: un punto pequeño, no el
+      // marcador principal (el marcador principal es el rayo).
       await ctl.addCircleLayer(
         _idRayos,
         _capaRayosHalo,
@@ -731,9 +734,10 @@ class _NavigationMapViewState extends State<NavigationMapView> {
             '#C62828',
             '#1A73E8',
           ],
-          circleRadius: 7.0,
+          circleRadius: 4.0,
           circleStrokeColor: '#ffffff',
-          circleStrokeWidth: 2.0,
+          circleStrokeWidth: 1.5,
+          circleOpacity: 0.75,
         ),
         belowLayerId: debajo,
       );
@@ -745,14 +749,17 @@ class _NavigationMapViewState extends State<NavigationMapView> {
           _capaRayos,
           SymbolLayerProperties(
             iconImage: _rayoImagen,
-            // La punta del PNG coincide con el centro-abajo del lienzo.
+            // La punta del PNG coincide con el centro-abajo del lienzo, igual
+            // que el PositionMarker del cliente.
             iconAnchor: 'bottom',
-            iconSize: 0.25,
+            // 256px * 0.22 ~= 56px: visible como pin pero sin tapar la calle.
+            iconSize: 0.22,
             iconAllowOverlap: true,
             iconIgnorePlacement: true,
             iconTranslateAnchor: 'viewport',
+            iconOpacity: 1.0,
           ),
-          belowLayerId: debajo,
+          // Encima del circulo de respaldo y de la ruta.
         );
         _rayoSimboloCreado = true;
       }
@@ -915,12 +922,24 @@ class _NavigationMapViewState extends State<NavigationMapView> {
         mejorT = t;
       }
     }
-    if (mejorD > _distanciaMaximaRecorteMetros) return ruta;
+    if (mejorD > _distanciaMaximaRecorteMetros) {
+      // Lejos de la ruta: no recortar, pero unir la linea al vehiculo para que
+      // no quede un hueco visible mientras el recalculo/encaje la corrige.
+      if (_distanciaGeografica(pos, ruta.first) > 2.0) {
+        return <LatLng>[pos, ...ruta];
+      }
+      return ruta;
+    }
 
     final largo = acumulado[mejorI + 1] - acumulado[mejorI];
     final progreso = acumulado[mejorI] + largo * mejorT;
     final inicio = progreso - rastro;
-    if (inicio <= 0) return ruta;
+    if (inicio <= 0) {
+      if (_distanciaGeografica(pos, ruta.first) > 2.0) {
+        return <LatLng>[pos, ...ruta];
+      }
+      return ruta;
+    }
 
     var idx = 0;
     while (idx < ruta.length - 2 && acumulado[idx + 1] <= inicio) {
@@ -936,9 +955,16 @@ class _NavigationMapViewState extends State<NavigationMapView> {
           (ruta[idx + 1].longitude - ruta[idx].longitude) * t,
     );
 
-    final salida = <LatLng>[primero];
+    // Arranca en la posicion real del vehiculo para que la linea azul llegue
+    // hasta el coche y no quede un hueco cuando el GPS cae unos metros fuera
+    // de la polilinea.
+    final salida = <LatLng>[pos, primero];
     for (var i = idx + 1; i < ruta.length; i++) {
       salida.add(ruta[i]);
+    }
+    // Evita un pincho si la proyeccion quedo practicamente encima del coche.
+    if (salida.length >= 2 && _distanciaGeografica(salida[0], salida[1]) < 1.5) {
+      salida.removeAt(1);
     }
     return salida.length >= 2 ? salida : ruta;
   }

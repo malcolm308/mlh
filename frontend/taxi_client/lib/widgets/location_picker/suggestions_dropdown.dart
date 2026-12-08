@@ -28,20 +28,7 @@ class SuggestionsDropdown extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 150),
-      curve: Curves.easeOut,
-      builder: (context, t, child) {
-        return Opacity(
-          opacity: t,
-          child: Transform.translate(
-            offset: Offset(0, -8 * (1 - t)),
-            child: child,
-          ),
-        );
-      },
-      child: Semantics(
+    return Semantics(
         container: true,
         label: 'Sugerencias de direcciones',
         child: ClipRRect(
@@ -101,8 +88,7 @@ class SuggestionsDropdown extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
+      );
   }
 }
 
@@ -183,8 +169,10 @@ class _SuggestionRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final principal = (place.shortLabel ?? place.displayName).trim();
-    final zona = (place.displayName).trim();
+    final short = (place.shortLabel ?? '').trim();
+    final display = place.displayName.trim();
+    final principal = short.isNotEmpty ? short : display;
+    final zona = display;
     final mostrarZona = zona.isNotEmpty && zona != principal;
 
     return Semantics(
