@@ -517,7 +517,13 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _earningsTimer?.cancel();
     _earningsTimer = Timer.periodic(
       const Duration(seconds: 60),
-      (_) => _loadTodayEarnings(),
+      (_) {
+        _loadTodayEarnings();
+        // La barra del saldo se ve tambien en pausado, y la comision de un
+        // viaje puede aterrizar por el outbox minutos despues: se resincroniza
+        // aunque el ticker de ofertas no este corriendo.
+        if (_activeTrip == null) unawaited(_refrescarSaldo());
+      },
     );
     _initGps();
     _initNotificaciones();
@@ -929,6 +935,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // quedaron viejas: se resincroniza y se repinta la tarjeta.
     unawaited(widget.api.sincronizarReloj());
     _loadTodayEarnings();
+    // Mientras la app estuvo minimizada pudo entrar una transferencia o
+    // aplicarse la comision de un viaje: el saldo de la barra se relee.
+    unawaited(_refrescarSaldo());
     // Tambien pudo publicarse una version nueva mientras estaba fuera.
     unawaited(_revisarActualizacion());
     // Si el servicio detecto una asignacion manual mientras la app estaba
@@ -1018,6 +1027,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
           _lostCountdown = 0;
         });
         _refreshRoutes();
+        // El ticker de ofertas se detuvo; la barra de saldo sigue visible en
+        // pausado, asi que se lee una vez mas por si quedo un cobro pendiente.
+        unawaited(_refrescarSaldo());
       } else {
         // Mi Garaje: no hay que poder "En linea" sin un vehiculo aprobado y
         // activo. El backend igual no entrega ofertas (el sondeo resuelve el
@@ -2531,6 +2543,10 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   double? _ultimoSaldoConocido;
   DateTime? _silenciarAumentoSaldoHasta;
 
+  /// Generacion del refresco escalonado del saldo. Cada llamada nueva invalida
+  /// los reintentos pendientes de la anterior para no encadenar peticiones.
+  int _refrescoSaldoGen = 0;
+
   /// Vuelca el estado de la sonda en el widget flotante de red.
   void _alCambiarRed() {
     _flotante.actualizarRed(_conectividad.estado);
@@ -2568,6 +2584,27 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // quien manda y ya dira algo si de verdad no puede trabajar.
     } finally {
       _flotante.marcarActualizandoSaldo(false);
+    }
+  }
+
+  /// Refresca el saldo varias veces despues de cerrar un viaje.
+  ///
+  /// La comision puede aplicarse de forma asincrona: cuando
+  /// `WALLET_LEGACY_MONGO_WRITES` esta apagado, el worker del outbox hace el
+  /// `$inc` sobre el Fondo unos segundos despues de que `POST /complete`
+  /// responde. Una sola lectura a los 2 s se quedaba con el saldo viejo y la
+  /// barra superior no bajaba hasta que el chofer abria el menu de Fondo.
+  ///
+  /// Los reintentos no dependen de `_online` (la barra de saldo tambien se ve
+  /// en pausado) y se cancelan entre si con [_refrescoSaldoGen], para que un
+  /// viaje nuevo no deje una cola de peticiones del anterior.
+  void _programarRefrescoSaldo() {
+    final gen = ++_refrescoSaldoGen;
+    for (final segundos in const [2, 6, 12, 20, 35]) {
+      unawaited(Future<void>.delayed(Duration(seconds: segundos), () async {
+        if (!mounted || gen != _refrescoSaldoGen) return;
+        await _refrescarSaldo();
+      }));
     }
   }
 
@@ -2892,6 +2929,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     await _tick();
     await _loadTodayEarnings();
     await _refrescarSaldo();
+    // La comision puede llegar por el outbox despues de este cierre: se
+    // reintenta para que la barra de saldo baje sola.
+    _programarRefrescoSaldo();
   }
 
   /// El viaje ya no esta vivo: lo perdimos, lo cancelamos o lo completo otro.
@@ -3049,6 +3089,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       await Future.delayed(const Duration(seconds: 2));
       await _loadTodayEarnings();
       await _refrescarSaldo();
+      _programarRefrescoSaldo();
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -5752,8 +5793,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
             )
             .then((_) {
               // El perfil pudo cambiar el Fondo o el estado: la tarjeta de
-              // ganancias se refresca al volver.
-              if (mounted) _loadTodayEarnings();
+              // ganancias y la barra de saldo se refrescan al volver.
+              if (mounted) {
+                _loadTodayEarnings();
+                unawaited(_refrescarSaldo());
+              }
             });
       },
       onHistorial: () {
@@ -5788,7 +5832,13 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
               ),
             )
             .then((_) {
-              if (mounted) _loadTodayEarnings();
+              // Dentro de Fondo se pudieron hacer transferencias (o se cobro
+              // la comision de un viaje): al volver, la barra superior debe
+              // mostrar el Fondo real, no el que tenia al abrir el menu.
+              if (mounted) {
+                _loadTodayEarnings();
+                unawaited(_refrescarSaldo());
+              }
             });
       },
       onConfiguracion: () async {

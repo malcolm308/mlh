@@ -330,6 +330,7 @@ class TestPrioridadDescuentos(unittest.TestCase):
         self.assertAlmostEqual(r["descuento_cliente"], 0.0, places=2)
         self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
         self.assertAlmostEqual(r["precio_final"], 900.0, places=2)
+        self.assertEqual(r["tipo_descuento"], "primer_viaje")
 
     def test_referido_gana_a_promocion(self):
         cliente = {"viajes_completados": 3, "descuentos_disponibles": 1}
@@ -339,6 +340,7 @@ class TestPrioridadDescuentos(unittest.TestCase):
         self.assertAlmostEqual(r["descuento_cliente"], 0.0, places=2)
         self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
         self.assertAlmostEqual(r["precio_final"], 900.0, places=2)
+        self.assertEqual(r["tipo_descuento"], "referido")
 
     def test_promocion_solo_sin_referido_ni_primer_viaje(self):
         cliente = {"viajes_completados": 3, "descuentos_disponibles": 0}
@@ -347,6 +349,15 @@ class TestPrioridadDescuentos(unittest.TestCase):
         self.assertAlmostEqual(r["descuento_referido"], 0.0, places=2)
         self.assertAlmostEqual(r["descuento_cliente"], 100.0, places=2)
         self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
+        self.assertEqual(r["tipo_descuento"], "promocion")
+
+    def test_sin_descuento_tipo_ninguno(self):
+        cliente = {"viajes_completados": 3, "descuentos_disponibles": 0}
+        promo_sin = promo(comision="0.15", descuento="0.10")
+        promo_sin["descuento_aplicando"] = False
+        r = self._calc(cliente, promo_sin)
+        self.assertEqual(r["tipo_descuento"], "ninguno")
+        self.assertEqual(r["descuento_total"], 0.0)
 
     def test_nunca_se_suman_dos_descuentos(self):
         cliente = {"viajes_completados": 0, "descuentos_disponibles": 5}

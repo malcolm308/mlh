@@ -1160,6 +1160,15 @@ def calcular_descuentos_cotizacion(
     else:
         porcentaje = 0.0
 
+    if descuento_primer > 0:
+        tipo_descuento = "primer_viaje"
+    elif descuento_referido > 0:
+        tipo_descuento = "referido"
+    elif descuento_promo > 0:
+        tipo_descuento = "promocion"
+    else:
+        tipo_descuento = "ninguno"
+
     return {
         "precio_original": float(bruto),
         "precio_final": float(final),
@@ -1170,6 +1179,9 @@ def calcular_descuentos_cotizacion(
         "descuento_referido_aplicado": descuento_referido > 0,
         "descuento_aplicado": descuento_total > 0,
         "descuento_porcentaje": porcentaje,
+        # Tipo del UNICO descuento aplicado, para que la app lo etiquete bien:
+        # 'primer_viaje', 'referido', 'promocion' o 'ninguno'.
+        "tipo_descuento": tipo_descuento,
     }
 
 
@@ -1573,10 +1585,12 @@ def estimate_trip_price(
     desglose["precio_estimado"] = final
     desglose["descuento_aplicado"] = descuentos["descuento_aplicado"]
     desglose["descuento_primer_viaje"] = descuentos["descuento_primer_viaje"]
+    desglose["descuento_cliente"] = descuentos["descuento_cliente"]
     desglose["descuento_referido"] = descuentos["descuento_referido"]
     desglose["descuento_referido_aplicado"] = descuentos[
         "descuento_referido_aplicado"]
     desglose["descuento_porcentaje"] = descuentos["descuento_porcentaje"]
+    desglose["tipo_descuento"] = descuentos["tipo_descuento"]
     desglose["recargo_transferencia_porcentaje"] = recargo_rate
     precio_transferencia = round(final * (1 + recargo_rate), 2)
     desglose["precio_transferencia"] = precio_transferencia
@@ -1616,7 +1630,9 @@ def estimate_all_vehicles(
     descuento_global = Decimal("0")
     primer_viaje_global = Decimal("0")
     referido_global = Decimal("0")
+    descuento_cliente_global = Decimal("0")
     porcentaje_global = 0.0
+    tipo_descuento_global = "ninguno"
     campana_global: dict = {}
     for vehicle_type in ["moto", "triciclo", "basico", "confort"]:
         breakdown = _price_breakdown(distance_km, vehicle_type, request_lat, request_lng, dropoff_lat, dropoff_lng)
@@ -1631,6 +1647,12 @@ def estimate_all_vehicles(
             Decimal(str(descuentos["descuento_primer_viaje"])))
         referido_global = max(
             referido_global, Decimal(str(descuentos["descuento_referido"])))
+        descuento_cliente_global = max(
+            descuento_cliente_global,
+            Decimal(str(descuentos["descuento_cliente"])))
+        if (tipo_descuento_global == "ninguno"
+                and descuentos["tipo_descuento"] != "ninguno"):
+            tipo_descuento_global = descuentos["tipo_descuento"]
         if descuentos["descuento_aplicado"] and not porcentaje_global:
             porcentaje_global = float(descuentos["descuento_porcentaje"])
         precio_transferencia = round(final * (1 + recargo_rate), 2)
@@ -1646,10 +1668,12 @@ def estimate_all_vehicles(
             "precio_final_con_descuento": round(final, 2),
             "descuento_aplicado": descuentos["descuento_aplicado"],
             "descuento_primer_viaje": descuentos["descuento_primer_viaje"],
+            "descuento_cliente": descuentos["descuento_cliente"],
             "descuento_referido": descuentos["descuento_referido"],
             "descuento_referido_aplicado": descuentos[
                 "descuento_referido_aplicado"],
             "descuento_porcentaje": descuentos["descuento_porcentaje"],
+            "tipo_descuento": descuentos["tipo_descuento"],
             "price_transferencia": precio_transferencia,
             **campana,
             "base_fare": breakdown["base_fare"],
@@ -1669,8 +1693,10 @@ def estimate_all_vehicles(
         "descuento_referido_aplicado": referido_global > 0,
         "descuento_total": float(descuento_global),
         "descuento_primer_viaje": float(primer_viaje_global),
+        "descuento_cliente": float(descuento_cliente_global),
         "descuento_referido": float(referido_global),
         "descuento_porcentaje": porcentaje_global,
+        "tipo_descuento": tipo_descuento_global,
         "saldo_promocional_disponible": campana_global.get(
             "saldo_promocional_disponible", 0.0),
         "campana_promocional": campana_global.get(

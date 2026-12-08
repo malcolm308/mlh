@@ -36,6 +36,16 @@ class VehicleOption {
   /// Monto descontado (precio original - precio final).
   final double descuentoPrimerViaje;
 
+  /// Monto del descuento por promocion del panel (no acumulable).
+  final double descuentoPromocion;
+
+  /// Monto del descuento por referido (no acumulable).
+  final double descuentoReferido;
+
+  /// Tipo del descuento aplicado, tal como lo manda el backend:
+  /// 'primer_viaje', 'referido', 'promocion' o 'ninguno'.
+  final String tipoDescuento;
+
   /// Porcentaje del descuento (0.10 = 10 %).
   final double descuentoPorcentaje;
 
@@ -76,6 +86,9 @@ class VehicleOption {
     bool? descuentoAplicado,
     bool? descuentoReferidoAplicado,
     double? descuentoPrimerViaje,
+    double? descuentoPromocion,
+    double? descuentoReferido,
+    String? tipoDescuento,
     double? descuentoPorcentaje,
     bool? campanaPromocional,
     double? saldoPromocionalUsado,
@@ -88,6 +101,9 @@ class VehicleOption {
         descuentoAplicado = descuentoAplicado ?? false,
         descuentoReferidoAplicado = descuentoReferidoAplicado ?? false,
         descuentoPrimerViaje = descuentoPrimerViaje ?? 0,
+        descuentoPromocion = descuentoPromocion ?? 0,
+        descuentoReferido = descuentoReferido ?? 0,
+        tipoDescuento = tipoDescuento ?? 'ninguno',
         descuentoPorcentaje = descuentoPorcentaje ?? 0,
         campanaPromocional = campanaPromocional ?? false,
         saldoPromocionalUsado = saldoPromocionalUsado ?? 0,
@@ -123,11 +139,23 @@ class VehicleOption {
     return descuento > 0 ? descuento : 0;
   }
 
-  /// Etiqueta del descuento que se pinta en el desglose.
+  /// Etiqueta del descuento que se pinta en el desglose, segun SU tipo real.
   String get etiquetaDescuento {
-    if (descuentoReferidoAplicado) return 'Descuento Referido';
-    if (descuentoPrimerViaje > 0) return 'Descuento 1er Viaje';
-    return 'Descuento promoción';
+    switch (tipoDescuento) {
+      case 'referido':
+        return 'Descuento por referido';
+      case 'promocion':
+        return 'Descuento por promoción';
+      case 'primer_viaje':
+        return 'Descuento 1er viaje';
+    }
+    // Respaldo si el backend no manda `tipo_descuento` (app vieja).
+    if (descuentoReferidoAplicado || descuentoReferido > 0) {
+      return 'Descuento por referido';
+    }
+    if (descuentoPrimerViaje > 0) return 'Descuento 1er viaje';
+    if (descuentoPromocion > 0) return 'Descuento por promoción';
+    return 'Descuento';
   }
 
   /// True si hay bolsa promocional aplicada en esta cotizacion (para
@@ -147,18 +175,23 @@ class VehicleOption {
     return precioOriginal;
   }
 
-  /// Texto del badge del descuento, p. ej. "¡10% Dcto. 1er Viaje!" o
-  /// "¡10% Dcto. por Referido aplicado!".
+  /// Texto del badge del descuento, segun el tipo que aplico el backend:
+  /// "¡10% Dcto. por Promoción aplicado!", "¡10% Dcto. por Referido
+  /// aplicado!" o "¡10% Dcto. 1er Viaje!".
   String get badgeDescuento {
     final pct = (descuentoPorcentaje * 100).round();
-    if (descuentoReferidoAplicado) {
-      return pct > 0
-          ? '¡$pct% Dcto. por Referido aplicado!'
-          : '¡Dcto. por Referido aplicado!';
+    final sufijo = pct > 0 ? '$pct% ' : '';
+    final esPromo = tipoDescuento == 'promocion' ||
+        (tipoDescuento == 'ninguno' && descuentoPromocion > 0);
+    final esReferido = tipoDescuento == 'referido' ||
+        (tipoDescuento == 'ninguno' && descuentoReferido > 0);
+    if (esPromo) {
+      return '¡${sufijo}Dcto. por Promoción aplicado!';
     }
-    return pct > 0
-        ? '¡$pct% Dcto. 1er Viaje!'
-        : '¡Dcto. 1er Viaje!';
+    if (esReferido) {
+      return '¡${sufijo}Dcto. por Referido aplicado!';
+    }
+    return '¡${sufijo}Dcto. 1er Viaje!';
   }
 
   factory VehicleOption.fromApi(Map<String, dynamic> json) {
@@ -200,6 +233,11 @@ class VehicleOption {
           json['descuento_referido_aplicado'] == true,
       descuentoPrimerViaje:
           (json['descuento_primer_viaje'] as num?)?.toDouble() ?? 0,
+      descuentoPromocion:
+          (json['descuento_cliente'] as num?)?.toDouble() ?? 0,
+      descuentoReferido:
+          (json['descuento_referido'] as num?)?.toDouble() ?? 0,
+      tipoDescuento: (json['tipo_descuento'] as String?) ?? 'ninguno',
       descuentoPorcentaje:
           (json['descuento_porcentaje'] as num?)?.toDouble() ?? 0,
       campanaPromocional: json['campana_promocional'] == true,
