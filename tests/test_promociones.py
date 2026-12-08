@@ -309,5 +309,51 @@ class TestBono(unittest.TestCase):
         self.assertNotIn("daily_trips > BONIFICATION_THRESHOLD", fuente)
 
 
+class TestPrioridadDescuentos(unittest.TestCase):
+    """Un solo descuento por viaje: primer viaje > referido > promocion.
+
+    Las tres reglas no se suman nunca. El orden importa: la promocion del
+    panel es independiente y solo entra cuando el pasajero no tiene ni el 10 %
+    de bienvenida ni un referido pendiente."""
+
+    def _calc(self, cliente, promo_cfg=None):
+        from routers.Solicitud_de_viajes_v4 import calcular_descuentos_cotizacion
+        promo_cfg = promo_cfg if promo_cfg is not None else promo(
+            comision="0.15", descuento="0.10")
+        return calcular_descuentos_cotizacion(1000.0, cliente, promo_cfg)
+
+    def test_primer_viaje_gana_a_referido_y_promocion(self):
+        cliente = {"viajes_completados": 0, "descuentos_disponibles": 5}
+        r = self._calc(cliente)
+        self.assertAlmostEqual(r["descuento_primer_viaje"], 100.0, places=2)
+        self.assertAlmostEqual(r["descuento_referido"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_cliente"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
+        self.assertAlmostEqual(r["precio_final"], 900.0, places=2)
+
+    def test_referido_gana_a_promocion(self):
+        cliente = {"viajes_completados": 3, "descuentos_disponibles": 1}
+        r = self._calc(cliente)
+        self.assertAlmostEqual(r["descuento_primer_viaje"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_referido"], 100.0, places=2)
+        self.assertAlmostEqual(r["descuento_cliente"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
+        self.assertAlmostEqual(r["precio_final"], 900.0, places=2)
+
+    def test_promocion_solo_sin_referido_ni_primer_viaje(self):
+        cliente = {"viajes_completados": 3, "descuentos_disponibles": 0}
+        r = self._calc(cliente)
+        self.assertAlmostEqual(r["descuento_primer_viaje"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_referido"], 0.0, places=2)
+        self.assertAlmostEqual(r["descuento_cliente"], 100.0, places=2)
+        self.assertAlmostEqual(r["descuento_total"], 100.0, places=2)
+
+    def test_nunca_se_suman_dos_descuentos(self):
+        cliente = {"viajes_completados": 0, "descuentos_disponibles": 5}
+        r = self._calc(cliente)
+        # Aunque haya referidos y promocion activa, el total no pasa de 10 %.
+        self.assertLessEqual(r["descuento_total"], 100.0 + 0.001)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

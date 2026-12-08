@@ -15,6 +15,7 @@ class Direccion {
   final String? calle;
   final String? numero;
   final String? barrio;
+  final String? municipio;
 
   /// Las dos calles que cruzan, ya abreviadas ("11", "12").
   final List<String> entre;
@@ -27,6 +28,7 @@ class Direccion {
     this.calle,
     this.numero,
     this.barrio,
+    this.municipio,
     this.entre = const [],
     this.origen = 'backend',
   });
@@ -79,6 +81,7 @@ class AddressService {
         calle: j['calle']?.toString(),
         numero: j['numero']?.toString(),
         barrio: j['barrio']?.toString(),
+        municipio: j['municipio']?.toString(),
         entre: ((j['entre'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),

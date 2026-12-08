@@ -155,6 +155,11 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
   /// acababa de elegir. Se limpia en cuanto el mapa se mueve a otro punto.
   LatLng? _poiFijado;
 
+  /// Nombre propio del lugar elegido en el buscador ("Hotel Nacional").
+  /// Se guarda aparte de [_centroAddr] para poder recomponer
+  /// "Nombre, calle, barrio, municipio" cuando llega la dirección inversa.
+  String? _poiNombre;
+
   /// La geocodificación inversa del centro está en vuelo.
   bool _buscandoCentro = false;
 
@@ -232,6 +237,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _centroError = null;
       _buscandoCentro = false;
       _poiFijado = null;
+      _poiNombre = null;
 
       // Vehículo
       _vehicleType = '';
@@ -603,6 +609,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     // que hay bajo el rayo: se vuelve a geocodificar como siempre.
     if (_poiFijado != null && !_enElMismoSitio(_poiFijado!, centro)) {
       _poiFijado = null;
+      _poiNombre = null;
     }
     _centroTimer?.cancel();
     // Invalida cualquier geocodificación en vuelo: si el rayo se movió, la
@@ -625,9 +632,19 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
 
   /// Texto del punto bajo el rayo.
   ///
-  /// Prioridad: POI dibujado en el mapa → dirección inversa → etiqueta del
-  /// mapa (calle) → `null`. El rayo es quien elige; el toque no interviene.
+  /// Prioridad: lugar fijado por el buscador (nombre + dirección) → POI
+  /// dibujado en el mapa → dirección inversa → etiqueta del mapa (calle) →
+  /// `null`. El rayo es quien elige; el toque no interviene.
   Future<String?> _resolverTextoCentro(LatLng centro) async {
+    final fijado = _poiFijado;
+    final nombre = (_poiNombre ?? '').trim();
+    if (fijado != null && nombre.isNotEmpty && _enElMismoSitio(fijado, centro)) {
+      // Se conserva el nombre del lugar y se le añade la dirección completa
+      // (calle, barrio y municipio al final).
+      final dir = await AddressService.de(centro);
+      final compuesto = _componerLugar(nombre, dir.texto);
+      if (compuesto.isNotEmpty) return compuesto;
+    }
     final mapa = await _mapController.nombresBajoElRayo();
     final poi = mapa.poi?.trim();
     if (poi != null && poi.isNotEmpty) return poi;
@@ -636,6 +653,36 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     final etiqueta = mapa.etiqueta?.trim();
     if (etiqueta != null && etiqueta.isNotEmpty) return etiqueta;
     return null;
+  }
+
+  /// "Nombre del lugar, dirección" sin repetir el nombre si ya está dentro.
+  ///
+  /// La comparación ignora acentos y mayúsculas: "Hotel Nacional" y
+  /// "hotel nacional, calle 21..." no deben producir "Hotel Nacional, hotel
+  /// nacional...".
+  String _componerLugar(String nombre, String direccion) {
+    final n = nombre.trim();
+    final d = direccion.trim();
+    if (n.isEmpty) return d;
+    if (d.isEmpty) return n;
+    final nd = _normalizarTexto(n);
+    final dd = _normalizarTexto(d);
+    if (dd == nd || dd.startsWith('$nd,') || dd.startsWith('$nd ')) return d;
+    if (dd.contains(nd)) return d;
+    return '$n, $d';
+  }
+
+  /// Minúsculas y sin acentos, solo para comparar textos.
+  String _normalizarTexto(String texto) {
+    const con = 'áàäâãéèëêíìïîóòöôõúùüûñç';
+    const sin = 'aaaaaeeeeiiiiooooouuuunc';
+    final sb = StringBuffer();
+    for (final rune in texto.toLowerCase().runes) {
+      final ch = String.fromCharCode(rune);
+      final idx = con.indexOf(ch);
+      sb.write(idx >= 0 ? sin[idx] : ch);
+    }
+    return sb.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
   /// Geocodifica el centro actual del mapa (donde apunta el rayo).
@@ -686,8 +733,11 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     // variante del nombre y parecer que la recogida "cambio sola").
     final mostrada = (_centroAddr ?? '').trim();
     final coincide = _centroMapa != null && _enElMismoSitio(_centroMapa!, centro);
+    final poiPendiente = _poiFijado != null &&
+        _enElMismoSitio(_poiFijado!, centro) &&
+        (_poiNombre ?? '').trim().isNotEmpty;
     String texto;
-    if (mostrada.isNotEmpty && coincide) {
+    if (mostrada.isNotEmpty && coincide && !poiPendiente) {
       texto = mostrada;
     } else {
       setState(() {
@@ -700,7 +750,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
           _pickupConfirmado) {
         return;
       }
-      texto = resuelto ?? _sinDireccion;
+      texto = resuelto ?? (mostrada.isNotEmpty ? mostrada : _sinDireccion);
     }
 
     setState(() {
@@ -740,6 +790,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
             direccion.trim().isNotEmpty && direccion != _sinDireccion
                 ? destino
                 : null;
+        _poiNombre = null;
       });
       _moveMapTo(destino, zoom: 16);
     }
@@ -780,7 +831,18 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     final fijado = _poiFijado != null &&
         _enElMismoSitio(_poiFijado!, centro) &&
         (_centroAddr ?? '').trim().isNotEmpty;
-    if (fijado) {
+    if (fijado && (_poiNombre ?? '').trim().isNotEmpty) {
+      // Lugar del buscador: nombre + dirección completa (municipio al final).
+      // `_resolverTextoCentro` compone ambas cosas y usa la caché si la
+      // dirección ya se resolvió al elegir la sugerencia.
+      final resuelto = await _resolverTextoCentro(centro);
+      if (!mounted ||
+          _currentState != ClientState.selectingRoute ||
+          !_pickupConfirmado) {
+        return;
+      }
+      texto = (resuelto ?? _centroAddr!).trim();
+    } else if (fijado) {
       // POI/resultado del buscador bajo el rayo: se conserva su nombre.
       texto = _centroAddr!.trim();
     } else {
@@ -861,6 +923,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
           pickup != null && pickupAddr.isNotEmpty && pickupAddr != _sinDireccion
               ? pickup
               : null;
+      _poiNombre = null;
       // NO se pone `_pickupTouched = false`: el GPS no debe pisar el punto
       // del rayo ni por accidente.
       _pickupTouched = true;
@@ -1060,6 +1123,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     _cerrarOverlaySugerencias();
     _searchController.clear();
     FocusScope.of(context).unfocus();
+    final nombre = (place.shortLabel ?? place.displayName).trim();
     setState(() {
       _suggestions = const [];
       _searching = false;
@@ -1067,14 +1131,42 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       _searchHelp = null;
       // El rayo geocodificará este punto en cuanto el mapa se detenga.
       _centroMapa = place.point;
-      _centroAddr = place.shortLabel ?? place.displayName;
+      _centroAddr = nombre.isNotEmpty ? nombre : place.displayName;
       _centroError = null;
       // El resultado elegido manda: no se reemplaza por la calle que devuelva
       // el geocodificador inverso (era lo que borraba "Hotel Habana Libre").
       _poiFijado = place.point;
+      _poiNombre = nombre.isNotEmpty ? nombre : null;
     });
     _moveMapTo(place.point, zoom: 16);
     _onMapaMovido();
+    // Completa "Nombre, calle, barrio, municipio" sin perder el nombre del
+    // lugar. Se hace aparte para que el panel muestre el nombre al instante.
+    if (_poiNombre != null) {
+      unawaited(_completarDireccionDelLugar(place.point, _poiNombre!));
+    }
+  }
+
+  /// Añade la dirección completa al nombre elegido en el buscador.
+  ///
+  /// El resultado puede llegar después de que el pasajero confirme: por eso
+  /// [_resolverTextoCentro] sabe recomponer el texto de un lugar fijado y
+  /// [_confirmarRecogida]/[_confirmarDestino] lo esperan cuando hace falta.
+  Future<void> _completarDireccionDelLugar(LatLng punto, String nombre) async {
+    final dir = await AddressService.de(punto);
+    if (!mounted || dir.vacia || _currentState != ClientState.selectingRoute) {
+      return;
+    }
+    final fijado = _poiFijado;
+    if (fijado == null || !_enElMismoSitio(fijado, punto)) return;
+    if ((_poiNombre ?? '') != nombre) return;
+    final texto = _componerLugar(nombre, dir.texto);
+    if (texto.isEmpty) return;
+    setState(() {
+      _centroMapa = punto;
+      _centroAddr = texto;
+      _centroError = null;
+    });
   }
 
   /// Boton "X" del buscador: limpia el texto y deja el dropdown abierto con la

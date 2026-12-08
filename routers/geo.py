@@ -370,7 +370,13 @@ def _nominatim(lat: float, lon: float) -> Dict:
                    "living_street", "unclassified", "secondary", "primary",
                    "tertiary"),
         "numero": _("house_number"),
-        "barrio": _("suburb", "neighbourhood", "quarter", "city_district"),
+        "barrio": _("suburb", "neighbourhood", "quarter"),
+        # El municipio es el ultimo tramo de TODA direccion. En La Habana
+        # Nominatim lo trae en `municipality` ("Plaza de la Revolucion",
+        # "La Habana Vieja"); fuera de la capital a veces solo hay
+        # `city_district`/`district`/`city`/`town`/`county`.
+        "municipio": _("municipality", "city_district", "district",
+                       "city", "town", "county"),
     }
 
 
@@ -378,10 +384,34 @@ def _nominatim(lat: float, lon: float) -> Dict:
 # MapTiler: respaldo de la geocodificacion inversa para zonas sin malla
 # local (Guanabo, etc.). Reconstuye el formato "entre calles".
 # --------------------------------------------------------------------------
-def _maptiler_reverse(lat: float, lon: float) -> Tuple[Optional[str], Optional[str]]:
-    """Devuelve (calle_principal, barrio) desde MapTiler."""
+def _municipio_contextos(contextos: List[Dict]) -> Optional[str]:
+    """Municipio de un `context` de MapTiler, con la prioridad de siempre.
+
+    `place_designation` distingue municipio de provincia/pais. Se prefiere
+    `municipality` y, si no viene, se cae a county/district/city/town.
+    """
+    por_tipo: Dict[str, str] = {}
+    for ctx in contextos or []:
+        if ctx.get("kind") not in ("place", "virtual_place"):
+            continue
+        texto = (ctx.get("text") or "").strip()
+        if not texto:
+            continue
+        tipo = (ctx.get("place_designation") or "").strip().lower()
+        if tipo and tipo not in por_tipo:
+            por_tipo[tipo] = texto
+    for tipo in ("municipality", "county", "district", "city", "town"):
+        if por_tipo.get(tipo):
+            return por_tipo[tipo]
+    return None
+
+
+def _maptiler_reverse(
+    lat: float, lon: float,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Devuelve (calle_principal, barrio, municipio) desde MapTiler."""
     if not MAPTILER_API_KEY:
-        return None, None
+        return None, None, None
     url = "https://api.maptiler.com/geocoding/%.6f,%.6f.json" % (lon, lat)
     try:
         with httpx.Client(timeout=GEO_TIMEOUT_S) as cliente:
@@ -392,7 +422,7 @@ def _maptiler_reverse(lat: float, lon: float) -> Tuple[Optional[str], Optional[s
         r.raise_for_status()
         features = (r.json() or {}).get("features") or []
         if not features:
-            return None, None
+            return None, None, None
         f = features[0]
         street = (f.get("text") or "").strip() or None
         barrio = None
@@ -413,9 +443,10 @@ def _maptiler_reverse(lat: float, lon: float) -> Tuple[Optional[str], Optional[s
         # Nos quedamos con el primer token (el barrio real: Guanabo, Cojimar...).
         if barrio and " " in barrio:
             barrio = barrio.split()[0]
-        return street, barrio
+        municipio = _municipio_contextos(f.get("context") or [])
+        return street, barrio, municipio
     except Exception:
-        return None, None
+        return None, None, None
 
 
 def _maptiler_calles_cerca(lat: float, lon: float) -> List[str]:
@@ -434,7 +465,7 @@ def _maptiler_calles_cerca(lat: float, lon: float) -> List[str]:
     nombres = []
     vistos = set()
     for la, lo in puntos:
-        street, _ = _maptiler_reverse(la, lo)
+        street, _, _ = _maptiler_reverse(la, lo)
         if street and _normaliza(street) not in vistos:
             vistos.add(_normaliza(street))
             nombres.append(street)
@@ -612,7 +643,23 @@ def _abrevia(principal: Optional[str], cruces: List[str]) -> List[str]:
     return [_sin_tipo(c) or c for c in cruces]
 
 
-def _arma_texto(calle, numero, cruces, barrio) -> str:
+def _unir_partes(partes: List[str]) -> str:
+    """Une tramos sin vacios ni repetidos (sin acentos/mayusculas)."""
+    salida: List[str] = []
+    vistos = set()
+    for parte in partes:
+        texto = str(parte or "").strip(" ,")
+        if not texto:
+            continue
+        clave = _sin_acentos(texto).lower()
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        salida.append(texto)
+    return ", ".join(salida)
+
+
+def _arma_texto(calle, numero, cruces, barrio, municipio=None) -> str:
     partes = []
     if calle:
         base = "%s %s" % (calle, numero) if numero else calle
@@ -623,7 +670,9 @@ def _arma_texto(calle, numero, cruces, barrio) -> str:
         partes.append(base)
     if barrio and _sin_acentos(barrio).lower() not in _sin_acentos(" ".join(partes)).lower():
         partes.append(barrio)
-    return ", ".join(partes)
+    # El municipio SIEMPRE cierra la direccion. Si el barrio ya lo contenia
+    # (p. ej. "Centro Habana"), `_unir_partes` evita repetirlo.
+    return _unir_partes(partes + ([municipio] if municipio else []))
 
 
 # --------------------------------------------------------------------------
@@ -690,15 +739,25 @@ def _props(entrada: Dict) -> Dict:
     return entrada.get("properties") or {}
 
 
+def _municipio_props(p: Dict) -> str:
+    """Municipio de las propiedades de Photon/OpenCage/MapTiler/Nominatim."""
+    for clave in ("municipality", "city_district", "district",
+                  "city", "town", "county", "state_district"):
+        valor = p.get(clave)
+        if valor:
+            return str(valor).strip()
+    return ""
+
+
 def _texto_desde_props(p: Dict, fallback: str = "") -> Tuple[str, str]:
     """(nombre corto, nombre largo) legibles de las propiedades de Photon."""
     nombre = p.get("name") or ""
     calle = p.get("street") or ""
-    ciudad = p.get("city") or p.get("district") or ""
+    municipio = _municipio_props(p)
     pais = p.get("country") or ""
-    corto = ", ".join([x for x in (nombre or calle, ciudad) if x]).strip(", ")
-    largo = ", ".join([x for x in (nombre or calle, p.get("street"), ciudad, pais)
-                       if x]).strip(", ")
+    corto = _unir_partes([nombre or calle, municipio]) or fallback
+    largo = _unir_partes([nombre or calle, p.get("street"), municipio, pais]) \
+        or fallback
     return (corto or fallback, largo or fallback)
 
 
@@ -794,8 +853,8 @@ def _desde_opencage(results: List[Dict]) -> List[Dict]:
         comp = r.get("components") or {}
         nombre = (comp.get("road") or comp.get("neighbourhood")
                   or comp.get("suburb") or "")
-        ciudad = comp.get("city") or comp.get("town") or comp.get("county") or ""
-        corto = ", ".join([x for x in (nombre, ciudad) if x]).strip(", ")
+        municipio = _municipio_props(comp)
+        corto = _unir_partes([nombre, municipio])
         largo = r.get("formatted") or corto
         salida.append(_a_resultado(lat, lng, corto or largo, largo))
     return salida
@@ -842,9 +901,8 @@ def _desde_maptiler(features: List[Dict]) -> List[Dict]:
             continue
         props = f.get("properties") or {}
         nombre = (props.get("name") or props.get("label") or "").strip()
-        lugar = (props.get("place") or props.get("locality")
-                 or props.get("municipality") or props.get("county") or "").strip()
-        corto = ", ".join([x for x in (nombre, lugar) if x]).strip(", ")
+        municipio = _municipio_props(props)
+        corto = _unir_partes([nombre, municipio])
         largo = (props.get("label") or props.get("full_address")
                  or props.get("place_name") or corto).strip()
         salida.append(_a_resultado(coords[1], coords[0], corto or largo, largo))
@@ -1081,6 +1139,24 @@ def _find_calles_por_nombre(texto: str, alias: Optional[str],
     return list(_calles.find(filtro).limit(tope)) if filtro else []
 
 
+def _municipio_centro(lat: float, lon: float) -> Optional[str]:
+    """Municipio del punto de referencia del buscador.
+
+    La malla local de Mongo no guarda municipio por calle. Para que las
+    sugerencias terminen en el municipio correcto se resuelve UNA vez por zona
+    (redondeada a ~110 m) y se cachea una semana, igual que las direcciones.
+    """
+    if lat is None or lon is None or not _en_mapa(lat, lon):
+        return None
+    clave = "municipio:%.3f,%.3f" % (lat, lon)
+    guardada = _de_cache(clave)
+    if guardada is not None:
+        return guardada.get("municipio")
+    municipio = _nominatim(lat, lon).get("municipio")
+    _a_cache(clave, {"municipio": municipio})
+    return municipio
+
+
 def _buscar_calles_mongo(texto: str, limit: int,
                          centro_lat: float = None,
                          centro_lng: float = None) -> List[Dict]:
@@ -1103,11 +1179,14 @@ def _buscar_calles_mongo(texto: str, limit: int,
             if puntuados:
                 break
     puntuados.sort(key=lambda x: (x[0], x[1]))
+    municipio = _municipio_centro(centro_lat, centro_lng)
     salida = []
     for _, _, d in puntuados[:limit]:
         coords = (d.get("punto") or {}).get("coordinates") or [0, 0]
-        salida.append(_a_resultado(coords[1], coords[0], d.get("nombre") or texto,
-                                    "%s, La Habana" % (d.get("nombre") or texto)))
+        nombre = d.get("nombre") or texto
+        salida.append(_a_resultado(
+            coords[1], coords[0], nombre,
+            _unir_partes([nombre, municipio]) or nombre))
     return salida
 
 
@@ -1884,16 +1963,19 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
         guardada = _de_cache(clave)
         if guardada is not None:
             return guardada
-        mt_street, mt_barrio = _maptiler_reverse(lat, lon)
+        mt_street, mt_barrio, mt_municipio = _maptiler_reverse(lat, lon)
         if mt_street:
             cruces = _abrevia(
                 mt_street, _maptiler_transversales(mt_street, lat, lon))
-            texto = _arma_texto(mt_street, None, cruces, mt_barrio)
+            texto = _arma_texto(mt_street, None, cruces, mt_barrio,
+                                mt_municipio)
             if not texto:
                 texto = mt_street
             respuesta = {
                 "ok": True, "texto": texto, "calle": mt_street,
-                "numero": None, "barrio": mt_barrio, "entre": cruces,
+                "numero": None, "barrio": mt_barrio,
+                "municipio": mt_municipio,
+                "entre": cruces,
                 "origen": "maptiler", "dist_calle": None, "cache": False,
             }
             _a_cache(clave, respuesta)
@@ -1904,18 +1986,21 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
         # y dejar al pasajero con "Ubicacion seleccionada en el mapa".
         base_nom = _nominatim(lat, lon)
         if base_nom.get("calle"):
-            texto = _arma_texto(base_nom["calle"], None, [], base_nom["barrio"])
+            texto = _arma_texto(base_nom["calle"], None, [], base_nom["barrio"],
+                                base_nom.get("municipio"))
             if not texto:
                 texto = base_nom["calle"]
             respuesta = {
                 "ok": True, "texto": texto, "calle": base_nom["calle"],
-                "numero": None, "barrio": base_nom["barrio"], "entre": [],
-                "origen": "nominatim", "dist_calle": None, "cache": False,
+                "numero": None, "barrio": base_nom["barrio"],
+                "municipio": base_nom.get("municipio"),
+                "entre": [], "origen": "nominatim", "dist_calle": None,
+                "cache": False,
             }
             _a_cache(clave, respuesta)
             return respuesta
         return {"ok": False, "texto": "", "calle": None, "numero": None,
-                "barrio": None, "entre": [], "cache": False,
+                "barrio": None, "municipio": None, "entre": [], "cache": False,
                 "motivo": "fuera del area del mapa"}
 
     clave = "%.5f,%.5f|%d" % (lat, lon, 1 if numero else 0)
@@ -1936,40 +2021,45 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
     # MapTiler: respaldo para zonas sin malla local (Guanabo, etc.).
     mt_street = None
     mt_barrio = None
+    mt_municipio = None
     mt_cruces = []
     if not medidas:
-        s_mt, b_mt = _maptiler_reverse(lat, lon)
+        s_mt, b_mt, m_mt = _maptiler_reverse(lat, lon)
         if s_mt:
             mt_street = s_mt
             mt_barrio = b_mt
+            mt_municipio = m_mt
             mt_cruces = _maptiler_transversales(mt_street, lat, lon)
             origen = "maptiler"
 
     principal = _principal(medidas, base["calle"])
     n_casa = None
     barrio = base["barrio"]
+    municipio = base.get("municipio")
     if mt_street:
         calle = mt_street
         barrio = mt_barrio or base["barrio"]
+        municipio = mt_municipio or base.get("municipio")
         cruces = _abrevia(calle, mt_cruces)
-        texto = _arma_texto(calle, n_casa, cruces, barrio)
+        texto = _arma_texto(calle, n_casa, cruces, barrio, municipio)
         if not texto:
-            texto = _arma_texto(mt_street, None, [], mt_barrio or base["barrio"])
+            texto = _arma_texto(mt_street, None, [], barrio, municipio)
     elif principal is None:
         calle = base["calle"]
         cruces = []
-        texto = _arma_texto(calle, n_casa, cruces, barrio)
+        texto = _arma_texto(calle, n_casa, cruces, barrio, municipio)
         origen = "nominatim"
     else:
         calle = principal["nombre"]
         calle_nom = _normaliza(base["calle"])
         if not calle_nom or calle_nom != principal["norm"]:
             barrio = None
+            municipio = None
             n_casa = None
         elif numero:
             n_casa = base["numero"]
         cruces = _abrevia(calle, _calles_que_cruzan(lat, lon, principal, medidas))
-        texto = _arma_texto(calle, n_casa, cruces, barrio)
+        texto = _arma_texto(calle, n_casa, cruces, barrio, municipio)
 
     # Ultimo recurso: nunca devolver coordenadas crudas.
     if not texto:
@@ -1981,6 +2071,7 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
         "calle": calle,
         "numero": n_casa,
         "barrio": barrio,
+        "municipio": municipio,
         "entre": cruces,
         "origen": origen,
         "dist_calle": round(principal["dist"], 1) if principal else None,

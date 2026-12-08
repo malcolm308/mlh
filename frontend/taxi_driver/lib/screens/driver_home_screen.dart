@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -640,7 +641,67 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// navegacion, no las del GPS crudo. Medir la distancia contra un fix con 30 m
   /// de error daria desvios falsos en cada esquina, que es justo lo que el
   /// detector debe evitar.
+  /// Distancia realmente recorrida del viaje en curso, en km.
+  ///
+  /// Se acumula con los fixes filtrados de 1 Hz mientras el viaje está
+  /// `in_progress`. Al completar se envía como `traveled_km`: el cobro usa lo
+  /// que el coche anduvo, no la estimación de OSRM.
+  double _viajeKmRecorridos = 0;
+
+  /// Último fix usado para acumular y el viaje al que pertenece.
+  LatLng? _ultimoFixRecorrido;
+  String? _recorridoTripId;
+
+  /// Distancia (m) entre dos coordenadas, sin depender de utilidades extra.
+  double _metrosEntre(LatLng a, LatLng b) {
+    const radio = 6371008.8;
+    final p1 = a.latitude * math.pi / 180.0;
+    final p2 = b.latitude * math.pi / 180.0;
+    final dp = (b.latitude - a.latitude) * math.pi / 180.0;
+    final dl = (b.longitude - a.longitude) * math.pi / 180.0;
+    final h = math.sin(dp / 2) * math.sin(dp / 2) +
+        math.cos(p1) * math.cos(p2) * math.sin(dl / 2) * math.sin(dl / 2);
+    return 2 * radio * math.asin(math.min(1, math.sqrt(h)));
+  }
+
+  /// Suma al recorrido el tramo desde el fix anterior, si es fiable.
+  ///
+  /// Descarta fixes con precisión peor de 35 m, saltos imposibles (>500 m en
+  /// 1 Hz) y temblores de menos de 3 m (parado en un semáforo). Sin esos
+  /// filtros el GPS inflaría los kilómetros y el pasajero pagaría de más.
+  void _acumularRecorrido() {
+    final trip = _activeTrip;
+    if (trip == null || trip.status != 'in_progress') {
+      _recorridoTripId = null;
+      _ultimoFixRecorrido = null;
+      _viajeKmRecorridos = 0;
+      return;
+    }
+    if (_recorridoTripId != trip.tripId) {
+      // Viaje nuevo: se empieza a contar desde el primer fix de esta fase.
+      _recorridoTripId = trip.tripId;
+      _ultimoFixRecorrido = null;
+      _viajeKmRecorridos = 0;
+    }
+    if (!_nav.tieneFix) return;
+    final precision = _nav.precisionMetros;
+    if (precision != null && precision > 35) return;
+    final pos = _nav.posicionFiltrada;
+    final anterior = _ultimoFixRecorrido;
+    if (anterior == null) {
+      _ultimoFixRecorrido = pos;
+      return;
+    }
+    final metros = _metrosEntre(anterior, pos);
+    _ultimoFixRecorrido = pos;
+    if (metros < 3 || metros > 500) return;
+    _viajeKmRecorridos += metros / 1000.0;
+  }
+
   void _alFixGps() {
+    // El recorrido del viaje se mide aquí, con el GPS filtrado, incluso si la
+    // cámara no está siguiendo la ruta.
+    _acumularRecorrido();
     // Sin viaje: camara de conduccion libre (bearing por movimiento real del
     // GPS, filtro Kalman circular, pitch 45 y zoom dinamico). Con viaje esta
     // rama NO se ejecuta: abajo se conserva la logica de siempre, con el
@@ -2936,6 +2997,10 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   Future<void> _completeTrip() async {
     final trip = _activeTrip;
     if (trip == null) return;
+    // Distancia realmente recorrida. Se captura ANTES de limpiar el viaje,
+    // porque [_alPerderElViaje] vacía `_activeTrip` y reinicia el contador.
+    final kmRecorridos =
+        _viajeKmRecorridos > 0.01 ? _viajeKmRecorridos : null;
     _silenciarAumentoSaldoHasta = DateTime.now().add(const Duration(minutes: 2));
     setState(() {
       _loading = true;
@@ -2946,6 +3011,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         trip.tripId,
         dropoffLat: _driverPos.latitude,
         dropoffLng: _driverPos.longitude,
+        traveledKm: kmRecorridos,
       );
       await widget.api.setDriverStatus(widget.driverId, 'available');
       await widget.api.setDriverLocation(

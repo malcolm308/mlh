@@ -3,6 +3,7 @@ sys.path.insert(0, "E:\\Taxi_Rapid")
 
 import os
 import logging
+import math
 import re
 from contextlib import contextmanager
 
@@ -311,6 +312,41 @@ def _distancia_recta_km(lat1: float, lng1: float, lat2: float, lng2: float) -> f
         valor = float(cur.fetchone()[0] or 0.0)
         cur.close()
         return valor
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Distancia geodesica en km sin tocar la base (para trazas GPS)."""
+    radio = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return 2 * radio * math.asin(math.sqrt(a))
+
+
+def _distancia_ruta_km(puntos: list[dict]) -> float:
+    """Suma la traza GPS descartando saltos imposibles.
+
+    Traccar entrega un punto cada varios segundos. Un salto de más de 2 km
+    entre dos fixes consecutivos es un error del GPS (o un cambio de viaje),
+    no un recorrido real: se ignora. Los tramos menores de 5 m tampoco suman,
+    para que el ruido de estar parado no infle el cobro.
+    """
+    total = 0.0
+    previo = None
+    for p in puntos or []:
+        try:
+            lat = float(p["lat"])
+            lng = float(p["lng"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if previo is not None:
+            tramo = _haversine_km(previo[0], previo[1], lat, lng)
+            if 0.005 <= tramo <= 2.0:
+                total += tramo
+        previo = (lat, lng)
+    return total
 
 # ===================== Zona horaria Cuba =====================
 # `CUBA_TZ` viene de `tiempo_cuba`: desfase fijo configurable con
@@ -692,7 +728,10 @@ def init_db():
             ADD COLUMN IF NOT EXISTS saldo_promocional_usado NUMERIC(12,2) DEFAULT 0,
             ADD COLUMN IF NOT EXISTS efectivo_cliente NUMERIC(12,2) DEFAULT 0,
             ADD COLUMN IF NOT EXISTS bono_chofer_campana NUMERIC(12,2) DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS campana_promocional BOOLEAN NOT NULL DEFAULT FALSE;
+            ADD COLUMN IF NOT EXISTS campana_promocional BOOLEAN NOT NULL DEFAULT FALSE,
+            -- Origen de la distancia facturada: recorrida_app (GPS del chofer),
+            -- recorrida_traccar (histórico del dispositivo) o estimada (OSRM).
+            ADD COLUMN IF NOT EXISTS distance_source VARCHAR(24);
     """
 
     create_transactions_table = """
@@ -1070,11 +1109,12 @@ def calcular_descuentos_cotizacion(
 ) -> dict:
     """Descuentos que aplicara `complete_trip`, calculados antes de cotizar.
 
-    Reglas (identicas al cierre del viaje):
-      1. Cliente nuevo: 10 % de primer viaje, excluyente.
-      2. Promocion comercial: su descuento, excluyente con referidos.
-      3. 10 % por referido si le quedan `descuentos_disponibles` y no hay
-         descuento de promocion.
+    Reglas (identicas al cierre del viaje), UN solo descuento por viaje y en
+    este orden de prioridad:
+      1. Cliente nuevo: 10 % de primer viaje. Siempre gana.
+      2. 10 % por referido si le quedan `descuentos_disponibles`.
+      3. Promocion comercial del panel, solo si no hay referido.
+    La promocion es independiente y no se acumula con las otras dos.
 
     Asi el precio que ve el pasajero en la estimacion, el que se guarda al
     pedir el viaje y el que se cobra al cerrarlo son el mismo.
@@ -1099,13 +1139,12 @@ def calcular_descuentos_cotizacion(
         descuento_primer = (
             bruto * PRIMER_VIAJE_DISCOUNT_RATE).quantize(
                 CENT, rounding=ROUND_HALF_UP)
+    elif referidos_activos and disponibles > 0:
+        descuento_referido = (
+            bruto * REFERRAL_DISCOUNT_RATE).quantize(
+                CENT, rounding=ROUND_HALF_UP)
     else:
         descuento_promo = calcular_descuento_cliente(bruto, promo)
-        if (descuento_promo == 0 and referidos_activos
-                and disponibles > 0):
-            descuento_referido = (
-                bruto * REFERRAL_DISCOUNT_RATE).quantize(
-                    CENT, rounding=ROUND_HALF_UP)
 
     descuento_total = (
         descuento_primer + descuento_promo + descuento_referido).quantize(
@@ -1723,8 +1762,9 @@ def create_trip(
 
             # Descuentos: los mismos que mostro la cotizacion y que aplicara el
             # cierre. `calcular_descuentos_cotizacion` respeta la precedencia
-            # primer viaje > promocion > referido del 10 %. Se calcula sobre la
-            # tarifa + recargo por reintento, sin recargo de transferencia.
+            # primer viaje > referido > promocion, con UN solo descuento por
+            # viaje. Se calcula sobre la tarifa + recargo por reintento, sin
+            # recargo de transferencia.
             cliente_doc = _datos_cliente_descuento(client_id)
             descuentos = calcular_descuentos_cotizacion(
                 precio_base, cliente_doc, promo)
@@ -2038,7 +2078,9 @@ ON CONFLICT (dia) DO UPDATE SET
         finally:
             cur.close()
 
-def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: float = 0.0) -> dict:
+def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
+                  tip: float = 0.0,
+                  traveled_km: Optional[float] = None) -> dict:
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
@@ -2089,28 +2131,61 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                 applied_rule_desc = time_rule.get("description")
 
             # 6. Distancia real facturable.
-            #    Se usa la distancia POR CALLE que se guardo al crear el viaje
-            #    (OSRM), para que el cobro coincida con la ruta que el pasajero
-            #    vio en el mapa. Solo si no quedo guardada (viajes viejos) se
-            #    recalcula: primero por calle entre pickup y destino, y si OSRM
-            #    falla, la recta de PostGIS.
-            distance_km = trip.get("distance_km")
-            if distance_km is None or float(distance_km) <= 0:
-                # Punto de recogida real (o el solicitado si el chofer no lo marco)
-                cur.execute("""
-                    SELECT ST_Y(COALESCE(pickup_location, request_location)::geometry) AS lat,
-                           ST_X(COALESCE(pickup_location, request_location)::geometry) AS lng
-                    FROM trips WHERE trip_id = %s
-                """, (trip_id,))
-                p = cur.fetchone()
-                if p and p["lat"] is not None and p["lng"] is not None:
-                    distance_km = distancia_por_calle_km(
-                        float(p["lat"]), float(p["lng"]), dropoff_lat, dropoff_lng)
+            #    Prioridad:
+            #      1. La que acumuló la app del chofer mientras el viaje estuvo
+            #         `in_progress` (distancia RECORRIDA de verdad).
+            #      2. La traza GPS de Traccar para ese mismo intervalo.
+            #      3. La distancia estimada guardada al crear el viaje (OSRM).
+            #      4. Recálculo por calle / recta, solo para viajes viejos.
+            #    Así el pasajero paga lo que el coche anduvo, no la ruta
+            #    planificada: si el chofer llega antes (o da vueltas), manda lo
+            #    recorrido aunque sea menor o mayor que la estimación.
+            distance_km = 0.0
+            distance_source = "estimada"
+            try:
+                enviada = float(traveled_km) if traveled_km is not None else 0.0
+            except (TypeError, ValueError):
+                enviada = 0.0
+            if enviada > 0:
+                distance_km = enviada
+                distance_source = "recorrida_app"
+            else:
+                km_traccar = 0.0
+                inicio_ruta = trip.get("started_at") or trip.get("requested_at")
+                if inicio_ruta is not None and trip.get("driver_id"):
+                    try:
+                        km_traccar = _distancia_ruta_km(_get_traccar_route(
+                            str(trip["driver_id"]), inicio_ruta, now))
+                    except Exception:
+                        logger.warning(
+                            "No se pudo medir la ruta de Traccar del viaje %s",
+                            trip_id, exc_info=True)
+                if km_traccar > 0:
+                    distance_km = km_traccar
+                    distance_source = "recorrida_traccar"
                 else:
-                    distance_km = _distancia_recta_km(
-                        trip["request_location"].y if hasattr(trip["request_location"], "y") else 0.0,
-                        trip["request_location"].x if hasattr(trip["request_location"], "x") else 0.0,
-                        dropoff_lat, dropoff_lng)
+                    guardada = trip.get("distance_km")
+                    if guardada is not None and float(guardada) > 0:
+                        distance_km = float(guardada)
+                    else:
+                        # Punto de recogida real (o el solicitado si el chofer
+                        # no lo marcó).
+                        cur.execute("""
+                            SELECT ST_Y(COALESCE(pickup_location, request_location)::geometry) AS lat,
+                                   ST_X(COALESCE(pickup_location, request_location)::geometry) AS lng
+                            FROM trips WHERE trip_id = %s
+                        """, (trip_id,))
+                        p = cur.fetchone()
+                        if p and p["lat"] is not None and p["lng"] is not None:
+                            distance_km = distancia_por_calle_km(
+                                float(p["lat"]), float(p["lng"]),
+                                dropoff_lat, dropoff_lng)
+                        else:
+                            distance_km = _distancia_recta_km(
+                                trip["request_location"].y if hasattr(trip["request_location"], "y") else 0.0,
+                                trip["request_location"].x if hasattr(trip["request_location"], "x") else 0.0,
+                                dropoff_lat, dropoff_lng)
+                        distance_source = "estimada"
             distance_km = float(distance_km or 0.0)
 
             # 7. Calcular duracion real (desde que se inicio el viaje)
@@ -2251,16 +2326,21 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                  + Decimal(str(tip))).quantize(CENT, rounding=ROUND_HALF_UP))
 
             # 8b. Descuento al cliente con la promocion ya leida.
-            descuento_promo = calcular_descuento_cliente(
-                Decimal(str(precio_bruto)), promo)
-
-            # 8c. Descuento automatico del primer viaje (10 %).
             #
-            # Es excluyente con la promocion y con los referidos: el cliente
-            # nuevo recibe el 10 %, no una suma de descuentos. Se calcula sobre
-            # la tarifa del trayecto (con el recargo por reintento si lo hubo),
-            # sin incluir la propina, igual que en la cotizacion. Quien lo
-            # absorbe lo decide `liquidar_comision`.
+            # Base unica para los tres descuentos: la tarifa del trayecto mas el
+            # recargo por reintento, sin propina. Antes la promocion y el
+            # referido se calculaban sobre el bruto con propina y el primer
+            # viaje sin ella; dos viajes iguales podian descontar distinto.
+            base_descuento = (
+                Decimal(str(precio_base_viaje)) + recargo_reintento).quantize(
+                    CENT, rounding=ROUND_HALF_UP)
+            descuento_promo = calcular_descuento_cliente(base_descuento, promo)
+
+            # 8c. Un solo descuento por viaje, por prioridad:
+            #   1. Primer viaje (10 %) — siempre gana.
+            #   2. Referido (10 %) — si quedan descuentos disponibles.
+            #   3. Promocion del panel — solo si no hay referido.
+            # Nunca se suman: la promocion es independiente y no se acumula.
             referidos_activos = bool(promo.get("referidos_activos", True))
             cliente_oid = to_mongo_id(trip.get("client_id") or "")
             cliente_doc = cliente_coleccion.find_one({"_id": cliente_oid}) if cliente_oid else None
@@ -2273,25 +2353,23 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
             aplicar_descuento_referido = False
 
             if es_primer_viaje:
-                base_descuento = (Decimal(str(precio_base_viaje))
-                                  + recargo_reintento)
                 descuento_primer_viaje = (
                     base_descuento * PRIMER_VIAJE_DISCOUNT_RATE
                 ).quantize(CENT, rounding=ROUND_HALF_UP)
             else:
-                descuento_cliente = descuento_promo
                 descuentos_disponibles = (
                     int(cliente_doc.get("descuentos_disponibles", 0) or 0)
                     if (cliente_doc and referidos_activos) else 0
                 )
-                if (referidos_activos and descuentos_disponibles > 0
-                        and descuento_cliente == 0):
-                    # Solo aplicar si no hay descuento de promocion: los dos
-                    # descuentos NO son acumulables.
+                if referidos_activos and descuentos_disponibles > 0:
+                    # El referido gana a la promocion: el pasajero no acumula
+                    # los dos, y el descuento del referido ya lo gano.
                     descuento_referido = (
-                        Decimal(str(precio_bruto)) * REFERRAL_DISCOUNT_RATE
+                        base_descuento * REFERRAL_DISCOUNT_RATE
                     ).quantize(CENT, rounding=ROUND_HALF_UP)
                     aplicar_descuento_referido = True
+                else:
+                    descuento_cliente = descuento_promo
 
             # Lo que paga el pasajero. El descuento se le resta al total y
             # `liquidar_comision` decide quien lo absorbe con la regla hibrida
@@ -2339,6 +2417,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                 "coeficiente": str(coeficiente),
                 "espera_secs": espera_secs,
                 "excedente_espera_secs": excedente_secs,
+                "distance_source": distance_source,
                 "currency": "CUP",
             }
 
@@ -2367,6 +2446,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                     monto_cobrado = %s,
                     monto_cents = %s,
                     fare_snapshot = %s::jsonb,
+                    distance_source = %s,
                     currency = 'CUP'
                 WHERE trip_id = %s
                 RETURNING *;
@@ -2382,6 +2462,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                 float(total_fare),
                 a_cents(total_fare),
                 json.dumps(fare_snapshot, ensure_ascii=False),
+                distance_source,
                 trip_id
             ))
             updated_trip = cur.fetchone()
@@ -2814,6 +2895,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float, tip: flo
                 "driver_id": updated_trip["driver_id"],
                 "status": updated_trip["status"],
                 "distance_km": round(float(updated_trip.get("distance_km") or 0), 2),
+                "distance_source": updated_trip.get("distance_source")
+                or distance_source,
                 "duration_secs": updated_trip.get("duration_secs"),
                 "espera_secs": espera_secs,
                 "excedente_espera_secs": excedente_secs,
@@ -4207,6 +4290,10 @@ class TripComplete(BaseModel):
     dropoff_lat: float
     dropoff_lng: float
     tip: float = 0
+    # Distancia realmente recorrida, acumulada por la app del chofer mientras
+    # el viaje estuvo en curso. Si falta, el backend usa la traza de Traccar o
+    # la estimacion guardada, en ese orden.
+    traveled_km: Optional[float] = None
     # Campos legacy: se ignoran en el backend, se mantienen por compatibilidad
     distance_km: Optional[float] = None
     duration_secs: Optional[int] = None
@@ -5160,6 +5247,7 @@ async def api_complete_trip(trip_id: str, body: TripComplete, background: Backgr
             dropoff_lat=body.dropoff_lat,
             dropoff_lng=body.dropoff_lng,
             tip=body.tip,
+            traveled_km=body.traveled_km,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

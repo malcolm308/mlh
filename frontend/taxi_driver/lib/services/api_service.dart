@@ -538,12 +538,15 @@ class ApiService {
     required double dropoffLat,
     required double dropoffLng,
     double tip = 0,
+    double? traveledKm,
   }) async {
-    final j = await _map('PUT', '/trips/$tripId/complete', body: {
+    final body = <String, dynamic>{
       'dropoff_lat': dropoffLat,
       'dropoff_lng': dropoffLng,
       'tip': tip,
-    });
+    };
+    if (traveledKm != null) body['traveled_km'] = traveledKm;
+    final j = await _map('PUT', '/trips/$tripId/complete', body: body);
     return CompletedTrip.fromJson(j);
   }
 

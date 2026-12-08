@@ -303,17 +303,23 @@ class TestDistanciaPorCalle(unittest.TestCase):
             r = sol.estimate_trip_price(23.0, -82.0, 23.1, -82.1, "basico")
         self.assertAlmostEqual(r["distance_km"], 19.43, places=2)
 
-    def test_el_viaje_guarda_la_distancia_por_calle(self):
-        """El cobro real usa la distancia guardada al crear el viaje, no una
-        recalculada, para no cobrar distinto de lo que se estimo."""
+    def test_el_viaje_cobra_la_distancia_recorrida(self):
+        """El cobro real usa la distancia RECORRIDA, no la estimada al crear.
+
+        Prioridad al cerrar: `traveled_km` que manda la app del chofer >
+        traza GPS de Traccar > distancia guardada al crear (respaldo) >
+        recálculo por calle. Así, si el pasajero termina antes (o el chofer
+        da vueltas), se cobra lo que el coche anduvo de verdad."""
         import inspect
         from routers.Solicitud_de_viajes_v4 import create_trip, complete_trip
 
         crear = inspect.getsource(create_trip).lower()
         completar = inspect.getsource(complete_trip).lower()
-        # Se crea con distancia por calle...
+        # Se crea con distancia por calle (para la estimación)...
         self.assertIn("distancia_por_calle_km(", crear)
-        # ...y se completa leyendo la distancia guardada.
+        # ...pero al cerrar manda la recorrida y solo cae a la guardada.
+        self.assertIn("traveled_km", completar)
+        self.assertIn("distance_source", completar)
         self.assertIn('trip.get("distance_km")', completar)
 
 
