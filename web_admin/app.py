@@ -587,12 +587,10 @@ def _sidebar(api: ApiClient, permitidas: Optional[list[str]] = None) -> None:
     with st.sidebar:
         st.markdown(ui.marca_html(38), unsafe_allow_html=True)
 
-        _build = (os.getenv("RENDER_GIT_COMMIT") or "local")[:7]
         st.markdown(
-            '<div class="rt-sidebar-status">%s%s</div>'
+            '<div class="rt-sidebar-status">%s</div>'
             '<div class="rt-sidebar-user">%s</div>'
             % (ui.badge("Panel operativo", "emerald"),
-               ui.badge("build %s" % _build, "slate"),
                ui.esc(api.admin_email or "Administrador")),
             unsafe_allow_html=True,
         )
