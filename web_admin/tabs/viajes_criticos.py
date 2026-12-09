@@ -327,7 +327,7 @@ def _control_manual(api) -> None:
 
 
 def render(api, admin_email: str = "") -> None:
-    st.subheader("🚨 Viajes críticos")
+    # El nombre de la sección ya lo pinta el topbar del panel.
     st.caption(
         "Viajes que siguen en cola y no tienen chófer. El primero es el "
         "pasajero que más lleva esperando. El aviso de Telegram sale cuando "

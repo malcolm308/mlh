@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
 import ui
@@ -202,11 +201,22 @@ def _detalle(api, chofer: dict) -> None:
                 st.rerun()
 
 
+def _reiniciar_pagina_si_cambia_filtro(estado: str, busqueda: str,
+                                       tam_pagina: int) -> int:
+    """La página vuelve a 0 cuando cambia filtro, búsqueda o tamaño."""
+    firma = "%s|%s|%s" % (estado, busqueda.strip().lower(), tam_pagina)
+    if st.session_state.get("choferes:firma") != firma:
+        st.session_state["choferes:firma"] = firma
+        st.session_state["choferes:pagina"] = 0
+    return max(0, int(st.session_state.get("choferes:pagina") or 0))
+
+
 def render(api, admin_email: str = "") -> None:
-    st.subheader("🧑‍✈️ Habilitación de chóferes")
-    st.caption(
+    # El nombre de la sección ya lo pinta el topbar del panel.
+    ui.seccion(
+        "Revisión de cuentas",
         "El administrador decide quién puede entrar a la app del chófer. "
-        "Para aprobar, la cuenta debe tener los documentos completos."
+        "Para aprobar, la cuenta debe tener los documentos completos.",
     )
 
     filtro = st.radio("Filtro", list(FILTROS), horizontal=True,
@@ -229,20 +239,63 @@ def render(api, admin_email: str = "") -> None:
         return
 
     choferes = datos.get("choferes") or []
-    st.caption(
-        "Total: %d · Pendientes: %d · Aprobados: %d · Rechazados: %d"
-        % (datos.get("total", len(choferes)),
-           datos.get("pendientes", 0),
-           datos.get("aprobados", 0),
-           datos.get("rechazados", 0))
-    )
+    total = int(datos.get("total") or len(choferes))
+    pendientes_total = int(datos.get("pendientes") or 0)
+    aprobados_total = int(datos.get("aprobados") or 0)
+    rechazados_total = int(datos.get("rechazados") or 0)
+
+    tarjetas = [
+        ("Total", ui.numero(total, 0), "Con el filtro actual", "accent",
+         "🧑‍✈️"),
+        ("Pendientes", ui.numero(pendientes_total, 0), "Por revisar",
+         "amber", "⏳"),
+        ("Aprobados", ui.numero(aprobados_total, 0), "Pueden entrar",
+         "emerald", "✓"),
+        ("Rechazados", ui.numero(rechazados_total, 0), "Bloqueados",
+         "rose", "⛔"),
+    ]
+    columnas = st.columns(4)
+    for columna, (titulo, valor, detalle, tono, icono) in zip(columnas,
+                                                              tarjetas):
+        with columna:
+            st.markdown(
+                ui.tarjeta_metrica(titulo, valor, detalle, tono, icono),
+                unsafe_allow_html=True,
+            )
 
     if not choferes:
         st.info("No hay chóferes con ese filtro.")
         return
 
-    st.dataframe(pd.DataFrame([_fila(c) for c in choferes]),
-                 hide_index=True)
+    col_tam, col_espacio = st.columns([1, 3])
+    tam_pagina = col_tam.selectbox("Filas por página", (10, 25, 50, 100),
+                                   index=1, key="choferes:pagina_tam")
+    pagina = _reiniciar_pagina_si_cambia_filtro(estado, busqueda, tam_pagina)
+    total_paginas = max(1, -(-len(choferes) // tam_pagina))
+    if pagina >= total_paginas:
+        pagina = total_paginas - 1
+        st.session_state["choferes:pagina"] = pagina
+    inicio = pagina * tam_pagina
+    visibles = choferes[inicio:inicio + tam_pagina]
+
+    ui.tabla([_fila(c) for c in visibles],
+             altura=min(560, 42 + 35 * len(visibles)))
+
+    nav_prev, nav_info, nav_next = st.columns([1, 2, 1])
+    if nav_prev.button("← Anterior", disabled=pagina <= 0,
+                       key="choferes:prev", use_container_width=True):
+        st.session_state["choferes:pagina"] = pagina - 1
+        st.rerun()
+    nav_info.caption(
+        "Mostrando %s–%s de %s chóferes · página %s de %s."
+        % (ui.numero(inicio + 1, 0),
+           ui.numero(inicio + len(visibles), 0),
+           ui.numero(len(choferes), 0), pagina + 1, total_paginas))
+    if nav_next.button("Siguiente →",
+                       disabled=inicio + len(visibles) >= len(choferes),
+                       key="choferes:next", use_container_width=True):
+        st.session_state["choferes:pagina"] = pagina + 1
+        st.rerun()
 
     # El desplegable de revision solo muestra pendientes: los rechazados/aprobados
     # no se re-revisan desde esta pantalla (siguen visibles en la tabla superior).

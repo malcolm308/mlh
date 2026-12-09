@@ -43,16 +43,29 @@ def _etiqueta(c: dict) -> str:
                         c.get("telefono") or c.get("email") or c["id"])
 
 
+def _reiniciar_pagina_si_cambia_filtro(texto: str, limite: int,
+                                       incluir_eliminados: bool) -> int:
+    """La página vuelve a 0 cuando cambia búsqueda, tamaño o eliminados."""
+    firma = "%s|%s|%s" % (texto.lower(), limite, int(incluir_eliminados))
+    if st.session_state.get("clientes:firma") != firma:
+        st.session_state["clientes:firma"] = firma
+        st.session_state["clientes:pagina"] = 0
+    return max(0, int(st.session_state.get("clientes:pagina") or 0))
+
+
 def render(api, admin_email: str = "") -> None:
-    st.markdown("### 👤 Clientes")
-    st.caption("Todas las cuentas de la app del cliente. El buscador filtra "
-               "por teléfono, correo o nombre; aquí también puedes borrar una "
-               "cuenta (borrado FÍSICO e irreversible).")
+    # El nombre de la sección ya lo pinta el topbar del panel.
+    ui.seccion(
+        "Pasajeros registrados",
+        "Todas las cuentas de la app del cliente. El buscador filtra por "
+        "teléfono, correo o nombre; aquí también puedes borrar una cuenta "
+        "(borrado FÍSICO e irreversible).",
+    )
 
     col_q, col_limite, col_boton = st.columns([3, 1, 1])
     q = col_q.text_input("Buscar cliente", key="clientes:q",
                          placeholder="50354275, emily... o el correo")
-    limite = col_limite.selectbox("Máximo", (100, 300, 1000), index=1,
+    limite = col_limite.selectbox("Por página", (50, 100, 300), index=1,
                                   key="clientes:limite")
     if col_boton.button("🔄 Actualizar", use_container_width=True):
         ui.invalidar("clientes:")
@@ -64,12 +77,16 @@ def render(api, admin_email: str = "") -> None:
              "tabla. Márcalo solo para auditar un borrado.")
 
     texto = q.strip()
-    clave = "clientes:lista:%s:%s:%s" % (texto.lower(), limite,
-                                         int(incluir_eliminados))
+    pagina = _reiniciar_pagina_si_cambia_filtro(texto, limite,
+                                                incluir_eliminados)
+    skip = pagina * limite
+
+    clave = "clientes:lista:%s:%s:%s:%s" % (texto.lower(), limite, skip,
+                                            int(incluir_eliminados))
     try:
         datos = ui.cargar(
             clave, 20,
-            lambda: api.buscar_clientes(texto, limit=limite,
+            lambda: api.buscar_clientes(texto, limit=limite, skip=skip,
                                         incluir_eliminados=incluir_eliminados))
     except ApiError as exc:
         st.error(explicar_error(exc))
@@ -77,16 +94,33 @@ def render(api, admin_email: str = "") -> None:
 
     clientes = datos.get("clientes") or []
     total = int(datos.get("total") or 0)
+    if pagina > 0 and not clientes:
+        # La página quedó fuera de rango (por ejemplo, tras borrar cuentas):
+        # vuelve a la primera en vez de mostrar una tabla vacía.
+        st.session_state["clientes:pagina"] = 0
+        st.rerun()
 
     activas = sum(1 for c in clientes
                   if c.get("enable") and not c.get("eliminado"))
     con_viajes = sum(1 for c in clientes if int(c.get("viajes") or 0) > 0)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Clientes", total)
-    m2.metric("En la tabla", len(clientes))
-    m3.metric("Activas (tabla)", activas)
-    m4.metric("Con viajes (tabla)", con_viajes)
+    tarjetas = [
+        ("Clientes", ui.numero(total, 0), "Cuentas que cumplen el filtro",
+         "accent", "👤"),
+        ("En esta página", ui.numero(len(clientes), 0),
+         "Página %d" % (pagina + 1), "sky", "📄"),
+        ("Activas", ui.numero(activas, 0), "En esta página", "emerald", "✓"),
+        ("Con viajes", ui.numero(con_viajes, 0), "En esta página", "violet",
+         "🚕"),
+    ]
+    columnas = st.columns(4)
+    for columna, (titulo, valor, detalle, tono, icono) in zip(columnas,
+                                                              tarjetas):
+        with columna:
+            st.markdown(
+                ui.tarjeta_metrica(titulo, valor, detalle, tono, icono),
+                unsafe_allow_html=True,
+            )
 
     if not clientes:
         if texto:
@@ -97,12 +131,26 @@ def render(api, admin_email: str = "") -> None:
 
     filas = [_fila(c) for c in clientes]
     ui.tabla(filas, altura=min(560, 42 + 35 * len(filas)))
-    st.caption("Mostrando %d de %d%s." % (
-        len(clientes), total,
-        "" if not texto else " para «%s»" % texto))
+
+    primero = skip + 1
+    ultimo = skip + len(clientes)
+    nav_prev, nav_info, nav_next = st.columns([1, 2, 1])
+    if nav_prev.button("← Anterior", disabled=pagina <= 0,
+                       key="clientes:prev", use_container_width=True):
+        st.session_state["clientes:pagina"] = pagina - 1
+        st.rerun()
+    nav_info.caption(
+        "Mostrando %s–%s de %s%s · página %s de %s."
+        % (ui.numero(primero, 0), ui.numero(ultimo, 0), ui.numero(total, 0),
+           "" if not texto else " para «%s»" % texto,
+           pagina + 1, max(1, -(-total // limite))))
+    if nav_next.button("Siguiente →", disabled=ultimo >= total,
+                       key="clientes:next", use_container_width=True):
+        st.session_state["clientes:pagina"] = pagina + 1
+        st.rerun()
 
     csv = pd.DataFrame(filas).to_csv(index=False).encode("utf-8-sig")
-    st.download_button("⬇️ Descargar CSV", csv,
+    st.download_button("⬇️ Descargar esta página en CSV", csv,
                        file_name="clientes_rapitaxi.csv", mime="text/csv")
 
     _zona_borrado(api, clientes)

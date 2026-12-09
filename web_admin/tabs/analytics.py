@@ -229,8 +229,9 @@ def _top_pasajeros(filas: list[dict]) -> None:
 
 
 def render(api, admin_email: str = "") -> None:
+    # El nombre de la sección ya lo pinta el topbar del panel.
     ui.seccion(
-        "Ingresos / Analytics",
+        "Rendimiento del negocio",
         "Evolución de ingresos, demanda, zonas y pasajeros por rango.",
     )
 

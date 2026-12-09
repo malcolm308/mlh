@@ -40,7 +40,7 @@ def render(api, admin_email: str = "") -> None:
         ):
             st.session_state.pop(llave, None)
 
-    st.markdown("### 👥 Gestión de Admins")
+    # El nombre de la sección ya lo pinta el topbar del panel.
     st.caption(
         "Los operadores solo pueden ver sus pestañas. La contraseña la "
         "genera el backend y se muestra una sola vez.")

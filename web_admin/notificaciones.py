@@ -41,7 +41,12 @@ _CSS = """
 /* La campana vive en la franja superior derecha de la cabecera, a la izquierda
    del boton Deploy y del menu de Streamlit. Antes estaba fija abajo a la
    derecha y tapaba la ultima fila de las tablas. */
+/* La campana visible es la del topbar de Streamlit (`.st-key-btn_campana_topbar`).
+   Este boton flotante se conserva solo como estado interno del vigilante y
+   como respaldo si el topbar no esta: nunca debe verse como una segunda
+   campana. */
 #rapitaxi-campana {
+  display: none !important;
   position: fixed; top: 14px; right: 120px; z-index: 2147483600;
   border: 0; border-radius: 999px; padding: 8px 14px; cursor: pointer;
   font: 600 13px/1 system-ui, sans-serif; color: #241a00;
@@ -348,13 +353,31 @@ _JS = r"""
     document.body.appendChild(boton);
   }
 
+  // La campana del topbar es un boton de Streamlit. Se le engancha un listener
+  // nativo para que el clic sea un gesto de usuario real: es el unico momento
+  // en que el navegador permite `Notification.requestPermission()` y desbloquear
+  // el audio. Sin esto habria que mantener el boton flotante como segunda
+  // campana, que era justo lo que sobraba en pantalla.
+  function engancharTopbar() {
+    var objetivo = document.querySelector(
+      ".st-key-btn_campana_topbar button");
+    if (!objetivo || objetivo.__rtBellEnganchada) { return; }
+    objetivo.__rtBellEnganchada = true;
+    objetivo.addEventListener("click", function () {
+      desbloquear();
+      if (!activado) { activar(); }
+    });
+  }
+
   window.__rapitaxiBell = {
     actualizar: function (nueva) {
       var tokenCambio = nueva.token !== cfg.token;
       cfg = nueva;
-      if (boton) { boton.style.display = ""; }
       if (tokenCambio && activado && !corriendo) { arrancar(); }
+      engancharTopbar();
     },
+    activar: activar,
+    enganchar: engancharTopbar,
     detener: function () {
       parar();
       if (boton) { boton.style.display = "none"; }
@@ -367,6 +390,14 @@ _JS = r"""
 
   estilos();
   crearBoton();
+  engancharTopbar();
+  // El boton del topbar lo hidrata React un instante despues del script:
+  // se reintenta durante unos segundos hasta engancharlo.
+  var intentosEnganche = 0;
+  var timerEnganche = window.setInterval(function () {
+    engancharTopbar();
+    if (++intentosEnganche >= 20) { window.clearInterval(timerEnganche); }
+  }, 500);
 
   if (navigator.serviceWorker) {
     navigator.serviceWorker.register(cfg.sw).then(function (reg) {

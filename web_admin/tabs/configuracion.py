@@ -31,28 +31,37 @@ def _flotante(valor, defecto: float = 0.0) -> float:
 
 
 def _resumen(config: dict) -> None:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Comisión", "%.2f %%" % _porcentaje(config.get("comision_porcentaje")))
     if config.get("descuento_cliente_activo"):
         descuento = "%.2f %%" % _porcentaje(
             config.get("descuento_cliente_porcentaje"))
     else:
         descuento = "Apagado"
-    c2.metric("Descuento al cliente", descuento)
     if config.get("bono_chofer_activo"):
         bono = ui.dinero(config.get("bono_chofer_monto"))
         bono += " / %s viajes" % config.get("bono_chofer_viajes_requeridos", 0)
     else:
         bono = "Apagado"
-    c3.metric("Bono del chófer", bono)
-    c4.metric("Referidos", "Activos" if config.get("referidos_activos")
-              else "Apagados")
 
-    p1, p2 = st.columns(2)
-    p1.metric("Comisión de la billetera",
-              "%.2f %%" % _porcentaje(config.get("comision_billetera")))
-    p2.metric("Recargo por transferencia",
-              "%.2f %%" % _porcentaje(config.get("recargo_transferencia")))
+    tarjetas = [
+        ("Comisión", "%.2f %%" % _porcentaje(
+            config.get("comision_porcentaje")), "De cada viaje", "accent", "%"),
+        ("Descuento al cliente", descuento, "Promoción vigente",
+         "emerald", "🎁"),
+        ("Bono del chófer", bono, "Pago diario", "sky", "🧑‍✈️"),
+        ("Referidos", "Activos" if config.get("referidos_activos")
+         else "Apagados", "Programa de invitación", "violet", "🔗"),
+        ("Comisión billetera", "%.2f %%" % _porcentaje(
+            config.get("comision_billetera")), "Pagos con saldo", "amber", "💰"),
+        ("Recargo transferencia", "%.2f %%" % _porcentaje(
+            config.get("recargo_transferencia")), "Pagos externos", "rose", "🏦"),
+    ]
+    columnas = st.columns(3)
+    for indice, (titulo, valor, detalle, tono, icono) in enumerate(tarjetas):
+        with columnas[indice % 3]:
+            st.markdown(
+                ui.tarjeta_metrica(titulo, valor, detalle, tono, icono),
+                unsafe_allow_html=True,
+            )
 
     if config.get("expirada"):
         st.warning(
@@ -304,12 +313,99 @@ def _formulario(api, config: dict) -> None:
     st.rerun()
 
 
+PRECIOS_ZONA = (
+    ("basico", "Básico"),
+    ("confort", "Confort"),
+    ("triciclo", "Triciclo"),
+    ("moto", "Moto"),
+)
+
+
+def _precios_zona(zona: dict) -> str:
+    partes = []
+    for clave, etiqueta in PRECIOS_ZONA:
+        valor = zona.get("precio_km_zona_%s" % clave)
+        partes.append("%s %s" % (etiqueta, ui.dinero(valor)))
+    return " · ".join(partes)
+
+
+def _tarjeta_zona(api, zona: dict) -> None:
+    code = zona.get("code") or ""
+    activa = bool(zona.get("active"))
+    nombre = zona.get("name") or code or "Zona sin nombre"
+    area = ui.numero(zona.get("area_km2"), 2)
+    puntos = ui.numero(zona.get("puntos"), 0)
+
+    with st.container(border=True):
+        col_info, col_accion = st.columns([3.4, 1])
+        with col_info:
+            st.markdown(
+                '<div style="display:flex;align-items:center;gap:.55rem;'
+                'flex-wrap:wrap;margin-bottom:.35rem">'
+                '<b style="color:#f8fafc;font-size:1rem">%s</b>%s</div>'
+                '<div class="rt-card-hint">código <b>%s</b> · %s km² · '
+                "%s puntos</div>"
+                % (ui.esc(nombre),
+                   ui.badge("Activa" if activa else "Inactiva",
+                            "emerald" if activa else "slate"),
+                   ui.esc(code), area, puntos),
+                unsafe_allow_html=True,
+            )
+            st.caption(_precios_zona(zona))
+        with col_accion:
+            texto = "Desactivar" if activa else "Activar"
+            if st.button(texto, key="zona_%s" % code,
+                         use_container_width=True,
+                         type="secondary" if activa else "primary"):
+                try:
+                    api.cambiar_zona_activa(code, not activa)
+                except ApiError as exc:
+                    st.error(explicar_error(exc))
+                    return
+                ui.flash("success", "Zona %s %s."
+                         % (nombre, "activada" if not activa
+                            else "desactivada"))
+                ui.invalidar("zonas", "analytics")
+                st.rerun()
+
+
+def _zonas(api) -> None:
+    ui.seccion(
+        "Zonas y polígonos",
+        "Activa o desactiva una zona sin borrar su polígono ni sus precios. "
+        "El desglose por zona de Analytics solo cuenta las zonas activas.",
+    )
+    try:
+        datos = ui.cargar("zonas", 120, api.zonas)
+    except ApiError as exc:
+        st.error(explicar_error(exc))
+        return
+
+    if not datos.get("disponible", True):
+        st.info(datos.get("detalle")
+                or "La tabla de zonas no está disponible en el backend.")
+        return
+
+    zonas = datos.get("zonas") or []
+    if not zonas:
+        st.info("Todavía no hay zonas cargadas. Aplica la migración "
+                "`0002_zones_postgis.sql` en Postgres.")
+        return
+
+    activas = sum(1 for z in zonas if z.get("active"))
+    st.caption("%d zonas cargadas · %d activas · %d inactivas."
+               % (len(zonas), activas, len(zonas) - activas))
+    for zona in zonas:
+        _tarjeta_zona(api, zona)
+
+
 def render(api, admin_email: str = "") -> None:
-    st.subheader("🎁 Promociones, comisiones y tarifas")
-    st.caption(
+    # El nombre de la sección ya lo pinta el topbar del panel.
+    ui.seccion(
+        "Reglas de la plataforma",
         "Estos valores se aplican a todos los chóferes y a todos los viajes: "
         "comisión de la plataforma, bono diario, descuento al pasajero, "
-        "referidos, coeficientes por distancia y espera de cortesía."
+        "referidos, coeficientes por distancia y espera de cortesía.",
     )
 
     try:
@@ -321,3 +417,5 @@ def render(api, admin_email: str = "") -> None:
     _resumen(config)
     st.divider()
     _formulario(api, config)
+    st.divider()
+    _zonas(api)

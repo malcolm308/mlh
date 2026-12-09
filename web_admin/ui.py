@@ -516,6 +516,26 @@ def inyectar_css() -> None:
                 sans-serif;
         }
 
+        /* Streamlit dibuja los iconos con la fuente de Material Symbols y un
+           texto de ligadura (`keyboard_double_arrow_right`, `keyboard_arrow_right`).
+           El selector `[class*="st-"]` de arriba tambien alcanza a esos spans
+           (sus clases son `st-emotion-cache-...`) y, sin esta regla, el icono
+           se ve como el nombre de la ligadura. */
+        [data-testid="stIconMaterial"],
+        [data-testid="stIconMaterial"] *,
+        .material-symbols-rounded,
+        .material-symbols-outlined {
+            font-family: 'Material Symbols Rounded' !important;
+            font-feature-settings: 'liga' !important;
+            -webkit-font-feature-settings: 'liga' !important;
+            font-weight: normal !important;
+            font-style: normal !important;
+            letter-spacing: normal !important;
+            text-transform: none !important;
+            white-space: nowrap !important;
+            direction: ltr !important;
+        }
+
         .stApp {
             background:
                 radial-gradient(1100px 500px at 15% -10%,
@@ -948,6 +968,48 @@ def inyectar_css() -> None:
             padding: 1.2rem 1.2rem .4rem;
             text-align: left;
             box-shadow: 0 30px 80px -40px rgba(0, 0, 0, .9);
+        }
+
+        /* ---------- responsive ---------- */
+        @media (max-width: 1200px) {
+            .block-container {
+                padding-left: 1.1rem;
+                padding-right: 1.1rem;
+            }
+        }
+        @media (max-width: 900px) {
+            .rt-title { font-size: 1.3rem; }
+            .rt-card-value { font-size: 1.35rem; }
+            .rt-metric-card { min-height: auto; }
+            .rt-topbar { flex-wrap: wrap; }
+        }
+        @media (max-width: 640px) {
+            .block-container {
+                padding-top: .7rem;
+                padding-left: .75rem;
+                padding-right: .75rem;
+            }
+            .rt-title { font-size: 1.15rem; }
+            .rt-subtitle { font-size: .74rem; }
+            .rt-card { padding: .8rem .85rem; }
+            .rt-card-value { font-size: 1.2rem; }
+            .rt-section-title { font-size: .98rem; }
+            .rt-donut {
+                width: 110px !important;
+                height: 110px !important;
+            }
+            .rt-donut-hole {
+                width: 76px !important;
+                height: 76px !important;
+            }
+            /* En un telefono las columnas se apilan: una tarjeta a lo ancho
+               se lee mejor que cinco tarjetas del ancho de un dedo. */
+            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+            [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+                flex: 1 1 100% !important;
+                width: 100% !important;
+                min-width: 100% !important;
+            }
         }
 
         /* ---------- scrollbar ---------- */
