@@ -877,6 +877,189 @@ async def choferes_top(fecha: Optional[str] = None, limite: int = 10,
     return {"fecha": str(dia), "choferes": rows}
 
 
+# ===================== MAPA EN VIVO =====================
+
+# La posicion se cachea en `driver:pos:{id}` con un TTL de 120 s (ver
+# `update_driver_location` en Solicitud_de_viajes_v4). Ese TTL es la unica
+# marca de tiempo disponible hoy: no hay un campo `last_seen` explicito.
+TTL_POSICION_SEGUNDOS = 120
+ESTADOS_VIAJE_ACTIVO = ("requested", "accepted", "driver_on_the_way",
+                        "driver_arrived", "in_progress")
+
+
+def _posicion_desde_cache(valor: Optional[str]):
+    """Convierte `"lat,lng"` en una tupla valida o devuelve None."""
+    if not valor:
+        return None
+    partes = str(valor).split(",")
+    if len(partes) != 2:
+        return None
+    try:
+        lat = float(partes[0])
+        lng = float(partes[1])
+    except (TypeError, ValueError):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    # (0, 0) es el valor por defecto de un GPS sin fix: no es La Habana.
+    if abs(lat) < 0.0001 and abs(lng) < 0.0001:
+        return None
+    return lat, lng
+
+
+def _estado_mapa(status: Optional[str], tiene_posicion: bool,
+                 en_viaje: bool) -> str:
+    """Estado que pinta el mapa: disponible, en_viaje, ocupado o desconectado.
+
+    `driver:status` no tiene TTL. Si el chofer cierra la app queda como
+    "available" para siempre; por eso la posicion (TTL 120 s) manda: sin GPS
+    reciente se muestra desconectado aunque el status diga otra cosa.
+    """
+    limpio = (status or "").strip().lower()
+    if en_viaje or limpio == "on_trip":
+        return "en_viaje"
+    if not tiene_posicion:
+        return "desconectado"
+    if limpio in ("", "available"):
+        return "disponible"
+    if limpio == "busy":
+        return "ocupado"
+    return "desconectado"
+
+
+def _vehiculo_de(doc: dict) -> str:
+    vehicle = doc.get("vehicle") or {}
+    marca = vehicle.get("Marca") or vehicle.get("marca") or ""
+    modelo = vehicle.get("model") or vehicle.get("Modelo") or ""
+    return " ".join(filter(None, [str(marca).strip(), str(modelo).strip()]))
+
+
+@router.get("/drivers/live")
+async def choferes_en_vivo(admin: dict = Depends(require_admin)):
+    """Flota con posicion y estado para el mapa en vivo del panel.
+
+    Solo lectura y para cualquier administrador: es el mismo dato operativo
+    que ya ve la pestana de viajes criticos. La posicion sale de
+    `driver:pos:{id}` (TTL 120 s) y el estado de `driver:status:{id}`; los
+    viajes activos se cruzan con Postgres para no depender de un status que
+    pudo quedar viejo.
+    """
+    query = {
+        "$or": [
+            {"estado_habilitacion": {"$exists": False}},
+            {"estado_habilitacion": ESTADO_APROBADO},
+        ]
+    }
+    docs = list(chofer_coleccion.find(query, {"password": 0}).limit(500))
+
+    # Viajes activos: driver_id -> trip_id/status. Si Postgres falla, el mapa
+    # sigue funcionando con el status de Garnet.
+    activos: dict[str, dict] = {}
+    try:
+        marcadores = ", ".join(["%s"] * len(ESTADOS_VIAJE_ACTIVO))
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(
+                "SELECT driver_id, trip_id, status FROM trips "
+                "WHERE status IN (%s) AND driver_id IS NOT NULL" % marcadores,
+                ESTADOS_VIAJE_ACTIVO,
+            )
+            for fila in cur.fetchall():
+                activos[str(fila["driver_id"])] = {
+                    "trip_id": fila.get("trip_id"),
+                    "status": fila.get("status"),
+                }
+            cur.close()
+    except Exception:
+        logger.warning("drivers/live: no se pudieron leer los viajes activos",
+                       exc_info=True)
+
+    # Una sola ida y vuelta a Garnet para toda la flota.
+    estados: dict[str, Optional[str]] = {}
+    posiciones: dict[str, Optional[str]] = {}
+    ttls: dict[str, Optional[int]] = {}
+    rumbos: dict[str, Optional[str]] = {}
+    try:
+        pipe = garnet.pipeline(transaction=False)
+        for doc in docs:
+            did = str(doc["_id"])
+            pipe.get("driver:status:%s" % did)
+            pipe.get("driver:pos:%s" % did)
+            pipe.ttl("driver:pos:%s" % did)
+            pipe.get("driver:bearing:%s" % did)
+        crudo = await pipe.execute()
+        for indice, doc in enumerate(docs):
+            did = str(doc["_id"])
+            base = indice * 4
+            estados[did] = crudo[base]
+            posiciones[did] = crudo[base + 1]
+            ttls[did] = crudo[base + 2]
+            rumbos[did] = crudo[base + 3]
+    except Exception:
+        logger.warning("drivers/live: Garnet no respondio; se devuelve la "
+                       "flota sin GPS", exc_info=True)
+
+    choferes = []
+    for doc in docs:
+        did = str(doc["_id"])
+        posicion = _posicion_desde_cache(posiciones.get(did))
+        viaje = activos.get(did)
+        estado = _estado_mapa(estados.get(did), posicion is not None,
+                              viaje is not None)
+        ttl = ttls.get(did)
+        ultima = None
+        if posicion is not None:
+            if isinstance(ttl, int) and ttl > 0:
+                ultima = max(0, TTL_POSICION_SEGUNDOS - ttl)
+            elif ttl == -1:
+                ultima = 0
+
+        rumbo = None
+        try:
+            if rumbos.get(did) is not None:
+                rumbo = round(float(rumbos[did]) % 360.0, 1)
+        except (TypeError, ValueError):
+            rumbo = None
+
+        choferes.append({
+            "driver_id": did,
+            "nombre": _nombre_persona(doc) or "Chófer sin nombre",
+            "telefono": doc.get("numero_de_telefono"),
+            "vehiculo": _vehiculo_de(doc) or None,
+            "matricula": (doc.get("vehicle") or {}).get("chapa"),
+            "status": (estados.get(did) or "").strip().lower() or None,
+            "estado": estado,
+            "lat": posicion[0] if posicion else None,
+            "lng": posicion[1] if posicion else None,
+            "bearing": rumbo,
+            "ttl_segundos": ttl if isinstance(ttl, int) else None,
+            "ultima_conexion_hace": ultima,
+            "en_viaje": viaje is not None,
+            "trip_id": viaje.get("trip_id") if viaje else None,
+            "trip_status": viaje.get("status") if viaje else None,
+        })
+
+    # Primero los que tienen GPS y luego por nombre, para que el mapa y la
+    # lista lateral coincidan.
+    choferes.sort(key=lambda c: (c["lat"] is None, (c["nombre"] or "").lower()))
+
+    conteo = {"disponible": 0, "en_viaje": 0, "ocupado": 0, "desconectado": 0}
+    for chofer in choferes:
+        conteo[chofer["estado"]] = conteo.get(chofer["estado"], 0) + 1
+
+    return {
+        "total": len(choferes),
+        "con_gps": sum(1 for c in choferes if c["lat"] is not None),
+        "disponibles": conteo["disponible"],
+        "en_viaje": conteo["en_viaje"],
+        "ocupados": conteo["ocupado"],
+        "desconectados": conteo["desconectado"],
+        "actualizado_at": datetime.utcnow().isoformat(),
+        "ttl_posicion_segundos": TTL_POSICION_SEGUNDOS,
+        "choferes": choferes,
+    }
+
+
 # ===================== MONITOR / CONTROL MANUAL DE VIAJES =====================
 
 ESTADOS_ACTIVOS = ("requested", "accepted", "driver_on_the_way",

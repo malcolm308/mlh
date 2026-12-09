@@ -203,6 +203,14 @@ class ApiClient:
             params["fecha"] = fecha
         return self._json("GET", "/admin/choferes/top", params=params)
 
+    def drivers_live(self) -> dict:
+        """Flota con posicion y estado para el mapa en vivo.
+
+        No se cachea en el panel: el mapa se refresca cada 10 s y necesita el
+        TTL real de `driver:pos` para saber si el GPS sigue vivo.
+        """
+        return self._json("GET", "/admin/drivers/live")
+
     # ---------------- perfil y gestion de admins ----------------
 
     def perfil_admin(self) -> dict:

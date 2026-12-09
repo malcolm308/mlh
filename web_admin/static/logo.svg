@@ -1,0 +1,5 @@
+<svg width="256" height="256" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RapiTaxi">
+  <rect width="64" height="64" rx="16" fill="#05070D"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15.25" stroke="#1E293B" stroke-width="1.5"/>
+  <path d="M37.5 6L18.5 35H30.5L24.5 58L46.5 27H34.5L37.5 6Z" fill="#FACC15"/>
+</svg>

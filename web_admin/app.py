@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -34,47 +35,136 @@ from tabs import billetera, choferes, configuracion, vehiculos, viajes
 from tabs import viajes_criticos
 from tabs import admins, clientes
 from tabs import campana
+from tabs import analytics, mapa_vivo, resumen
 
 # Pestañas permitidas por rol. `super_admin` ve TODO (incluida la de CRUD de
 # admins). Un rol de operador ve lo suyo; quien no tenga opcion, ve aviso.
+#
+# El orden es el aprobado para el rediseño: primero la operación del día,
+# después la gestión de personas/vehículos y al final marketing y sistema.
 TABS_BASE = [
-    ("🚨 Viajes críticos", viajes_criticos.render),
-    ("🚗 Vehículos", vehiculos.render),
-    ("🎁 Promociones y tarifas", configuracion.render),
-    ("🚀 Gestión de Promociones", campana.render),
-    ("🧑‍✈️ Chóferes", choferes.render),
-    ("💰 Billetera", billetera.render),
-    ("📊 Viajes", viajes.render),
-    ("👤 Clientes", clientes.render),
-    ("👥 Gestión de Admins", admins.render),
+    ("Resumen", resumen.render),
+    ("Viajes críticos", viajes_criticos.render),
+    ("Mapa en vivo", mapa_vivo.render),
+    ("Viajes", viajes.render),
+    ("Vehículos", vehiculos.render),
+    ("Chóferes", choferes.render),
+    ("Clientes", clientes.render),
+    ("Billetera", billetera.render),
+    ("Ingresos / Analytics", analytics.render),
+    ("Promociones y tarifas", configuracion.render),
+    ("Gestión de Promociones", campana.render),
+    ("Gestión de Admins", admins.render),
 ]
 
+TODAS_LAS_TABS = [t[0] for t in TABS_BASE]
+
 TABS_POR_ROL = {
-    "super_admin": [t[0] for t in TABS_BASE],
-    "trip_operator": ["🚨 Viajes críticos", "📊 Viajes"],
-    "user_operator": ["🚗 Vehículos", "🧑‍✈️ Chóferes", "👤 Clientes"],
-    "wallet_operator": ["💰 Billetera"],
+    "super_admin": TODAS_LAS_TABS,
+    "trip_operator": [
+        "Resumen", "Viajes críticos", "Mapa en vivo", "Viajes",
+        "Ingresos / Analytics",
+    ],
+    "user_operator": [
+        "Resumen", "Vehículos", "Chóferes", "Clientes", "Mapa en vivo",
+    ],
+    "wallet_operator": ["Resumen", "Billetera", "Ingresos / Analytics"],
 }
 
 # Nombre visible -> slug estable para `?tab=...`. Los emojis no van en la URL:
 # se verian escapados y el enlace dejaria de ser legible/compartible.
 TAB_SLUGS = {
-    "🚨 Viajes críticos": "criticos",
-    "🚗 Vehículos": "vehiculos",
-    "🎁 Promociones y tarifas": "promociones",
-    "🚀 Gestión de Promociones": "campana",
-    "🧑‍✈️ Chóferes": "choferes",
-    "💰 Billetera": "billetera",
-    "📊 Viajes": "viajes",
-    "👤 Clientes": "clientes",
-    "👥 Gestión de Admins": "admins",
+    "Resumen": "resumen",
+    "Viajes críticos": "criticos",
+    "Mapa en vivo": "mapa",
+    "Viajes": "viajes",
+    "Vehículos": "vehiculos",
+    "Chóferes": "choferes",
+    "Clientes": "clientes",
+    "Billetera": "billetera",
+    "Ingresos / Analytics": "analytics",
+    "Promociones y tarifas": "promociones",
+    "Gestión de Promociones": "campana",
+    "Gestión de Admins": "admins",
 }
 SLUG_A_TAB = {slug: nombre for nombre, slug in TAB_SLUGS.items()}
 
+# Alias de URL que se conservan para no romper enlaces guardados o compartidos.
+SLUG_ALIASES = {
+    "inicio": "Resumen",
+    "dashboard": "Resumen",
+    "ingresos": "Ingresos / Analytics",
+    "analitica": "Ingresos / Analytics",
+    "mapa-vivo": "Mapa en vivo",
+    "mapa_en_vivo": "Mapa en vivo",
+    "conductores": "Chóferes",
+    "pasajeros": "Clientes",
+    "promos": "Promociones y tarifas",
+}
+
+# Agrupación visual del sidebar. Cada grupo solo pinta las pestañas que el rol
+# tiene permitidas; si un grupo queda vacío, no se muestra.
+GRUPOS_NAV = [
+    ("Operación", ["Resumen", "Viajes críticos", "Mapa en vivo", "Viajes"]),
+    ("Gestión", ["Vehículos", "Chóferes", "Clientes", "Billetera"]),
+    ("Marketing y sistema", [
+        "Ingresos / Analytics", "Promociones y tarifas",
+        "Gestión de Promociones", "Gestión de Admins",
+    ]),
+]
+
+ICONOS_NAV = {
+    "Resumen": "▦",
+    "Viajes críticos": "⚠",
+    "Mapa en vivo": "◎",
+    "Viajes": "↗",
+    "Vehículos": "🚗",
+    "Chóferes": "🧑‍✈️",
+    "Clientes": "👤",
+    "Billetera": "💰",
+    "Ingresos / Analytics": "📈",
+    "Promociones y tarifas": "🎁",
+    "Gestión de Promociones": "🚀",
+    "Gestión de Admins": "👥",
+}
+
+# Sinónimos que acepta el buscador del topbar. Se comparan sin acentos ni
+# mayúsculas; el valor es el nombre exacto de la pestaña.
+BUSQUEDA_ALIAS = {
+    "inicio": "Resumen", "dashboard": "Resumen", "resumen": "Resumen",
+    "critico": "Viajes críticos", "criticos": "Viajes críticos",
+    "mapa": "Mapa en vivo", "en vivo": "Mapa en vivo",
+    "viaje": "Viajes", "viajes": "Viajes",
+    "vehiculo": "Vehículos", "vehiculos": "Vehículos", "carro": "Vehículos",
+    "chofer": "Chóferes", "choferes": "Chóferes",
+    "conductor": "Chóferes", "conductores": "Chóferes",
+    "cliente": "Clientes", "clientes": "Clientes",
+    "pasajero": "Clientes", "pasajeros": "Clientes",
+    "billetera": "Billetera", "saldo": "Billetera", "fondo": "Billetera",
+    "ingreso": "Ingresos / Analytics", "ingresos": "Ingresos / Analytics",
+    "analytics": "Ingresos / Analytics", "analitica": "Ingresos / Analytics",
+    "promocion": "Promociones y tarifas",
+    "promociones": "Promociones y tarifas",
+    "tarifa": "Promociones y tarifas", "tarifas": "Promociones y tarifas",
+    "campana": "Gestión de Promociones",
+    "promo": "Gestión de Promociones",
+    "admin": "Gestión de Admins", "admins": "Gestión de Admins",
+    "operadores": "Gestión de Admins",
+}
+
+
+def _normalizar_texto(texto: str) -> str:
+    """Minúsculas y sin acentos, para el buscador del topbar."""
+    plano = unicodedata.normalize("NFKD", (texto or "").lower())
+    return "".join(c for c in plano if not unicodedata.combining(c)).strip()
+
+
+_FAVICON = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "static", "favicon.png")
 
 st.set_page_config(
-    page_title="Rapitaxi · Administración",
-    page_icon="🚕",
+    page_title="RapiTaxi · Administración",
+    page_icon=_FAVICON if os.path.exists(_FAVICON) else "🚕",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -263,25 +353,29 @@ def _login() -> None:
     # Si se acaba de cerrar sesión, apaga el vigilante que quedó en la página.
     notificaciones.detener()
     st.markdown(
-        """
-        <div style="text-align:center; padding: 2.2rem 0 1.2rem;">
-          <div style="font-size:3rem; line-height:1;">🚕</div>
-          <h1 style="color:#ffc107; margin:.4rem 0 0;">RAPITAXI</h1>
-          <p style="color:#9fb3c8; margin:.2rem 0 0;">Panel de administración</p>
-        </div>
-        """,
+        '<div class="rt-login">%s<h1>RAPITAXI</h1>'
+        "<p>Panel de administración · Operación en tiempo real</p></div>"
+        % ui.logo_svg(64),
         unsafe_allow_html=True,
     )
 
     ui.mostrar_flash()
 
-    izquierda, centro, derecha = st.columns([1, 1.15, 1])
+    izquierda, centro, derecha = st.columns([1, 1.05, 1])
     with centro:
-        with st.form("form_login"):
-            email = st.text_input("Correo de administrador",
-                                  placeholder="admin@correo.com")
-            password = st.text_input("Contraseña", type="password")
-            entrar = st.form_submit_button("Entrar", type="primary")
+        with st.container(border=True):
+            st.markdown(
+                '<div class="rt-section-title">Iniciar sesión</div>'
+                '<div class="rt-section-sub">Accede con tu cuenta de '
+                "administrador.</div>",
+                unsafe_allow_html=True,
+            )
+            with st.form("form_login"):
+                email = st.text_input("Correo de administrador",
+                                      placeholder="admin@correo.com")
+                password = st.text_input("Contraseña", type="password")
+                entrar = st.form_submit_button("Entrar", type="primary",
+                                               use_container_width=True)
 
         st.caption("Servidor: %s" % get_api_base_url())
         st.caption(
@@ -325,9 +419,7 @@ def _cargar_rol(cliente: ApiClient) -> None:
 # ===================== PANEL =====================
 
 def _cabecera(api: ApiClient) -> None:
-    st.title("Panel de administración")
-    st.caption("Hoy es %s · Backend: %s"
-               % (ui.fecha_cuba().strftime("%d/%m/%Y"), get_api_base_url()))
+    """Resumen compacto del día, con las tarjetas del sistema visual."""
     ui.mostrar_flash()
 
     try:
@@ -339,12 +431,26 @@ def _cabecera(api: ApiClient) -> None:
                    % explicar_error(exc))
         return
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Viajes hoy", resumen.get("viajes", 0))
-    c2.metric("Completados", resumen.get("completados", 0))
-    c3.metric("Activos", resumen.get("activos", 0))
-    c4.metric("Facturado", ui.dinero(resumen.get("facturado")))
-    c5.metric("Chóferes", resumen.get("choferes", 0))
+    tarjetas = [
+        ("Viajes hoy", resumen.get("viajes", 0), "Solicitudes del día",
+         "accent", "🚕"),
+        ("Completados", resumen.get("completados", 0), "Viajes finalizados",
+         "emerald", "✓"),
+        ("Activos", resumen.get("activos", 0), "En curso ahora",
+         "sky", "●"),
+        ("Facturado", ui.dinero(resumen.get("facturado")), "Ingreso bruto",
+         "amber", "$"),
+        ("Chóferes", resumen.get("choferes", 0), "En la plataforma",
+         "violet", "🧑‍✈️"),
+    ]
+    columnas = st.columns(5)
+    for columna, (titulo, valor, detalle, tono, icono) in zip(columnas,
+                                                              tarjetas):
+        with columna:
+            st.markdown(
+                ui.tarjeta_metrica(titulo, valor, detalle, tono, icono),
+                unsafe_allow_html=True,
+            )
 
 
 def _resolver_pestana(permitidas: list[str]) -> str:
@@ -354,10 +460,12 @@ def _resolver_pestana(permitidas: list[str]) -> str:
     `session_state` (sobrevive a los reruns que dispara cada accion) -> la
     primera permitida para el rol.
 
-    Se llama ANTES de crear el widget. Asi un `st.rerun()` tras crear un
-    operador o aprobar un vehiculo NO devuelve al usuario a la primera pestana.
+    Se llama ANTES de crear los widgets de navegacion. Asi un `st.rerun()` tras
+    crear un operador o aprobar un vehiculo NO devuelve al usuario a la primera
+    pestana.
     """
-    por_url = SLUG_A_TAB.get((st.query_params.get("tab") or "").strip())
+    slug = (st.query_params.get("tab") or "").strip()
+    por_url = SLUG_A_TAB.get(slug) or SLUG_ALIASES.get(slug)
     guardada = st.session_state.get("pestana_activa")
     for candidata in (por_url, guardada):
         if candidata in permitidas:
@@ -367,66 +475,163 @@ def _resolver_pestana(permitidas: list[str]) -> str:
     return permitidas[0]
 
 
-def _al_cambiar_pestana() -> None:
-    """Refleja la pestana elegida en la URL para que un F5 no la pierda."""
-    slug = TAB_SLUGS.get(st.session_state.get("pestana_activa") or "")
-    if slug:
-        st.query_params["tab"] = slug
+def _resolver_busqueda(consulta: str,
+                       permitidas: list[str]) -> Optional[str]:
+    """Traduce lo escrito en el topbar al nombre de una pestana permitida."""
+    q = _normalizar_texto(consulta)
+    if not q:
+        return None
+
+    # 1) Coincidencia exacta con un alias conocido.
+    for alias, nombre in BUSQUEDA_ALIAS.items():
+        if q == _normalizar_texto(alias) and nombre in permitidas:
+            return nombre
+    # 2) Coincidencia exacta con el nombre visible.
+    for nombre in permitidas:
+        if q == _normalizar_texto(nombre):
+            return nombre
+    # 3) Coincidencia parcial con el nombre o con un alias.
+    for nombre in permitidas:
+        if q in _normalizar_texto(nombre):
+            return nombre
+    for alias, nombre in BUSQUEDA_ALIAS.items():
+        if q in _normalizar_texto(alias) and nombre in permitidas:
+            return nombre
+    return None
+
+
+def _al_buscar() -> None:
+    """Callback del buscador: cambia de pestana sin recargar la pagina."""
+    consulta = (st.session_state.get("busqueda_global") or "").strip()
+    permitidas = st.session_state.get("_tabs_permitidas") or []
+    if not consulta:
+        st.session_state.pop("_busqueda_sin_resultado", None)
+        return
+    destino = _resolver_busqueda(consulta, permitidas)
+    if destino:
+        st.session_state["pestana_activa"] = destino
+        st.query_params["tab"] = TAB_SLUGS.get(destino, "")
+        st.session_state.pop("_busqueda_sin_resultado", None)
+    else:
+        st.session_state["_busqueda_sin_resultado"] = consulta
+
+
+def _probar_aviso(api: ApiClient) -> None:
+    """Dispara un aviso de prueba y lo pinta en el navegador."""
+    try:
+        api.evento_prueba()
+    except ApiError as exc:
+        st.warning("No se pudo enviar el aviso: %s" % explicar_error(exc))
+        return
+    st.success("Aviso de prueba enviado. Debe sonar ahora mismo.")
+    # Además de dejarlo en el buzón (lo recoge el polling), se dispara ya para
+    # que la prueba no espere 15 s. La `clave` lleva la hora para que cada clic
+    # reinyecte el script: con un contenido idéntico Streamlit no lo ejecuta.
+    notificar(
+        "Prueba de aviso",
+        "Si ves esta notificación y suena el timbre, las alertas del panel "
+        "están funcionando.",
+        clave="prueba:%.6f" % time.time(),
+    )
+
+
+def _topbar(api: ApiClient, activa: str,
+            permitidas: list[str]) -> None:
+    """Cabecera superior: titulo, buscador, campana y avatar."""
+    st.session_state["_tabs_permitidas"] = permitidas
+
+    col_titulo, col_buscar, col_campana, col_avatar = st.columns(
+        [4.2, 2.1, 0.55, 0.55])
+
+    with col_titulo:
+        st.markdown(
+            '<div class="rt-topbar"><div>'
+            '<div class="rt-title">%s</div>'
+            '<div class="rt-subtitle">Hoy es %s · Backend %s</div>'
+            "</div></div>"
+            % (ui.esc(activa), ui.fecha_cuba().strftime("%d/%m/%Y"),
+               ui.esc(get_api_base_url())),
+            unsafe_allow_html=True,
+        )
+
+    with col_buscar:
+        st.text_input(
+            "Buscar sección",
+            placeholder="Buscar en el panel…",
+            label_visibility="collapsed",
+            key="busqueda_global",
+            on_change=_al_buscar,
+        )
+
+    with col_campana:
+        if st.button("🔔", key="btn_campana_topbar",
+                     help="Enviar un aviso de prueba"):
+            _probar_aviso(api)
+
+    with col_avatar:
+        st.markdown(
+            '<div class="rt-avatar-wrap"><div class="rt-avatar">%s</div></div>'
+            % ui.esc(ui.iniciales(api.admin_email)),
+            unsafe_allow_html=True,
+        )
+
+    sin_resultado = st.session_state.pop("_busqueda_sin_resultado", None)
+    if sin_resultado:
+        st.caption(
+            "No encontré una sección para «%s». Prueba con viajes, chóferes, "
+            "clientes, mapa o ingresos." % sin_resultado
+        )
 
 
 def _sidebar(api: ApiClient, permitidas: Optional[list[str]] = None) -> None:
     with st.sidebar:
-        st.markdown("## 🚕 Rapitaxi")
-        st.caption("Panel de administración")
-        st.markdown("**%s**" % (api.admin_email or "Administrador"))
-        st.caption(get_api_base_url())
-        # Render expone el commit desplegado. Si algun dia el panel "sigue
-        # fallando" tras un push, este texto dice si de verdad se actualizo.
-        _build = (os.getenv("RENDER_GIT_COMMIT") or "local")[:7]
-        st.caption("build %s" % _build)
-        st.divider()
+        st.markdown(ui.marca_html(38), unsafe_allow_html=True)
 
-        # Selector de seccion: sustituye al `st.tabs` estatico, que reiniciaba
-        # a la primera pestana en cada recarga. La eleccion vive en
-        # `session_state` (reruns) y en `?tab=` (F5, enlace compartido).
+        _build = (os.getenv("RENDER_GIT_COMMIT") or "local")[:7]
+        st.markdown(
+            '<div class="rt-sidebar-status">%s%s</div>'
+            '<div class="rt-sidebar-user">%s</div>'
+            % (ui.badge("Panel operativo", "emerald"),
+               ui.badge("build %s" % _build, "slate"),
+               ui.esc(api.admin_email or "Administrador")),
+            unsafe_allow_html=True,
+        )
+
+        # Navegacion agrupada en tres secciones. Se usan botones (no radio)
+        # para poder pintar el activo con el amarillo de la marca y conservar
+        # el orden aprobado sin pelearse con el DOM de Streamlit.
         if permitidas:
-            st.radio(
-                "Sección",
-                permitidas,
-                key="pestana_activa",
-                on_change=_al_cambiar_pestana,
-            )
+            activa = st.session_state.get("pestana_activa")
+            for grupo, items in GRUPOS_NAV:
+                visibles = [i for i in items if i in permitidas]
+                if not visibles:
+                    continue
+                st.markdown(
+                    '<div class="rt-nav-group">%s</div>' % ui.esc(grupo),
+                    unsafe_allow_html=True,
+                )
+                for nombre in visibles:
+                    icono = ICONOS_NAV.get(nombre, "")
+                    etiqueta = ("%s  %s" % (icono, nombre)).strip()
+                    if st.button(
+                        etiqueta,
+                        key="nav_%s" % TAB_SLUGS.get(nombre, nombre),
+                        use_container_width=True,
+                        type="primary" if nombre == activa else "secondary",
+                    ):
+                        st.session_state["pestana_activa"] = nombre
+                        st.query_params["tab"] = TAB_SLUGS.get(nombre, "")
+                        st.rerun()
             st.divider()
 
-        if st.button("🔄 Actualizar datos"):
+        if st.button("↻  Actualizar datos", key="btn_actualizar",
+                     use_container_width=True):
             ui.invalidar()
             st.rerun()
 
-        if st.button("🔔 Probar aviso", key="btn_probar_aviso"):
-            try:
-                api.evento_prueba()
-            except ApiError as exc:
-                ui.flash("warning", "No se pudo enviar el aviso: %s"
-                         % explicar_error(exc))
-                st.rerun()
-            else:
-                st.success("Aviso de prueba enviado. Debe sonar ahora mismo.")
-                # Además de dejarlo en el buzón (lo recoge el polling), se
-                # dispara ya para que la prueba no espere 15 s. La `clave`
-                # lleva la hora para que cada clic reinyecte el script: con un
-                # contenido idéntico Streamlit no lo volvería a ejecutar.
-                notificar(
-                    "Prueba de aviso",
-                    "Si ves esta notificación y suena el timbre, las alertas "
-                    "del panel están funcionando.",
-                    clave="prueba:%.6f" % time.time(),
-                )
-
-        st.caption(
-            "La primera vez pulsa la campana 🔔 de la esquina superior derecha "
-            "y permite las notificaciones: así los avisos llegan con sonido "
-            "aunque estés en otra pestaña."
-        )
+        if st.button("🔔  Probar aviso", key="btn_probar_aviso",
+                     use_container_width=True):
+            _probar_aviso(api)
 
         st.caption(
             "Viajes críticos se actualiza solo cada 10 s. Las demás pestañas "
@@ -434,7 +639,8 @@ def _sidebar(api: ApiClient, permitidas: Optional[list[str]] = None) -> None:
         )
         st.divider()
 
-        if st.button("Cerrar sesión"):
+        if st.button("Cerrar sesión", key="btn_logout",
+                     use_container_width=True):
             _cerrar_sesion(api)
             st.rerun()
 
@@ -485,13 +691,21 @@ def _panel(api: ApiClient) -> None:
 
     activa = _resolver_pestana(permitidas)
     _sidebar(api, permitidas)
+    _topbar(api, activa, permitidas)
 
-    try:
-        _cabecera(api)
-    except SesionExpirada as exc:
-        _manejar_sesion(exc)
+    # Resumen, Mapa en vivo y Analytics traen sus propias tarjetas; en las
+    # demás se mantiene la cabecera compacta del día como contexto.
+    if activa not in ("Resumen", "Mapa en vivo", "Ingresos / Analytics"):
+        try:
+            _cabecera(api)
+        except SesionExpirada as exc:
+            _manejar_sesion(exc)
 
-    st.divider()
+    st.markdown(
+        '<div style="height:1px;background:#1e293b;margin:1rem 0 1.2rem">'
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
     render_por_nombre = dict(TABS_BASE)
     _seguro(render_por_nombre[activa], api)
@@ -505,6 +719,8 @@ def main() -> None:
     # sesion.
     if st.session_state.pop("_olvidar_pestana", False):
         st.session_state.pop("pestana_activa", None)
+        st.session_state.pop("busqueda_global", None)
+        st.session_state.pop("_busqueda_sin_resultado", None)
     api = st.session_state.get("api")
     if api is None or not api.autenticado:
         api = _restaurar_sesion()
@@ -514,4 +730,5 @@ def main() -> None:
     _panel(api)
 
 
-main()
+if __name__ == "__main__":
+    main()

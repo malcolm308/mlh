@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css"
+      rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #020617; }
+  #mapa { position: absolute; inset: 0; }
+  .maplibregl-popup-content {
+    background: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 14px;
+    padding: 12px 14px;
+    font-family: Inter, -apple-system, Segoe UI, sans-serif;
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 24px 60px -30px #000;
+  }
+  .maplibregl-popup-tip { border-top-color: #0b1220; }
+  .maplibregl-popup-close-button {
+    color: #94a3b8;
+    font-size: 18px;
+    padding: 2px 8px;
+  }
+  .rt-marker {
+    width: 18px; height: 18px;
+    padding: 0;
+    border: 2px solid #020617;
+    border-radius: 50%;
+    background: var(--c, #94a3b8);
+    box-shadow: 0 0 0 2px rgba(2, 6, 23, .85), 0 6px 16px -4px #000;
+    cursor: pointer;
+    position: relative;
+  }
+  .rt-marker.pulse::after {
+    content: "";
+    position: absolute;
+    inset: -5px;
+    border-radius: 50%;
+    border: 2px solid var(--c, #34d399);
+    animation: rt-pulse 2s ease-out infinite;
+  }
+  @keyframes rt-pulse {
+    0% { transform: scale(.7); opacity: .85; }
+    100% { transform: scale(1.9); opacity: 0; }
+  }
+  .rt-leyenda {
+    position: absolute;
+    left: 12px; bottom: 12px;
+    z-index: 5;
+    display: flex; flex-wrap: wrap; gap: 10px;
+    padding: 8px 12px;
+    background: rgba(2, 6, 23, .86);
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+    color: #cbd5e1;
+    font: 600 11px Inter, -apple-system, Segoe UI, sans-serif;
+    backdrop-filter: blur(8px);
+  }
+  .rt-leyenda span { display: inline-flex; align-items: center; gap: 6px; }
+  .rt-leyenda i {
+    width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+  }
+  .rt-sin-gps {
+    position: absolute;
+    right: 12px; top: 58px;
+    z-index: 5;
+    padding: 8px 12px;
+    background: rgba(2, 6, 23, .86);
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+    color: #94a3b8;
+    font: 600 11px Inter, -apple-system, Segoe UI, sans-serif;
+    backdrop-filter: blur(8px);
+  }
+  .rt-full {
+    position: absolute;
+    right: 12px; top: 12px;
+    z-index: 6;
+    width: 36px; height: 36px;
+    padding: 0;
+    border-radius: 11px;
+    border: 1px solid #1e293b;
+    background: rgba(2, 6, 23, .86);
+    color: #e2e8f0;
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+  }
+  .rt-full:hover { background: #111c2e; border-color: #334155; }
+  .maplibregl-ctrl-group {
+    background: #0b1220;
+    border: 1px solid #1e293b;
+    box-shadow: none;
+  }
+  .maplibregl-ctrl-group button + button { border-top-color: #1e293b; }
+  .maplibregl-ctrl-icon { filter: invert(.8); }
+  .maplibregl-ctrl-scale {
+    background: rgba(2, 6, 23, .7);
+    border-color: #334155;
+    color: #94a3b8;
+  }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<button id="rt-full" class="rt-full" type="button" title="Pantalla completa">⛶</button>
+<div id="rt-sin-gps" class="rt-sin-gps" style="display:none"></div>
+<div class="rt-leyenda">
+  <span><i style="background:#34d399"></i>Disponible</span>
+  <span><i style="background:#fbbf24"></i>En viaje</span>
+  <span><i style="background:#fb7185"></i>Ocupado</span>
+  <span><i style="background:#94a3b8"></i>Sin señal</span>
+</div>
+<script>
+  // La pagina se sirve como archivo estatico (`/app/static/mapa.html`) para
+  // que MapLibre pueda crear su worker y descargar los mosaicos vectoriales.
+  // El panel pasa los datos por query string: `d` (JSON) y `s` (sin GPS).
+  const colores = {
+    disponible: "#34d399",
+    en_viaje: "#fbbf24",
+    ocupado: "#fb7185",
+    desconectado: "#94a3b8"
+  };
+  const etiquetas = {
+    disponible: "Disponible",
+    en_viaje: "En viaje",
+    ocupado: "Ocupado",
+    desconectado: "Sin señal"
+  };
+
+  function leerParametro(nombre) {
+    return new URLSearchParams(window.location.search).get(nombre);
+  }
+
+  let puntos = [];
+  try {
+    puntos = JSON.parse(leerParametro("d") || "[]");
+  } catch (e) {
+    puntos = [];
+  }
+
+  const sinGps = parseInt(leerParametro("s") || "0", 10);
+  const permitirFull = leerParametro("full") !== "0";
+  if (!permitirFull) {
+    document.getElementById("rt-full").style.display = "none";
+  }
+  if (sinGps > 0) {
+    const aviso = document.getElementById("rt-sin-gps");
+    aviso.textContent = sinGps + " sin GPS";
+    aviso.style.display = "";
+  }
+
+  const mapa = new maplibregl.Map({
+    container: "mapa",
+    style: "https://tiles.openfreemap.org/styles/liberty",
+    center: [-82.3666, 23.1136],
+    zoom: 11.6,
+    attributionControl: true
+  });
+  mapa.addControl(new maplibregl.NavigationControl({ showCompass: false }),
+                  "top-left");
+  mapa.addControl(new maplibregl.ScaleControl({ unit: "metric" }),
+                  "bottom-right");
+
+  // El mapa vive en un iframe de Streamlit. Para que "pantalla completa"
+  // ocupe toda la ventana hay que pedirla sobre el propio iframe
+  // (`window.frameElement`), no sobre el div interno: el div solo llenaria
+  // los 560 px del iframe.
+  const botonFull = document.getElementById("rt-full");
+  function documentoDePantalla() {
+    try {
+      if (window.parent && window.parent.document) return window.parent.document;
+    } catch (e) { /* iframe de otro origen: se usa el propio */ }
+    return document;
+  }
+  function actualizarBotonFull() {
+    const doc = documentoDePantalla();
+    const activo = !!doc.fullscreenElement;
+    botonFull.textContent = activo ? "✕" : "⛶";
+    botonFull.title = activo ? "Salir de pantalla completa"
+                             : "Pantalla completa";
+    setTimeout(function () { mapa.resize(); }, 120);
+  }
+  if (botonFull) {
+    botonFull.addEventListener("click", function () {
+      const doc = documentoDePantalla();
+      if (doc.fullscreenElement) {
+        doc.exitFullscreen().catch(function () {});
+        return;
+      }
+      const objetivo = window.frameElement || document.documentElement;
+      const pedido = objetivo.requestFullscreen
+        ? objetivo.requestFullscreen()
+        : document.documentElement.requestFullscreen();
+      if (pedido && pedido.catch) pedido.catch(function () {});
+    });
+    document.addEventListener("fullscreenchange", actualizarBotonFull);
+    try {
+      if (window.parent && window.parent.document) {
+        window.parent.document.addEventListener("fullscreenchange",
+                                                actualizarBotonFull);
+      }
+    } catch (e) { /* sin acceso al padre */ }
+  }
+
+  function contenidoPopup(p) {
+    const caja = document.createElement("div");
+    const titulo = document.createElement("div");
+    titulo.textContent = p.nombre;
+    titulo.style.cssText = "font-weight:700;font-size:13px;color:#f8fafc;";
+    caja.appendChild(titulo);
+
+    const estado = document.createElement("div");
+    estado.textContent = etiquetas[p.estado] || p.estado;
+    estado.style.cssText = "font-weight:600;margin-top:2px;color:"
+      + (colores[p.estado] || "#94a3b8") + ";";
+    caja.appendChild(estado);
+
+    [p.vehiculo, p.matricula, p.telefono].forEach(function (valor) {
+      if (!valor) return;
+      const linea = document.createElement("div");
+      linea.textContent = valor;
+      linea.style.cssText = "color:#94a3b8;margin-top:2px;";
+      caja.appendChild(linea);
+    });
+
+    const ultima = document.createElement("div");
+    ultima.textContent = "Última señal " + p.ultima;
+    ultima.style.cssText = "color:#64748b;margin-top:6px;font-size:11px;";
+    caja.appendChild(ultima);
+    return caja;
+  }
+
+  const limites = new maplibregl.LngLatBounds();
+  puntos.forEach(function (p) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "rt-marker" + (p.estado === "disponible" ? " pulse" : "");
+    el.style.setProperty("--c", colores[p.estado] || "#94a3b8");
+    el.title = p.nombre + " · " + (etiquetas[p.estado] || p.estado);
+
+    const popup = new maplibregl.Popup({ offset: 16, maxWidth: "240px" })
+      .setDOMContent(contenidoPopup(p));
+
+    new maplibregl.Marker({ element: el, anchor: "center" })
+      .setLngLat([p.lng, p.lat])
+      .setPopup(popup)
+      .addTo(mapa);
+    limites.extend([p.lng, p.lat]);
+  });
+
+  mapa.on("load", function () {
+    if (!limites.isEmpty()) {
+      mapa.fitBounds(limites, { padding: 56, maxZoom: 13.5, duration: 0 });
+    }
+  });
+</script>
+</body>
+</html>
