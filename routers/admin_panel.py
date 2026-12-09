@@ -1060,6 +1060,370 @@ async def choferes_en_vivo(admin: dict = Depends(require_admin)):
     }
 
 
+# ===================== ANALYTICS / ZONAS =====================
+
+RANGOS_ANALYTICS = {"7d": 7, "30d": 30, "90d": 90}
+
+
+def _rango_analytics(valor: Optional[str]):
+    """Normaliza `7d`/`30d`/`90d` (o `7`/`30`/`90`) a dias y fechas de Cuba."""
+    limpio = (valor or "30d").strip().lower()
+    dias = {"7d": 7, "7": 7, "30d": 30, "30": 30,
+            "90d": 90, "90": 90}.get(limpio)
+    if not dias:
+        raise HTTPException(
+            status_code=400,
+            detail="Rango invalido; use 7d, 30d o 90d")
+    fin = fecha_cuba()
+    inicio = fin - timedelta(days=dias - 1)
+    return "%dd" % dias, inicio, fin
+
+
+def _fila_analytics(fila: dict) -> dict:
+    """Convierte Decimal/fecha de Postgres a JSON del panel."""
+    salida = {}
+    for clave, valor in (fila or {}).items():
+        if isinstance(valor, datetime):
+            salida[clave] = valor.isoformat()
+        elif isinstance(valor, Decimal):
+            salida[clave] = float(valor)
+        elif isinstance(valor, date):
+            salida[clave] = str(valor)
+        else:
+            salida[clave] = valor
+    return salida
+
+
+def _top_pasajeros(inicio: date, fin: date, limite: int) -> list:
+    """Pasajeros con mas viajes completados en el rango."""
+    sql = """
+        SELECT client_id,
+               COUNT(*)                         AS viajes,
+               COALESCE(SUM(total_fare), 0)     AS facturado,
+               COALESCE(SUM(distance_km), 0)    AS km
+          FROM trips
+         WHERE (requested_at + %s)::date BETWEEN %s AND %s
+           AND status = 'completed'
+           AND client_id IS NOT NULL
+         GROUP BY client_id
+         ORDER BY viajes DESC, facturado DESC
+         LIMIT %s
+    """
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(sql, (_DESFASE_CUBA, inicio, fin, min(limite, 50)))
+        filas = [dict(r) for r in cur.fetchall()]
+        cur.close()
+
+    salida = []
+    for fila in filas:
+        cid = str(fila["client_id"])
+        nombre = None
+        telefono = None
+        try:
+            if ObjectId.is_valid(cid):
+                doc = cliente_coleccion.find_one({"_id": ObjectId(cid)},
+                                                 {"password": 0})
+                if doc:
+                    nombre = _nombre_persona(doc)
+                    telefono = (doc.get("numero_de_telefono")
+                                or doc.get("phone"))
+        except Exception:
+            logger.warning("analytics: no se pudo leer el cliente %s", cid,
+                           exc_info=True)
+        salida.append({
+            "client_id": cid,
+            "nombre": nombre or "Cliente sin nombre",
+            "telefono": telefono,
+            "viajes": int(fila.get("viajes") or 0),
+            "facturado": round(float(fila.get("facturado") or 0), 2),
+            "km": round(float(fila.get("km") or 0), 2),
+        })
+    return salida
+
+
+@router.get("/analytics")
+async def analytics(rango: str = "30d",
+                    admin: dict = Depends(require_admin)):
+    """Agregados del negocio para la vista Ingresos / Analytics.
+
+    Todo sale de Postgres en el rango pedido. La zona se resuelve contra la
+    tabla PostGIS `zones`; si esa migracion aun no esta aplicada, la respuesta
+    sigue siendo valida y solo omite el desglose por zona.
+    """
+    etiqueta, inicio, fin = _rango_analytics(rango)
+
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+
+        cur.execute(
+            """
+            SELECT COUNT(*)                                          AS viajes,
+                   COUNT(*) FILTER (WHERE status = 'completed')       AS completados,
+                   COUNT(*) FILTER (WHERE status = 'cancelled')       AS cancelados,
+                   COUNT(*) FILTER (WHERE status = 'expired')         AS expirados,
+                   COUNT(DISTINCT client_id)                          AS clientes,
+                   COUNT(DISTINCT driver_id) FILTER (
+                       WHERE status = 'completed' AND driver_id IS NOT NULL
+                   )                                                   AS choferes,
+                   COALESCE(SUM(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)                 AS facturado,
+                   COALESCE(AVG(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)                 AS ticket_promedio,
+                   COALESCE(SUM(distance_km) FILTER (
+                       WHERE status = 'completed'), 0)                 AS km
+              FROM trips
+             WHERE (requested_at + %s)::date BETWEEN %s AND %s
+            """,
+            (_DESFASE_CUBA, inicio, fin),
+        )
+        resumen = _fila_analytics(dict(cur.fetchone() or {}))
+
+        cur.execute(
+            """
+            SELECT (requested_at + %s)::date AS dia,
+                   COUNT(*)                                        AS viajes,
+                   COUNT(*) FILTER (WHERE status = 'completed')     AS completados,
+                   COALESCE(SUM(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)              AS facturado,
+                   COALESCE(AVG(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)              AS ticket_promedio
+              FROM trips
+             WHERE (requested_at + %s)::date BETWEEN %s AND %s
+             GROUP BY dia
+             ORDER BY dia
+            """,
+            (_DESFASE_CUBA, _DESFASE_CUBA, inicio, fin),
+        )
+        por_dia = [_fila_analytics(dict(r)) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT EXTRACT(HOUR FROM (requested_at + %s))::int AS hora,
+                   COUNT(*)                                    AS viajes
+              FROM trips
+             WHERE (requested_at + %s)::date BETWEEN %s AND %s
+             GROUP BY hora
+             ORDER BY hora
+            """,
+            (_DESFASE_CUBA, _DESFASE_CUBA, inicio, fin),
+        )
+        por_hora = [_fila_analytics(dict(r)) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT COALESCE(NULLIF(vehicle_type, ''), 'basico') AS tipo,
+                   COUNT(*)                                      AS viajes,
+                   COUNT(*) FILTER (WHERE status = 'completed')   AS completados,
+                   COALESCE(SUM(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)            AS facturado
+              FROM trips
+             WHERE (requested_at + %s)::date BETWEEN %s AND %s
+             GROUP BY tipo
+             ORDER BY viajes DESC
+            """,
+            (_DESFASE_CUBA, inicio, fin),
+        )
+        por_tipo = [_fila_analytics(dict(r)) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT COALESCE(NULLIF(payment_method, ''), 'Sin dato') AS metodo,
+                   COUNT(*)                                         AS viajes,
+                   COALESCE(SUM(total_fare) FILTER (
+                       WHERE status = 'completed'), 0)               AS facturado
+              FROM trips
+             WHERE (requested_at + %s)::date BETWEEN %s AND %s
+             GROUP BY metodo
+             ORDER BY viajes DESC
+            """,
+            (_DESFASE_CUBA, inicio, fin),
+        )
+        por_pago = [_fila_analytics(dict(r)) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT COUNT(*)                                  AS clientes,
+                   COUNT(*) FILTER (WHERE viajes >= 2)        AS recurrentes
+              FROM (
+                    SELECT client_id, COUNT(*) AS viajes
+                      FROM trips
+                     WHERE (requested_at + %s)::date BETWEEN %s AND %s
+                       AND status = 'completed'
+                       AND client_id IS NOT NULL
+                     GROUP BY client_id
+              ) sub
+            """,
+            (_DESFASE_CUBA, inicio, fin),
+        )
+        retencion = _fila_analytics(dict(cur.fetchone() or {}))
+        cur.close()
+
+    # Rellenar los dias sin viajes para que el grafico no tenga huecos.
+    por_dia_por_fecha = {str(f.get("dia")): f for f in por_dia}
+    dias = []
+    for i in range((fin - inicio).days + 1):
+        dia = inicio + timedelta(days=i)
+        fila = por_dia_por_fecha.get(str(dia), {})
+        dias.append({
+            "dia": str(dia),
+            "viajes": int(fila.get("viajes") or 0),
+            "completados": int(fila.get("completados") or 0),
+            "facturado": round(float(fila.get("facturado") or 0), 2),
+            "ticket_promedio": round(float(fila.get("ticket_promedio") or 0), 2),
+        })
+
+    por_zona = []
+    zonas_disponibles = True
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(
+                """
+                SELECT COALESCE(z.name, 'Fuera de zona') AS zona,
+                       COUNT(*)                          AS viajes,
+                       COALESCE(SUM(t.total_fare) FILTER (
+                           WHERE t.status = 'completed'), 0) AS facturado
+                  FROM trips t
+                  LEFT JOIN LATERAL (
+                        SELECT name
+                          FROM zones
+                         WHERE active
+                           AND ST_Contains(geom::geometry,
+                                           t.request_location::geometry)
+                         ORDER BY id
+                         LIMIT 1
+                  ) z ON TRUE
+                 WHERE (t.requested_at + %s)::date BETWEEN %s AND %s
+                   AND t.request_location IS NOT NULL
+                 GROUP BY COALESCE(z.name, 'Fuera de zona')
+                 ORDER BY viajes DESC
+                 LIMIT 12
+                """,
+                (_DESFASE_CUBA, inicio, fin),
+            )
+            por_zona = [_fila_analytics(dict(r)) for r in cur.fetchall()]
+            cur.close()
+    except psycopg2.errors.UndefinedTable:
+        zonas_disponibles = False
+    except Exception:
+        logger.warning("analytics: no se pudo agrupar por zona", exc_info=True)
+        zonas_disponibles = False
+
+    top = _top_pasajeros(inicio, fin, 10)
+
+    return {
+        "rango": etiqueta,
+        "desde": str(inicio),
+        "hasta": str(fin),
+        "resumen": resumen,
+        "por_dia": dias,
+        "por_hora": por_hora,
+        "por_tipo_vehiculo": por_tipo,
+        "por_pago": por_pago,
+        "por_zona": por_zona,
+        "zonas_disponibles": zonas_disponibles,
+        "top_pasajeros": top,
+        "retencion": {
+            "clientes": int(retencion.get("clientes") or 0),
+            "recurrentes": int(retencion.get("recurrentes") or 0),
+        },
+    }
+
+
+@router.get("/pasajeros/top")
+async def pasajeros_top(rango: str = "30d", limite: int = 10,
+                        admin: dict = Depends(require_admin)):
+    """Pasajeros con mas viajes completados en el rango."""
+    etiqueta, inicio, fin = _rango_analytics(rango)
+    return {
+        "rango": etiqueta,
+        "desde": str(inicio),
+        "hasta": str(fin),
+        "pasajeros": _top_pasajeros(inicio, fin, max(1, min(limite, 50))),
+    }
+
+
+class ZonaActivaIn(BaseModel):
+    active: bool
+
+
+@router.get("/zones")
+async def zonas(incluir_geojson: bool = False,
+                admin: dict = Depends(require_admin)):
+    """Zonas PostGIS con sus precios y estado.
+
+    Si la migracion `0002_zones_postgis.sql` aun no se aplico, devuelve una
+    lista vacia con `disponible=false` en vez de romper el panel.
+    """
+    columnas = """
+        code, name, active,
+        precio_km_zona_basico, precio_km_zona_confort,
+        precio_km_zona_triciclo, precio_km_zona_moto,
+        source, updated_at,
+        ST_NPoints(geom::geometry) AS puntos,
+        ROUND((ST_Area(geom) / 1000000.0)::numeric, 2) AS area_km2
+    """
+    if incluir_geojson:
+        columnas += ", ST_AsGeoJSON(geom::geometry) AS geojson"
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute("SELECT %s FROM zones ORDER BY name, code" % columnas)
+            filas = [dict(r) for r in cur.fetchall()]
+            cur.close()
+    except psycopg2.errors.UndefinedTable:
+        return {
+            "zonas": [],
+            "disponible": False,
+            "detalle": "La tabla zones no existe. Aplica la migracion "
+                       "0002_zones_postgis.sql.",
+        }
+
+    salida = []
+    for fila in filas:
+        item = _fila_analytics(fila)
+        if item.get("geojson") and isinstance(item["geojson"], str):
+            try:
+                item["geojson"] = json.loads(item["geojson"])
+            except ValueError:
+                item["geojson"] = None
+        salida.append(item)
+    return {"zonas": salida, "disponible": True}
+
+
+@router.put("/zones/{code}/active")
+async def activar_zona(code: str, datos: ZonaActivaIn,
+                       admin: dict = Depends(REQUIERE_OPERADOR_VIAJES)):
+    """Activa o desactiva una zona sin borrar su poligono ni sus precios."""
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(
+                """
+                UPDATE zones
+                   SET active = %s, updated_at = NOW()
+                 WHERE code = %s
+                 RETURNING code, name, active
+                """,
+                (datos.active, code),
+            )
+            fila = cur.fetchone()
+            conn.commit()
+            cur.close()
+    except psycopg2.errors.UndefinedTable:
+        raise HTTPException(
+            status_code=503,
+            detail="La tabla zones no esta disponible en la base de datos.")
+    if not fila:
+        raise HTTPException(status_code=404, detail="Zona no encontrada")
+    logger.info("Zona %s %s por %s", code,
+                "activada" if datos.active else "desactivada",
+                admin.get("email"))
+    return {"code": fila["code"], "name": fila["name"],
+            "active": bool(fila["active"])}
+
+
 # ===================== MONITOR / CONTROL MANUAL DE VIAJES =====================
 
 ESTADOS_ACTIVOS = ("requested", "accepted", "driver_on_the_way",

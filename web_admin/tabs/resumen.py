@@ -9,7 +9,16 @@ from __future__ import annotations
 
 from typing import Any
 
-import altair as alt
+try:
+    import altair as alt
+except Exception as exc:  # pragma: no cover - depende del entorno de deploy
+    # Un Altair incompatible no debe tumbar el panel entero: el resto de la
+    # vista (tarjetas, top de chóferes, viajes activos) sigue funcionando.
+    alt = None
+    _ERROR_ALTAIR = exc
+else:
+    _ERROR_ALTAIR = None
+
 import pandas as pd
 import streamlit as st
 
@@ -55,6 +64,9 @@ def _tarjetas(resumen: dict) -> None:
 
 
 def _grafico(dias: list[dict[str, Any]]) -> None:
+    if alt is None:
+        st.error("No se pudo cargar Altair: %s" % _ERROR_ALTAIR)
+        return
     if not dias:
         st.info("Todavía no hay viajes en los últimos días.")
         return

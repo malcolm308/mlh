@@ -211,6 +211,25 @@ class ApiClient:
         """
         return self._json("GET", "/admin/drivers/live")
 
+    # ---------------- analytics y zonas ----------------
+
+    def analytics(self, rango: str = "30d") -> dict:
+        """Agregados de ingresos, demanda y zonas para el rango pedido."""
+        return self._json("GET", "/admin/analytics", params={"rango": rango})
+
+    def pasajeros_top(self, rango: str = "30d", limite: int = 10) -> dict:
+        return self._json("GET", "/admin/pasajeros/top",
+                          params={"rango": rango, "limite": limite})
+
+    def zonas(self, incluir_geojson: bool = False) -> dict:
+        params = {"incluir_geojson": "true"} if incluir_geojson else None
+        return self._json("GET", "/admin/zones", params=params)
+
+    def cambiar_zona_activa(self, code: str, active: bool) -> dict:
+        return self._json(
+            "PUT", "/admin/zones/%s/active" % quote(code, safe=""),
+            json={"active": active})
+
     # ---------------- perfil y gestion de admins ----------------
 
     def perfil_admin(self) -> dict:
