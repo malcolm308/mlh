@@ -50,8 +50,10 @@ def _eje_y() -> alt.Axis:
 
 
 def _eje_x(formato: str | None = None) -> alt.Axis:
-    return alt.Axis(format=formato, labelColor="#94a3b8", grid=False,
-                    title=None)
+    # Altair 6 valida el esquema: `format=None` no es valido, hay que omitir
+    # la clave cuando no se pide un formato.
+    extra = {"format": formato} if formato else {}
+    return alt.Axis(labelColor="#94a3b8", grid=False, title=None, **extra)
 
 
 def _grafico_ingresos(dias: list[dict[str, Any]]) -> None:
