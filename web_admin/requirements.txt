@@ -1,15 +1,17 @@
 # Panel de administración web (Streamlit) de Rapitaxi.
 # El panel es solo un cliente HTTP de la API FastAPI: no necesita pymongo ni
 # psycopg2.
-streamlit>=1.39,<2
+# 1.67 fija `st.iframe` y es la version con la que se prueba el panel.
+streamlit>=1.67,<2
 streamlit-autorefresh>=1.0.1,<2
 # Persistencia del refresh token en cookie para sobrevivir a un F5.
 extra-streamlit-components>=0.1.71,<0.2
 requests>=2.31,<3
 pandas>=2.1,<3
-# Graficos del rediseno (Resumen, Analytics). Streamlit ya trae Altair, pero
-# se fija la version para que el panel no cambie de API al desplegar.
-altair>=5,<6
+# Graficos del rediseno (Resumen, Analytics). Altair 5.x genera
+# `TypedDict(closed=True)`, que falla al importar en Python 3.14 (Render);
+# Altair 6.x ya no usa ese argumento. Streamlit 1.67 acepta Altair <7.
+altair>=6,<7
 Pillow>=10.2,<13
 pillow-heif>=0.16,<2
 # Pedido en el encargo de notificaciones. Se instala, pero NO se importa:
