@@ -5,6 +5,8 @@ from routers.geo import (
     _arma_texto,
     _barrio_mostrable,
     _municipio_nominatim,
+    _provincia_contextos,
+    _provincia_nominatim,
 )
 
 
@@ -83,6 +85,56 @@ class TestMunicipioNominatim(unittest.TestCase):
             "country": "Cuba",
         }
         self.assertEqual(_municipio_nominatim(addr), "Santiago de Cuba")
+
+
+class TestProvinciaNominatim(unittest.TestCase):
+    def test_la_habana_sin_state_usa_el_iso(self):
+        # Nominatim deja `state` vacio en La Habana.
+        self.assertEqual(
+            _provincia_nominatim({"ISO3166-2-lvl4": "CU-03",
+                                  "country": "Cuba"}),
+            "La Habana")
+
+    def test_artemisa_usa_el_iso(self):
+        self.assertEqual(
+            _provincia_nominatim({"state": "Artemisa",
+                                  "ISO3166-2-lvl4": "CU-15"}),
+            "Artemisa")
+
+    def test_santiago_sin_state_usa_el_iso(self):
+        self.assertEqual(
+            _provincia_nominatim({"ISO3166-2-lvl4": "CU-13"}),
+            "Santiago de Cuba")
+
+    def test_fuera_de_cuba_cae_al_state(self):
+        self.assertEqual(
+            _provincia_nominatim({"state": "Florida",
+                                  "ISO3166-2-lvl4": "US-FL"}),
+            "Florida")
+
+    def test_sin_datos_no_inventa_provincia(self):
+        self.assertIsNone(_provincia_nominatim({}))
+
+
+class TestProvinciaMapTiler(unittest.TestCase):
+    def test_usa_el_contexto_etiquetado_como_provincia(self):
+        ctx = [
+            {"kind": "place", "text": "Centro Habana",
+             "place_designation": "municipality"},
+            {"kind": "place", "text": "La Habana",
+             "place_designation": "province"},
+        ]
+        self.assertEqual(_provincia_contextos(ctx), "La Habana")
+
+    def test_reconoce_la_provincia_por_el_texto(self):
+        ctx = [
+            {"kind": "place", "text": "Guanabacoa"},
+            {"kind": "place", "text": "Artemisa"},
+        ]
+        self.assertEqual(_provincia_contextos(ctx), "Artemisa")
+
+    def test_sin_contexto_no_inventa_provincia(self):
+        self.assertIsNone(_provincia_contextos([]))
 
 
 if __name__ == "__main__":

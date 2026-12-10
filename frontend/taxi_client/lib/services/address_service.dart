@@ -16,6 +16,7 @@ class Direccion {
   final String? numero;
   final String? barrio;
   final String? municipio;
+  final String? provincia;
 
   /// Las dos calles que cruzan, ya abreviadas ("11", "12").
   final List<String> entre;
@@ -29,6 +30,7 @@ class Direccion {
     this.numero,
     this.barrio,
     this.municipio,
+    this.provincia,
     this.entre = const [],
     this.origen = 'backend',
   });
@@ -77,13 +79,13 @@ class AddressService {
         .trim();
   }
 
-  /// Acota "calle, barrio, municipio, provincia, pais" hasta el barrio.
+  /// Acota "calle, barrio, municipio, provincia, pais" hasta el barrio (o el
+  /// municipio si no hay barrio) y agrega la provincia al final.
   ///
-  /// El backend ya devuelve el texto asi, pero se recorta tambien aqui para
-  /// que una version vieja del servidor no muestre la cadena completa. Si no
-  /// hay barrio util, la direccion termina en el municipio (corregido cuando
-  /// OSM lo trae mal, p. ej. Cayo Hueso o Villa I/II).
-  static String _acotar(String texto, String? barrio, String? municipio) {
+  /// El backend ya devuelve el texto acotado, pero se recorta tambien aqui
+  /// para que una version vieja del servidor no muestre la cadena completa.
+  static String _acotar(String texto, String? barrio, String? municipio,
+      [String? provincia]) {
     final partes = texto
         .split(',')
         .map((e) => e.trim())
@@ -96,7 +98,9 @@ class AddressService {
     final usarBarrio = b.isNotEmpty && !_barriosIgnorados.contains(b);
     if (usarBarrio) {
       final i = partes.indexWhere((p) => _normalizar(p) == b);
-      if (i >= 0) return partes.sublist(0, i + 1).join(', ');
+      if (i >= 0) {
+        return _conProvincia(partes.sublist(0, i + 1).join(', '), provincia);
+      }
       // El texto no traia el barrio: se inserta antes del municipio.
       final corte = m.isEmpty
           ? -1
@@ -104,7 +108,7 @@ class AddressService {
       final conBarrio = corte >= 0
           ? [...partes.sublist(0, corte), barrio!.trim()]
           : [...partes, barrio!.trim()];
-      return conBarrio.join(', ');
+      return _conProvincia(conBarrio.join(', '), provincia);
     }
 
     // Base: todo lo anterior al barrio o al municipio viejos.
@@ -119,7 +123,7 @@ class AddressService {
     if (destino != null &&
         destino.isNotEmpty &&
         _normalizar(destino) != b) {
-      return [...base, destino].join(', ');
+      return _conProvincia([...base, destino].join(', '), provincia);
     }
 
     // Ultimo recurso: quitar provincia/pais.
@@ -132,7 +136,21 @@ class AddressService {
         break;
       }
     }
-    return limpio.join(', ');
+    return _conProvincia(limpio.join(', '), provincia);
+  }
+
+  /// Agrega la provincia al final sin duplicarla si ya esta.
+  static String _conProvincia(String texto, String? provincia) {
+    final p = (provincia ?? '').trim();
+    if (p.isEmpty || texto.isEmpty) return texto;
+    final partes = texto
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (partes.isEmpty) return texto;
+    if (_normalizar(partes.last) == _normalizar(p)) return texto;
+    return '${partes.join(', ')}, $p';
   }
 
   static String _clave(LatLng p) =>
@@ -166,7 +184,9 @@ class AddressService {
       final j = await ApiClient.get(url);
       final barrio = j['barrio']?.toString();
       final municipio = j['municipio']?.toString();
-      final texto = _acotar((j['texto'] ?? '').toString(), barrio, municipio);
+      final provincia = j['provincia']?.toString();
+      final texto = _acotar(
+          (j['texto'] ?? '').toString(), barrio, municipio, provincia);
       if (texto.isEmpty) return null;
       return Direccion(
         texto: texto,
@@ -174,6 +194,7 @@ class AddressService {
         numero: j['numero']?.toString(),
         barrio: barrio,
         municipio: municipio,
+        provincia: provincia,
         entre: ((j['entre'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),
@@ -187,9 +208,13 @@ class AddressService {
   /// Respaldo: Nominatim desde el telefono (calle, sin las secundarias).
   static Future<Direccion> _deNominatim(LatLng p) async {
     final addr = await GeocodeService.reverse(p);
-    if (addr == null || addr.isEmpty) {
+    if (addr == null || addr.texto.isEmpty) {
       return const Direccion(texto: '', origen: 'nominatim');
     }
-    return Direccion(texto: _acotar(addr, null, null), origen: 'nominatim');
+    return Direccion(
+      texto: _acotar(addr.texto, null, null, addr.provincia),
+      provincia: addr.provincia,
+      origen: 'nominatim',
+    );
   }
 }

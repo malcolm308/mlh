@@ -15,6 +15,7 @@ class Direccion {
   final String? calle;
   final String? numero;
   final String? barrio;
+  final String? provincia;
 
   /// Las dos calles que cruzan, ya abreviadas ("11", "12").
   final List<String> entre;
@@ -27,6 +28,7 @@ class Direccion {
     this.calle,
     this.numero,
     this.barrio,
+    this.provincia,
     this.entre = const [],
     this.origen = 'backend',
   });
@@ -70,13 +72,16 @@ class AddressService {
       // calles puede tener que preguntar a Overpass, y ese camino tarda. Con
       // el import completo esto no pasa y responde en un par de segundos.
       final j = await ApiClient.get(url);
-      final texto = (j['texto'] ?? '').toString();
+      final provincia = j['provincia']?.toString();
+      final texto = _conProvincia(
+          (j['texto'] ?? '').toString(), provincia);
       if (texto.isEmpty) return null;
       return Direccion(
         texto: texto,
         calle: j['calle']?.toString(),
         numero: j['numero']?.toString(),
         barrio: j['barrio']?.toString(),
+        provincia: provincia,
         entre: ((j['entre'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),
@@ -85,6 +90,20 @@ class AddressService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Agrega la provincia al final sin duplicarla si ya esta.
+  static String _conProvincia(String texto, String? provincia) {
+    final p = (provincia ?? '').trim();
+    if (p.isEmpty || texto.isEmpty) return texto;
+    final partes = texto
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (partes.isEmpty) return texto;
+    if (partes.last.toLowerCase() == p.toLowerCase()) return texto;
+    return '${partes.join(', ')}, $p';
   }
 
   /// Respaldo: Nominatim desde el telefono (calle, sin las secundarias).

@@ -48,6 +48,7 @@ import '../widgets/cancel_reason_dialog.dart';
 import '../widgets/cancel_trip_dialog.dart';
 import '../widgets/trip_info_panel.dart';
 import '../widgets/ui/glass_sheet.dart';
+import '../widgets/ui/scrollable_address.dart';
 import '../widgets/ui/warning_box.dart';
 import 'blocked_passengers_screen.dart';
 import 'bonificaciones_screen.dart';
@@ -4447,7 +4448,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     final p = pickup ? o.pickup : o.dropoff;
     if (p == null) return const SizedBox.shrink();
     final addr = _addressOf(o, pickup: pickup);
-    return Text(
+    return ScrollableAddress(
       addr ?? 'Ubicación seleccionada en el mapa',
       style: const TextStyle(color: text, fontSize: 13),
     );
@@ -4736,10 +4737,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                         ),
                       ),
                       const SizedBox(height: 2),
-                      Text(
+                      ScrollableAddress(
                         'Recogida: ${recogida.isEmpty ? "dirección en el mapa" : recogida}',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: muted, fontSize: 12),
                       ),
                       const SizedBox(height: 2),

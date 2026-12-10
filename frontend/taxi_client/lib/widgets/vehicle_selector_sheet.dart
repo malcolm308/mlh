@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import 'ui/glass_sheet.dart';
 import 'ui/pill_button.dart';
+import 'ui/scrollable_address.dart';
 
 /// Muestra centimos solo cuando el precio los tiene (805.31) y enteros cuando
 /// no (805). Redondear siempre a 0 decimales escondia el 10 % de descuento:
@@ -932,14 +933,12 @@ class _AddressRow extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 2),
-              Text(
+              ScrollableAddress(
                 address,
                 style: const TextStyle(
                   fontSize: 13,
                   color: Color(0xFF1F2937),
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
               ),
             ],
           ),

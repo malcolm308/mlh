@@ -32,6 +32,7 @@ import '../widgets/location_picker/suggestions_dropdown.dart';
 import '../widgets/menu_lateral_cliente.dart';
 import '../widgets/ui/glass_sheet.dart';
 import '../widgets/ui/pill_button.dart';
+import '../widgets/ui/scrollable_address.dart';
 import '../widgets/vehicle_selector_sheet.dart';
 import 'blocked_drivers_screen.dart';
 import 'client_fondo_screen.dart';
@@ -2275,23 +2276,33 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
                   ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    _buscandoCentro
-                        ? 'Buscando dirección...'
-                        : (direccion.isNotEmpty
-                            ? direccion
-                            : 'Mueve el mapa para elegir el punto'),
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      height: 1.25,
-                      fontWeight: FontWeight.w600,
-                      color: _centroError != null
-                          ? AppColors.error
-                          : AppColors.tinta,
-                    ),
-                  ),
+                  child: _buscandoCentro
+                      ? Text(
+                          'Buscando dirección...',
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.25,
+                            fontWeight: FontWeight.w600,
+                            color: _centroError != null
+                                ? AppColors.error
+                                : AppColors.tinta,
+                          ),
+                        )
+                      : ScrollableAddress(
+                          direccion.isNotEmpty
+                              ? direccion
+                              : 'Mueve el mapa para elegir el punto',
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.25,
+                            fontWeight: FontWeight.w600,
+                            color: _centroError != null
+                                ? AppColors.error
+                                : AppColors.tinta,
+                          ),
+                        ),
                 ),
               ],
             ),
@@ -2308,10 +2319,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
                     size: 14, color: AppColors.exito),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
+                  child: ScrollableAddress(
                     'Recogida: $recogida',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
                       color: AppColors.secundario,

@@ -372,6 +372,29 @@ MUNICIPIO_POR_BARRIO = {
     "villa iv": "Guanabacoa",
 }
 
+# Provincias de Cuba por codigo ISO 3166-2. Nominatim no siempre manda
+# `state` (La Habana y Santiago de Cuba salen con state vacio), pero el
+# codigo ISO si viene y es fiable. Es la fuente principal de la provincia.
+PROVINCIAS_CUBA = {
+    "CU-01": "Pinar del Río",
+    "CU-02": "La Habana",
+    "CU-03": "La Habana",
+    "CU-04": "Matanzas",
+    "CU-05": "Villa Clara",
+    "CU-06": "Cienfuegos",
+    "CU-07": "Sancti Spíritus",
+    "CU-08": "Ciego de Ávila",
+    "CU-09": "Camagüey",
+    "CU-10": "Las Tunas",
+    "CU-11": "Holguín",
+    "CU-12": "Granma",
+    "CU-13": "Santiago de Cuba",
+    "CU-14": "Guantánamo",
+    "CU-15": "Artemisa",
+    "CU-16": "Mayabeque",
+    "CU-99": "Isla de la Juventud",
+}
+
 # Barrios que OSM inventa para repartos y que al pasajero no le dicen nada.
 # Si aparecen, la direccion termina en el municipio (Guanabacoa, etc.).
 BARRIOS_IGNORADOS = {"villa", "villa i", "villa ii", "villa iii", "villa iv"}
@@ -410,6 +433,22 @@ def _municipio_nominatim(addr: Dict) -> Optional[str]:
              "county")
 
 
+def _provincia_nominatim(addr: Dict) -> Optional[str]:
+    """Provincia del `address` de Nominatim.
+
+    En Cuba `state` falta para La Habana y Santiago de Cuba, asi que se usa
+    el codigo ISO 3166-2 cuando esta. Si no hay codigo conocido, se acepta
+    `state` (fuera de Cuba suele venir bien).
+    """
+    iso = str(addr.get("ISO3166-2-lvl4") or "").strip().upper()
+    if iso in PROVINCIAS_CUBA:
+        return PROVINCIAS_CUBA[iso]
+    estado = addr.get("state")
+    if estado:
+        return str(estado).strip()
+    return None
+
+
 def _nominatim(lat: float, lon: float) -> Dict:
     try:
         r = requests.get(NOMINATIM, params={
@@ -435,6 +474,7 @@ def _nominatim(lat: float, lon: float) -> Dict:
         # El municipio se resuelve aparte porque OSM lo reparte entre varios
         # campos y `municipality` no siempre es el correcto.
         "municipio": _municipio_nominatim(addr),
+        "provincia": _provincia_nominatim(addr),
     }
 
 
@@ -464,12 +504,40 @@ def _municipio_contextos(contextos: List[Dict]) -> Optional[str]:
     return None
 
 
+def _provincia_contextos(contextos: List[Dict]) -> Optional[str]:
+    """Provincia de un `context` de MapTiler.
+
+    El nombre del campo varia segun la zona (`province`, `state`, `region`).
+    Si no viene etiquetado, se reconoce por el texto contra las provincias
+    cubanas conocidas.
+    """
+    por_tipo: Dict[str, str] = {}
+    for ctx in contextos or []:
+        if ctx.get("kind") not in ("place", "virtual_place"):
+            continue
+        texto = (ctx.get("text") or "").strip()
+        if not texto:
+            continue
+        tipo = (ctx.get("place_designation") or "").strip().lower()
+        if tipo and tipo not in por_tipo:
+            por_tipo[tipo] = texto
+    for tipo in ("province", "state", "region"):
+        if por_tipo.get(tipo):
+            return por_tipo[tipo]
+    conocidas = {_normaliza(p) for p in PROVINCIAS_CUBA.values()}
+    for ctx in contextos or []:
+        texto = (ctx.get("text") or "").strip()
+        if texto and _normaliza(texto) in conocidas:
+            return texto
+    return None
+
+
 def _maptiler_reverse(
     lat: float, lon: float,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Devuelve (calle_principal, barrio, municipio) desde MapTiler."""
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Devuelve (calle_principal, barrio, municipio, provincia) de MapTiler."""
     if not MAPTILER_API_KEY:
-        return None, None, None
+        return None, None, None, None
     url = "https://api.maptiler.com/geocoding/%.6f,%.6f.json" % (lon, lat)
     try:
         with httpx.Client(timeout=GEO_TIMEOUT_S) as cliente:
@@ -480,7 +548,7 @@ def _maptiler_reverse(
         r.raise_for_status()
         features = (r.json() or {}).get("features") or []
         if not features:
-            return None, None, None
+            return None, None, None, None
         f = features[0]
         street = (f.get("text") or "").strip() or None
         barrio = None
@@ -502,9 +570,10 @@ def _maptiler_reverse(
         if barrio and " " in barrio:
             barrio = barrio.split()[0]
         municipio = _municipio_contextos(f.get("context") or [])
-        return street, barrio, municipio
+        provincia = _provincia_contextos(f.get("context") or [])
+        return street, barrio, municipio, provincia
     except Exception:
-        return None, None, None
+        return None, None, None, None
 
 
 def _maptiler_calles_cerca(lat: float, lon: float) -> List[str]:
@@ -523,7 +592,7 @@ def _maptiler_calles_cerca(lat: float, lon: float) -> List[str]:
     nombres = []
     vistos = set()
     for la, lo in puntos:
-        street, _, _ = _maptiler_reverse(la, lo)
+        street, _, _, _ = _maptiler_reverse(la, lo)
         if street and _normaliza(street) not in vistos:
             vistos.add(_normaliza(street))
             nombres.append(street)
@@ -2029,12 +2098,17 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
         # Fuera del area de tiles (ej. Guanabo): no hay malla local, pero el
         # geocodificador de MapTiler cubre mas area. Se intenta aqui antes de
         # rechazar y NUNCA se devuelven coordenadas crudas.
-        clave = "%.5f,%.5f|%d" % (lat, lon, 1 if numero else 0)
+        clave = "%.5f,%.5f|%d|v2" % (lat, lon, 1 if numero else 0)
         guardada = _de_cache(clave)
         if guardada is not None:
             return guardada
-        mt_street, mt_barrio, mt_municipio = _maptiler_reverse(lat, lon)
+        mt_street, mt_barrio, mt_municipio, mt_provincia = _maptiler_reverse(
+            lat, lon)
         if mt_street:
+            if not mt_provincia:
+                # MapTiler no siempre etiqueta la provincia; Nominatim la
+                # resuelve por ISO 3166-2 en Cuba.
+                mt_provincia = _nominatim(lat, lon).get("provincia")
             cruces = _abrevia(
                 mt_street, _maptiler_transversales(mt_street, lat, lon))
             texto = _arma_texto(mt_street, None, cruces, mt_barrio,
@@ -2044,7 +2118,7 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
             respuesta = {
                 "ok": True, "texto": texto, "calle": mt_street,
                 "numero": None, "barrio": mt_barrio,
-                "municipio": mt_municipio,
+                "municipio": mt_municipio, "provincia": mt_provincia,
                 "entre": cruces,
                 "origen": "maptiler", "dist_calle": None, "cache": False,
             }
@@ -2064,16 +2138,18 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
                 "ok": True, "texto": texto, "calle": base_nom["calle"],
                 "numero": None, "barrio": base_nom["barrio"],
                 "municipio": base_nom.get("municipio"),
+                "provincia": base_nom.get("provincia"),
                 "entre": [], "origen": "nominatim", "dist_calle": None,
                 "cache": False,
             }
             _a_cache(clave, respuesta)
             return respuesta
         return {"ok": False, "texto": "", "calle": None, "numero": None,
-                "barrio": None, "municipio": None, "entre": [], "cache": False,
+                "barrio": None, "municipio": None, "provincia": None,
+                "entre": [], "cache": False,
                 "motivo": "fuera del area del mapa"}
 
-    clave = "%.5f,%.5f|%d" % (lat, lon, 1 if numero else 0)
+    clave = "%.5f,%.5f|%d|v2" % (lat, lon, 1 if numero else 0)
     guardada = _de_cache(clave)
     if guardada is not None:
         return guardada
@@ -2092,13 +2168,15 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
     mt_street = None
     mt_barrio = None
     mt_municipio = None
+    mt_provincia = None
     mt_cruces = []
     if not medidas:
-        s_mt, b_mt, m_mt = _maptiler_reverse(lat, lon)
+        s_mt, b_mt, m_mt, p_mt = _maptiler_reverse(lat, lon)
         if s_mt:
             mt_street = s_mt
             mt_barrio = b_mt
             mt_municipio = m_mt
+            mt_provincia = p_mt
             mt_cruces = _maptiler_transversales(mt_street, lat, lon)
             origen = "maptiler"
 
@@ -2106,10 +2184,12 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
     n_casa = None
     barrio = base["barrio"]
     municipio = base.get("municipio")
+    provincia = base.get("provincia")
     if mt_street:
         calle = mt_street
         barrio = mt_barrio or base["barrio"]
         municipio = mt_municipio or base.get("municipio")
+        provincia = mt_provincia or provincia
         cruces = _abrevia(calle, mt_cruces)
         texto = _arma_texto(calle, n_casa, cruces, barrio, municipio)
         if not texto:
@@ -2142,6 +2222,7 @@ def direccion(lat: float = Query(..., ge=-90, le=90),
         "numero": n_casa,
         "barrio": barrio,
         "municipio": municipio,
+        "provincia": provincia,
         "entre": cruces,
         "origen": origen,
         "dist_calle": round(principal["dist"], 1) if principal else None,

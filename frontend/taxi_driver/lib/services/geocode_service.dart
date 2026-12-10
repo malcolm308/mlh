@@ -15,6 +15,35 @@ import 'api_client.dart';
 class GeocodeService {
   static const String _userAgent = 'RapiTaxi/1.0 (flutter taxi_driver)';
 
+  /// Provincias de Cuba por codigo ISO 3166-2 (Nominatim no siempre manda
+  /// `state`, p. ej. en La Habana y Santiago de Cuba).
+  static const Map<String, String> _provincias = {
+    'CU-01': 'Pinar del Río',
+    'CU-02': 'La Habana',
+    'CU-03': 'La Habana',
+    'CU-04': 'Matanzas',
+    'CU-05': 'Villa Clara',
+    'CU-06': 'Cienfuegos',
+    'CU-07': 'Sancti Spíritus',
+    'CU-08': 'Ciego de Ávila',
+    'CU-09': 'Camagüey',
+    'CU-10': 'Las Tunas',
+    'CU-11': 'Holguín',
+    'CU-12': 'Granma',
+    'CU-13': 'Santiago de Cuba',
+    'CU-14': 'Guantánamo',
+    'CU-15': 'Artemisa',
+    'CU-16': 'Mayabeque',
+    'CU-99': 'Isla de la Juventud',
+  };
+
+  static String? _provincia(Map<String, dynamic> addr) {
+    final iso = (addr['ISO3166-2-lvl4'] ?? '').toString().trim().toUpperCase();
+    if (_provincias.containsKey(iso)) return _provincias[iso];
+    final state = (addr['state'] ?? '').toString().trim();
+    return state.isEmpty ? null : state;
+  }
+
   static final Map<String, String> _cache = {};
   static DateTime _lastRequest = DateTime.fromMillisecondsSinceEpoch(0);
   static Future<void> _pending = Future.value();
@@ -48,9 +77,14 @@ class GeocodeService {
     final roadPart = (road != null && num != null && num.isNotEmpty)
         ? '$road $num'
         : road;
+    final provincia = _provincia(addr);
     final parts = <String>[
       ?roadPart,
       if (suburb?.isNotEmpty ?? false) ?suburb,
+      if (provincia != null &&
+          provincia.isNotEmpty &&
+          !(suburb?.toLowerCase() ?? '').contains(provincia.toLowerCase()))
+        provincia,
     ];
     final joined = parts.join(', ');
     return joined.isEmpty ? null : joined;

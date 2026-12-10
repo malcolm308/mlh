@@ -24,6 +24,14 @@ class GeoPlace {
   LatLng get point => LatLng(lat, lng);
 }
 
+/// Direccion inversa cruda del backend, con la provincia aparte.
+class ReverseAddress {
+  final String texto;
+  final String? provincia;
+
+  const ReverseAddress(this.texto, {this.provincia});
+}
+
 /// Servicio de geocodificación basado en backend propio (/geo/buscar).
 class GeocodeService {
   static final Map<String, List<GeoPlace>> _cache = {};
@@ -386,7 +394,7 @@ class GeocodeService {
     return out.take(limit).toList();
   }
 
-  static Future<String?> reverse(LatLng p) async {
+  static Future<ReverseAddress?> reverse(LatLng p) async {
     try {
       final res = await _guarded(
         () => ApiClient.get('/geo/direccion?lat=${p.latitude}&lon=${p.longitude}'),
@@ -394,7 +402,12 @@ class GeocodeService {
       if (res is! Map<String, dynamic>) return null;
       if (res['ok'] != true) return null;
       final texto = res['texto']?.toString() ?? res['calle']?.toString();
-      return texto?.isNotEmpty == true ? texto : null;
+      if (texto == null || texto.isEmpty) return null;
+      final provincia = res['provincia']?.toString().trim();
+      return ReverseAddress(
+        texto,
+        provincia: (provincia == null || provincia.isEmpty) ? null : provincia,
+      );
     } on ApiException {
       return null;
     }

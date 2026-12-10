@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/ui/pill_button.dart';
+import '../widgets/ui/scrollable_address.dart';
 
 class FavoriteLocationsScreen extends StatefulWidget {
   final ApiService api;
@@ -297,10 +298,8 @@ class _FavoriteLocationsScreenState extends State<FavoriteLocationsScreen> {
                                         ),
                                       ),
                                       if (fav['direccion'] != null)
-                                        Text(
-                                          fav['direccion'],
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
+                                        ScrollableAddress(
+                                          '${fav['direccion']}',
                                           style: const TextStyle(
                                             fontSize: 12,
                                             color: AppColors.secundario,

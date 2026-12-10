@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'agency_bolt.dart';
 import 'picker_palette.dart';
+import '../ui/scrollable_address.dart';
 
 /// Hoja inferior blanca y compacta de las fases de recogida y destino.
 ///
@@ -181,10 +182,8 @@ class _CambioDireccion extends StatelessWidget {
             const SizedBox(width: 8),
           ],
           Expanded(
-            child: Text(
+            child: ScrollableAddress(
               mostrado,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w700,
@@ -236,10 +235,8 @@ class _RecapRecogida extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 1),
-                  Text(
+                  ScrollableAddress(
                     direccion,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,

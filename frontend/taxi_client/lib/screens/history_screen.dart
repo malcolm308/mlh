@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/ui/glass_sheet.dart';
+import '../widgets/ui/scrollable_address.dart';
 
 /// Historial de viajes enriquecido con datos del chofer y vehículo.
 class HistoryScreen extends StatefulWidget {
@@ -419,12 +420,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                             Padding(
                                               padding: const EdgeInsets.only(
                                                   top: 2),
-                                              child: Text(
+                                              child: ScrollableAddress(
                                                 '${trip['request_address'] ?? ''}'
                                                 '${trip['request_address']?.toString().isNotEmpty == true && trip['dropoff_address']?.toString().isNotEmpty == true ? '  →  ' : ''}'
                                                 '${trip['dropoff_address'] ?? ''}',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
                                                 style: const TextStyle(
                                                   fontSize: 12,
                                                   color: AppColors.secundario,

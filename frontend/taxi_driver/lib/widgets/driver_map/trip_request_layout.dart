@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'driver_map_theme.dart';
+import '../ui/scrollable_address.dart';
 
 class TripRequestOverlay extends StatelessWidget {
   const TripRequestOverlay({
@@ -725,10 +726,8 @@ class _StopText extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 4),
-        Text(
+        ScrollableAddress(
           direccion.isEmpty ? 'Ubicación en el mapa' : direccion,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
           style: DriverMapTypography.style(
             size: 12,
             weight: FontWeight.w800,
