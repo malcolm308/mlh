@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
-    show debugPrint, kIsWeb, visibleForTesting;
+    show ValueListenable, debugPrint, kIsWeb, visibleForTesting;
 import 'package:flutter/scheduler.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
 
@@ -12,6 +12,7 @@ import 'calle_cercana_service.dart';
 import 'camara_libre.dart';
 import 'filtro_gps.dart';
 import 'heading_filter.dart';
+import 'heading_provider.dart';
 import 'location_service.dart';
 import 'map_matching_service.dart';
 import 'traza_fichero.dart';
@@ -42,8 +43,11 @@ enum ModoNavegacion {
 ///  * hay que arbitrar los gestos del usuario: si el chofer toca el mapa, el
 ///    servicio suelta la camara y espera al boton de recentrar.
 class NavigationModeService {
-  NavigationModeService({required TickerProvider vsync})
-    : _ticker = vsync.createTicker(_callbackTic);
+  NavigationModeService({
+    required TickerProvider vsync,
+    HeadingProvider? heading,
+  }) : _ticker = vsync.createTicker(_callbackTic),
+       _heading = heading ?? HeadingProvider();
 
   /// Un único [Ticker] para camara y marcador.
   ///
@@ -131,9 +135,6 @@ class NavigationModeService {
   /// el punto no parezca congelado entre dos fixes y no lo sacan del barrio.
   static const double _avanceFueraRutaMaximoMetros = 30.0;
 
-  /// Velocidad maxima usada para el avance estimado (54 km/h).
-  static const double _velocidadMaximaExtrapoladaKmh = 54.0;
-
   /// A partir de aqui se considera que la senal GPS esta debil.
   static const double _avisoGpsDebilSegundos = 1.5;
 
@@ -170,9 +171,14 @@ class NavigationModeService {
   /// mientras el mapa miraba por otro. 0.22 llega al 90 % del giro en ~160 ms.
   static const double _respuestaRotacion = 0.22;
 
-  /// Si el error angular es grande, se acelera todavía más la rotación.
-  static const double _giroCamaraGrados = 12.0;
-  static const double _respuestaGiroCamara = 0.45;
+  /// Rapidez maxima con la que la camara puede girar, en grados por segundo.
+  ///
+  /// Antes, cualquier error mayor de 12 grados se corregia al 45 % POR FRAME:
+  /// un giro de 90 grados se completaba en ~4 frames (66 ms). Eso, sumado a que
+  /// el rumbo llegaba de golpe, era el "salto" que se veia en las esquinas.
+  /// Con 110 grados/s el mismo giro tarda ~0,8 s y se ve como un barrido por la
+  /// curva; las correcciones pequenas siguen siendo inmediatas.
+  static const double _velocidadAngularMaximaGradosPorSegundo = 110.0;
 
   final Ticker _ticker;
 
@@ -263,6 +269,47 @@ class NavigationModeService {
   /// circular. Es la UNICA fuente de orientacion durante el viaje.
   final RumboMovimiento _rumboGps = RumboMovimiento();
 
+  /// Fuente unica del rumbo: ruta, calle anclada, IMU o GPS adaptativo.
+  ///
+  /// Vive aqui y no en la pantalla para que la cascada se resuelva igual con
+  /// viaje y sin el, y para que el giroscopio tenga un solo consumidor.
+  final HeadingProvider _heading;
+
+  /// Engancha el giroscopio (o cualquier stream inyectado en pruebas).
+  void conectarGiroscopio(Stream<MuestraGiro> muestras) {
+    _heading.conectarGiroscopio(muestras);
+  }
+
+  /// Entrada manual de una muestra de giroscopio.
+  void informarGiro(MuestraGiro muestra) => _heading.informarGiro(muestra);
+
+  /// Rumbo resuelto por la cascada, tambien sin viaje (modo libre).
+  ///
+  /// La camara libre lo usa para orientar el mapa y para animar la rotacion con
+  /// la duracion que corresponda al angulo que falta.
+  LecturaRumbo get lecturaRumbo => _heading.leer();
+
+  /// Lectura reactiva del rumbo.
+  ///
+  /// El modo libre se engancha aqui: el giroscopio publica a ~50 Hz y el mapa
+  /// gira sin esperar al fix del GPS. El GPS y la geometria solo actualizan el
+  /// estado del provider; esta es la señal que pinta la UI.
+  ValueListenable<LecturaRumbo> get rumboListenable => _heading.rumboListenable;
+
+  /// `true` si la maquina de estados del giroscopio detecta un giro real.
+  bool get enGiroRumbo => _heading.enGiro;
+
+  /// Olvida el rumbo filtrado (al mover el pin o reiniciar la navegacion).
+  void reiniciarRumbo() {
+    _heading.reiniciar();
+    _rumboGps.reiniciar();
+    _rumbo = null;
+    _rumboRetenido = null;
+  }
+
+  /// Ultima fuente de rumbo usada, para diagnostico.
+  FuenteRumbo get fuenteRumbo => _heading.leer().fuente;
+
   /// Momento del fix anterior, para medir cuantos segundos han pasado entre dos
   /// posiciones y descartar los saltos imposibles del GPS.
   int? _ultimoFixMs;
@@ -273,6 +320,13 @@ class NavigationModeService {
   /// Velocidad suavizada en km/h.
   double _velocidadKmh = 0;
   double get velocidadKmh => _velocidadKmh;
+
+  /// Ultima velocidad conocida del GPS, en m/s.
+  ///
+  /// Si un fix llega con `speed == null` se conserva esta en vez de asumir 0:
+  /// un 0 congelaria la extrapolacion y haria creer al rumbo que el coche esta
+  /// parado. Solo es `null` antes del primer fix con velocidad.
+  double? _ultimaVelocidadMps;
 
   /// Posicion del fix anterior, para el salto imposible.
   LatLng? _fixAnterior;
@@ -410,6 +464,7 @@ class NavigationModeService {
   void dispose() {
     if (_instanciaActual == this) _instanciaActual = null;
     _subFix?.cancel();
+    unawaited(_heading.dispose());
     _desactivarMedicionFps();
     _ticker.dispose();
   }
@@ -447,6 +502,7 @@ class NavigationModeService {
     // inicial. Despues manda el GPS.
     if (estabaApagado && rumboInicial != null) {
       _rumboGps.sembrar(rumboInicial);
+      _heading.sembrar(rumboInicial);
       // Orienta la camara YA, sin esperar al primer fix. [_recalcularObjetivo]
       // vuelve antes de tocar nada si todavia no llego ningun GPS, y sin esto
       // el mapa arrancaba mirando al norte para girar de golpe un segundo
@@ -740,7 +796,7 @@ class NavigationModeService {
     }
     final ajuste = _mapMatchingCalle.ajustar(
       real,
-      rumbo: _rumboGps.rumbo ?? _rumbo,
+      rumbo: _rumbo ?? _rumboGps.rumbo,
       precisionMetros: _precisionMetros,
       velocidadKmh: _velocidadKmh,
     );
@@ -811,10 +867,13 @@ class NavigationModeService {
       final velocidadImplicita = (dt == null || dt <= 0.2) ? null : d / dt;
       if (velocidadImplicita != null &&
           velocidadImplicita > ApiConfig.velocidadMaximaGps) {
-        _fixConSalto = true;
         salto = true;
       }
     }
+    // Se refresca en cada fix: antes solo se ponia a `true`, asi que el
+    // diagnostico `salto=` quedaba pegado para siempre y ocultaba si el fix
+    // actual era bueno o malo.
+    _fixConSalto = salto;
     _fixAnterior = fix.position;
     _ultimoFixMs = _ahoraMs;
 
@@ -866,17 +925,29 @@ class NavigationModeService {
     }
 
     // El buffer se sigue alimentando para leer la velocidad suavizada (la que
-    // decide el zoom y el indicador). El rumbo ya no se toma de aqui: la
-    // orientacion sale de [_rumboGps].
-    // Si el fix no trae `speed`, se usa la velocidad observada por el filtro
-    // (desplazamiento / tiempo) en vez de 0: un 0 hacia que la extrapolacion no
-    // avanzara y el marcador se viera congelado entre fixes.
-    final speedMps = fix.speedMps ??
+    // decide el zoom y el indicador). Si el fix no trae `speed`, se usa la
+    // ultima velocidad conocida, NUNCA 0: un 0 congelaria la extrapolacion y el
+    // marcador se veria parado entre fixes.
+    final speedDelFix = fix.speedMps;
+    if (speedDelFix != null) _ultimaVelocidadMps = speedDelFix;
+    final speedMps = speedDelFix ??
+        _ultimaVelocidadMps ??
         ((_filtroGps.velocidadKmh ?? 0.0) / 3.6);
     _buffer.add(
       rumbo: _rumboGps.rumbo ?? 0.0,
       velocidadMps: speedMps,
       tiempoMs: _ahoraMs,
+    );
+
+    // La cascada de rumbo recibe el fix crudo: el curso GPS manda en recta y la
+    // IMU solo puentea en giros. Se pasa `fix.speedMps` (puede ser null) para
+    // que el provider sepa que NO debe aprender sesgo en ese caso.
+    _heading.informarFix(
+      posicion: fix.position,
+      velocidadMps: fix.speedMps,
+      rumboGps: (!salto && precisionOk) ? _rumboGps.rumbo : null,
+      ahoraMs: _ahoraMs,
+      accuracyMetros: accuracy,
     );
 
     // Instante del ultimo fix en el reloj del servicio. La extrapolacion se
@@ -921,6 +992,7 @@ class NavigationModeService {
     // se cumplian en 50 ms en vez de 3 s, y sus diez muestras de parado en 170 ms
     // en vez de 10 s. Con eso cualquier salto de posicion del GPS lanzaba un
     // POST de recalculo y la pausa por semaforo no pausaba nada.
+    _actualizarGeometriaRumbo();
     _alFix?.call();
 
     notificar();
@@ -954,7 +1026,9 @@ class NavigationModeService {
   static int _desde(int? desde) => desde == null ? 0 : _ahoraMs - desde;
 
   void _revisarHisteresis(GeoFix fix) {
-    final v = fix.speedMps ?? 0.0;
+    // Si el fix no trae `speed`, se usa la ultima conocida en vez de asumir que
+    // el coche esta parado.
+    final v = fix.speedMps ?? _ultimaVelocidadMps ?? 0.0;
     final ahora = _ahoraMs;
 
     if (v >= ApiConfig.velocidadMinimaHeading) {
@@ -1005,11 +1079,12 @@ class NavigationModeService {
     if (!identical(fix, _fixAjustado)) {
       _ajusteActual = (_matchingActual ?? _mapMatching).ajustar(
         posicionFiltrada,
-        // [_rumbo] se actualiza mas abajo, en [_aplicarOrientacion], con este
-        // mismo fix: usarlo aqui era usar el rumbo del fix ANTERIOR y el mapa
-        // aceptaba el giro una muestra tarde. [_rumboGps] ya se actualizo en
-        // [_alRecibirFix], asi que es la medicion fresca.
-        rumbo: _rumboGps.rumbo ?? _rumbo,
+        // El map-matching usa el rumbo de la CASCADA (GPS, IMU, calle o ruta),
+        // no solo el del Kalman: en una esquina lenta el rumbo GPS todavia
+        // apunta a la calle vieja y `_rumboCompatible` rechazaba el tramo nuevo,
+        // dejando la histeresis de 2 fixes que se veia como coche clavado en el
+        // vertice. Con el rumbo de la geometria/IMU el tramo se acepta en el acto.
+        rumbo: _rumbo ?? _rumboGps.rumbo,
         precisionMetros: _precisionMetros,
         velocidadKmh: _velocidadKmh,
       );
@@ -1030,16 +1105,10 @@ class NavigationModeService {
       _notificarCambioTilt();
     }
 
-    // Rumbo. Sale del movimiento real del GPS suavizado con Kalman 1D circular
-    // (ver [RumboMovimiento]), igual que en el modo libre.
-    //
-    // Se elimino el uso de la brujula (clavada en muchas muestras) y tambien la
-    // geometria de la ruta: OSRM da la direccion del trazado, no la direccion en
-    // la que apunta el coche, y en un cruce o parado en un semaforo orientaba el
-    // mapa hacia una calle por la que aun no se va.
-    //
-    // El filtro conserva el ultimo rumbo valido por debajo de 5 km/h y descarta
-    // saltos imposibles del GPS, asi que no hay giros bruscos ni vuelco al norte.
+    // Rumbo. La cascada (GPS -> IMU -> calle -> ruta) vive en
+    // [HeadingProvider]; aqui solo se refrescan sus dos fuentes de geometria
+    // y se aplica lo que devuelva.
+    _actualizarGeometriaRumbo();
     _aplicarOrientacion();
 
     // Zoom de la fase. Al ir a 30 km/h o mas se ALEJA un nivel (zoom out),
@@ -1067,18 +1136,21 @@ class NavigationModeService {
     //
     // Con el vehiculo parado el mapa CONGELA la ultima orientacion estable en
     // vez de apagarse: en un semaforo el chofer quiere seguir viendo hacia donde
-    // avanza, no que el mapa le salte al norte. El filtro de rumbo ya hace esa
-    // congelacion (por debajo de 5 km/h no actualiza) y [_rumboRetenido] cubre
-    // el arranque.
+    // avanza, no que el mapa le salte al norte. La cascada ya hace esa
+    // congelacion (por debajo de 0,8 m/s no hay rumbo GPS nuevo y la IMU solo
+    // aprende el sesgo) y [_rumboRetenido] cubre el arranque.
     _centroObjetivo = _pos;
 
     // Traza de la camara: una linea cada vez que el objetivo cambia de verdad.
     // Es lo que dice si el heading-up tiene datos con los que trabajar o si se
-    // queda clavado en el norte porque nunca llega un rumbo.
+    // queda clavado en el norte porque nunca llega un rumbo. `fuente` indica
+    // cual de las cuatro fuentes de la cascada esta mandando.
+    final fuente = _heading.leer().fuente.name;
     final clave =
         '${_rotacionObjetivo?.toStringAsFixed(0)}|'
         '${_rotacionActual?.toStringAsFixed(0)}|'
         '${_rumboRetenido?.toStringAsFixed(0)}|'
+        '$fuente|'
         '$_contadorTics|${_ticker.isActive}|'
         '${_tiltActual.toStringAsFixed(0)}|${z.toStringAsFixed(1)}';
     if (clave != _trazaCamara) {
@@ -1088,7 +1160,7 @@ class NavigationModeService {
         'actual=${_rotacionActual?.toStringAsFixed(0)} '
         'ruta=${_ruta.length} '
         'viaje=$_hayViajeActivo '
-        'fuente=${_rumbo != null ? "GPS" : "FALLBACK"} '
+        'fuente=$fuente '
         'retenido=${_rumboRetenido?.toStringAsFixed(0)} '
         'tics=$_contadorTics act=${_ticker.isActive} '
         'salto=$_fixConSalto '
@@ -1133,11 +1205,14 @@ class NavigationModeService {
 
   /// Avanza la posicion entre fixes para que el mapa no se congele.
   ///
-  /// Antes se avanzaba en LINEA RECTA con el rumbo: al girar, la flecha apuntaba
-  /// bien pero el punto salia de la calle y se metia en el edificio hasta el
-  /// siguiente fix. Ahora el avance se hace SOBRE LA POLILINEA, así que el coche
-  /// pasa por el vertice de la esquina. El rumbo sigue siendo GPS + Kalman y no
-  /// interviene aqui: solo mueve el punto por la calle.
+  /// La posicion es 100% GPS. El avance entre dos fixes usa:
+  ///  * la velocidad del GPS (ultima conocida si el fix no trae `speed`), y
+  ///  * el rumbo del **curso sobre el suelo del GPS**, nunca el de la IMU.
+  ///
+  /// Con viaje y ruta se avanza por la geometria ordenada del viaje, que
+  /// mantiene el coche pegado a la calle. Sin ruta, o fuera de ella, se avanza
+  /// en la direccion real del movimiento GPS: usar la geometria de la calle
+  /// libre arrastraba el coche al reves cuando el `geom` de OSM venia invertido.
   LatLng _extrapolar(PuntoRuta ajuste, GeoFix fix) {
     final desde = _ultimoFixRelojServicioMs;
     if (desde == null) return ajuste.posicion;
@@ -1145,45 +1220,64 @@ class NavigationModeService {
     final dtReal = (_ahoraMs - desde) / 1000.0;
     _gpsDebil = dtReal >= _avisoGpsDebilSegundos;
 
-    if (!ajuste.enRuta) {
-      // Si hay un anclaje a calle y el ajuste aún está cerca, úsalo; si no,
-      // prefiere la posición real/filtrada para no congelar el marcador.
-      final sobreCalle = (_matchingActual ?? _mapMatching).ultimoAjuste;
-      if (_anclajeCalle != null &&
-          (!_hayViajeActivo || !_mapMatching.tieneRuta) &&
-          sobreCalle != null &&
-          LocationService.distanceBetween(sobreCalle, ajuste.posicion) <= 25.0) {
-        // Permite avance corto para que no se sienta pegado.
-        if (dtReal > 0) {
-          return _extrapolarFueraRuta(
-            PuntoRuta(
-              posicion: sobreCalle,
-              posicionCruda: ajuste.posicionCruda,
-              tramo: ajuste.tramo,
-              fraccion: ajuste.fraccion,
-              distanciaMetros: ajuste.distanciaMetros,
-              confiable: ajuste.confiable,
-              enRuta: false,
-            ),
-            dtReal,
-          );
-        }
-        return sobreCalle;
-      }
-      // Fuera de ruta: avanzar en línea recta con rumbo/velocidad reciente,
-      // con tope corto, para que giros/arranques no se vean congelados.
-      if (dtReal <= 0) return ajuste.posicion;
-      return _extrapolarFueraRuta(ajuste, dtReal);
-    }
-
-    final v = _velocidadKmh > 0 ? _velocidadKmh / 3.6 : (fix.speedMps ?? 0.0);
-    if (v <= 0.5) return ajuste.posicion;
-
     if (dtReal <= 0) return ajuste.posicion;
 
-    final metros = _distanciaExtrapolada(v, dtReal);
+    final vMps = _velocidadParaAvance(fix);
+    if (vMps <= 0.2) return ajuste.posicion;
+
+    final metros = _distanciaExtrapolada(vMps, dtReal);
     if (metros <= 0) return ajuste.posicion;
-    return (_matchingActual ?? _mapMatching).avanzar(ajuste, metros);
+
+    // Solo la ruta del VIAJE esta ordenada y tiene sentido de circulacion. La
+    // calle libre de Supabase (`_mapMatchingCalle`) no: su tramo puede estar
+    // digitado al reves y `avanzar` moveria el coche hacia atras.
+    final avanzaPorRuta =
+        _hayViajeActivo &&
+        _mapMatching.tieneRuta &&
+        identical(_matchingActual, _mapMatching) &&
+        ajuste.enRuta;
+    if (avanzaPorRuta) {
+      return _mapMatching.avanzar(ajuste, metros);
+    }
+
+    // Fuera de ruta: avance recto con el ultimo curso GPS, con tope para no
+    // inventar una posicion lejana si el GPS se pierde. Sin curso GPS no se
+    // avanza: es preferible congelar un instante a derivar de lado con la IMU.
+    final rumbo = _rumboGps.rumbo;
+    if (rumbo == null) return ajuste.posicion;
+    final metrosFuera = math.min(metros, _avanceFueraRutaMaximoMetros);
+    if (metrosFuera <= 0) return ajuste.posicion;
+    return _desplazar(
+      ajuste.posicion,
+      rumbo,
+      metrosFuera,
+    );
+  }
+
+  /// Velocidad usada para avanzar entre fixes, en m/s.
+  ///
+  /// Prioriza la velocidad suavizada del buffer; si aun no hay, la ultima del
+  /// GPS y, en ultimo caso, la que observo el filtro por desplazamiento.
+  double _velocidadParaAvance(GeoFix fix) {
+    final filtrada = _buffer.velocidadFiltrada();
+    if (filtrada > 0.2) return filtrada;
+    final ultima = _ultimaVelocidadMps;
+    if (ultima != null && ultima > 0.2) return ultima;
+    final delFix = fix.speedMps;
+    if (delFix != null && delFix > 0.2) return delFix;
+    return (_filtroGps.velocidadKmh ?? 0.0) / 3.6;
+  }
+
+  /// Desplaza [punto] [metros] en la direccion [rumbo] (0 = norte, horario).
+  static LatLng _desplazar(LatLng punto, double rumbo, double metros) {
+    const metrosPorGrado = 111320.0;
+    final rad = rumbo * math.pi / 180.0;
+    final cosLat =
+        math.cos(punto.latitude * math.pi / 180.0).abs().clamp(0.01, 1.0);
+    return LatLng(
+      punto.latitude + metros * math.cos(rad) / metrosPorGrado,
+      punto.longitude + metros * math.sin(rad) / (metrosPorGrado * cosLat),
+    );
   }
 
   /// Metros que debe avanzar el marcador tras [dt] segundos a [vMps].
@@ -1203,49 +1297,46 @@ class NavigationModeService {
     return vMps * (t0 + extra * factorMedio);
   }
 
-  /// Avance estimado en línea recta cuando el GPS se pierde fuera de ruta.
-  ///
-  /// Usa el rumbo GPS + Kalman ya calculado y la velocidad suavizada. Nunca se
-  /// aleja más de [_avanceFueraRutaMaximoMetros] del último fix real y, en
-  /// cuanto llega uno nuevo, el punto vuelve a la posición medida.
-  LatLng _extrapolarFueraRuta(PuntoRuta ajuste, double dtReal) {
-    final rumbo = _rumboGps.rumbo ?? _rumboRetenido;
-    if (rumbo == null) return ajuste.posicion;
-
-    final vKmh = _velocidadKmh > 0
-        ? _velocidadKmh
-        : (_fix?.speedMps ?? 0.0) * 3.6;
-    final vMps = vKmh.clamp(0.0, _velocidadMaximaExtrapoladaKmh) / 3.6;
-    if (vMps <= 0.5) return ajuste.posicion;
-
-    final metros = math.min(
-      _distanciaExtrapolada(vMps, dtReal),
-      _avanceFueraRutaMaximoMetros,
-    );
-    if (metros <= 0) return ajuste.posicion;
-
-    const metrosPorGrado = 111320.0;
-    final rad = rumbo * math.pi / 180.0;
-    final lat = ajuste.posicion.latitude;
-    final cosLat = math.cos(lat * math.pi / 180.0).abs().clamp(0.01, 1.0);
-    return LatLng(
-      lat + metros * math.cos(rad) / metrosPorGrado,
-      ajuste.posicion.longitude +
-          metros * math.sin(rad) / (metrosPorGrado * cosLat),
-    );
-  }
+  // Avance estimado en linea recta eliminado: usaba el rumbo de la IMU y
+  // derivaba perpendicularmente con el movil inclinado. Ahora [_extrapolar]
+  // avanza con el curso GPS o por la ruta ordenada del viaje.
 
   // ---------------- rumbo por movimiento GPS ----------------
 
-  /// Aplica la orientacion del mapa con el rumbo del GPS + Kalman.
+  /// Vuelca a la cascada las fuentes de geometria disponibles.
   ///
-  /// Es la misma fuente que el modo libre: [RumboMovimiento] mide el bearing
-  /// entre la posicion anterior y la actual y lo suaviza con un Kalman 1D
-  /// circular. La geometria de la ruta (OSRM) ya no orienta la camara.
+  /// * **Ruta**: solo con viaje, ruta OSRM viva y el coche encajado EN ella.
+  ///   `_rumboPorRuta` no se toca; sigue midiendo la tangente a 15 m.
+  /// * **Calle**: el anclaje de `streets`, solo si el coche esta encajado y a
+  ///   menos de 20 m del punto que devolvio el backend (lo comprueba el provider).
   ///
-  /// Sin viaje, norte arriba. Con viaje pero sin dos fixes con desplazamiento
-  /// suficiente (parado, tunel o primer fix), se conserva el ultimo rumbo
-  /// valido en vez de saltar al norte.
+  /// Fuera de ambos casos la cascada continua con la IMU o el GPS adaptativo.
+  void _actualizarGeometriaRumbo() {
+    final rumboRuta = _hayViajeActivo && _mapMatching.tieneRuta
+        ? _rumboPorRuta()
+        : null;
+    final ajuste = _ajusteAnclaje;
+    // Sin viaje, la calle anclada es la referencia absoluta del modo libre.
+    // `ajuste.distanciaMetros` es la distancia REAL del GPS actual a la
+    // geometria cacheada; `anclaje.distanciaMetros` era la del punto donde se
+    // pidio el anclaje y crecia sola al avanzar, provocando el vaiven
+    // calle -> IMU -> calle cada pocos segundos.
+    final rumboCalle = !_hayViajeActivo && ajuste != null && ajuste.enRuta
+        ? rumboPorCalleAnclada
+        : null;
+    _heading.actualizarGeometria(
+      rumboRuta: rumboRuta,
+      rumboCalle: rumboCalle,
+      distanciaAnclajeMetros: ajuste?.distanciaMetros,
+    );
+  }
+
+  /// Aplica la orientacion que resuelve la cascada de [HeadingProvider].
+  ///
+  /// La integracion de sensores y el respaldo GPS viven en el provider; aqui
+  /// solo se guarda el objetivo de rotacion. Sin viaje no se orienta la camara
+  /// del servicio (lo hace la pantalla en modo libre), pero la cascada se sigue
+  /// alimentando para no perder el rumbo al aceptar un viaje.
   void _aplicarOrientacion() {
     if (!_hayViajeActivo) {
       _rumbo = null;
@@ -1253,22 +1344,11 @@ class NavigationModeService {
       return;
     }
 
-    final medido = _rumboGps.rumbo;
+    final medido = _heading.leer().rumbo;
     if (medido != null) {
       _rumboRetenido = medido;
       _rumbo = medido;
       _rotacionObjetivo = normalizarGrados(medido);
-      return;
-    }
-
-    // Sin bearing GPS confiable (parado, interseccion lenta, GPS impreciso):
-    // si hay ruta/ajuste, orientar por la geometria de la via para no girar al
-    // azar ni quedarse "indeciso" en cruces.
-    final rumboRuta = _rumboPorRuta();
-    if (rumboRuta != null) {
-      _rumbo = rumboRuta;
-      _rumboRetenido = rumboRuta;
-      _rotacionObjetivo = normalizarGrados(rumboRuta);
       return;
     }
 
@@ -1292,15 +1372,10 @@ class NavigationModeService {
         return LocationService.bearingBetween(ajuste.posicion, adelante);
       }
     }
-    // Sin ruta de viaje: usar la calle de anclaje si existe.
-    final anclaje = _ajusteAnclaje;
-    if (anclaje != null && anclaje.enRuta) {
-      final adelante = _mapMatchingCalle.avanzar(anclaje, 12.0);
-      final d = LocationService.distanceBetween(anclaje.posicion, adelante);
-      if (d >= 3.0) {
-        return LocationService.bearingBetween(anclaje.posicion, adelante);
-      }
-    }
+    // Sin ajuste dentro de la ruta no hay tangente de viaje. La calle anclada
+    // NO se devuelve aqui: viaja por `rumboCalle`, donde el provider le
+    // desambigua los 180 grados del `geom` de OSM. Si se colara como `ruta`,
+    // tendria prioridad absoluta y volveriamos a los saltos.
     return null;
   }
 
@@ -1425,10 +1500,14 @@ class NavigationModeService {
       if (ra != null && rotacionObjetivo != null) {
         final d = deltaCorto(ra, rotacionObjetivo);
         if (d.abs() >= ApiConfig.deadbandRotacion) {
-          final kRot = d.abs() >= _giroCamaraGrados
-              ? math.max(k, _respuestaGiroCamara)
-              : 1 - math.pow(1 - _respuestaRotacion, dt * 60).toDouble();
-          _rotacionActual = normalizarGrados(ra + d * kRot);
+          final kRot = 1 - math.pow(1 - _respuestaRotacion, dt * 60).toDouble();
+          // El limitador convierte un escalon de rumbo en un giro visible: da
+          // igual que el objetivo cambie 80 grados de un fix al siguiente, la
+          // camara nunca gira mas rapido de lo que un coche puede doblar.
+          final maxPaso =
+              _velocidadAngularMaximaGradosPorSegundo * dt;
+          final paso = (d * kRot).clamp(-maxPaso, maxPaso).toDouble();
+          _rotacionActual = normalizarGrados(ra + paso);
         }
       } else {
         _rotacionActual = rotacionObjetivo;
@@ -1543,6 +1622,14 @@ class NavigationModeService {
   /// produccion; lo que el test controla es la posicion y la velocidad.
   @visibleForTesting
   void informarFix(GeoFix fix) => _alRecibirFix(fix);
+
+  /// Avanza un frame del bucle de camara sin depender del [Ticker] real.
+  ///
+  /// En un test de widgets el Ticker solo corre si el servicio quedo como
+  /// instancia activa ([iniciar] arranca ademas el GPS real). Con esto los
+  /// tests de interpolacion/limitador de rotacion son deterministas.
+  @visibleForTesting
+  void avanzarFrame(Duration elapsed) => _alTic(elapsed);
 
   // ---------------- estado para el widget ----------------
 

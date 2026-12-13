@@ -38,6 +38,9 @@ import '../services/token_store.dart';
 import '../services/asistente_ruta.dart';
 import '../services/camara_libre.dart';
 import '../services/filtro_gps.dart';
+import '../services/gyro_source.dart';
+import '../services/heading_filter.dart';
+import '../services/heading_provider.dart';
 import '../services/ws_chofer.dart';
 import '../services/whatsapp_service.dart';
 import '../theme/app_theme.dart';
@@ -335,19 +338,27 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
 
   // ---------------- CAMARA LIBRE (SOLO SIN VIAJE) ----------------
 
-  /// Rumbo por movimiento GPS + Kalman. Solo se alimenta cuando
-  /// `_activeTrip == null`; durante un viaje manda la ruta de OSRM.
-  final RumboMovimiento _rumboLibre = RumboMovimiento();
-
-  /// Ultimo rumbo suavizado de la camara libre.
+  /// Ultimo rumbo aplicado a la camara libre.
+  ///
+  /// La fuente es la cascada de `NavigationModeService` (GPS -> IMU -> calle ->
+  /// -> IMU -> GPS adaptativo); aqui solo se guarda el valor ya aplicado para
+  /// animar la rotacion y para la flecha del mapa.
   double? _bearingLibre;
 
   /// Zoom dinamico de la camara libre, segun la velocidad.
   double _zoomLibre = ApiConfig.zoomIdle;
 
-  /// Centro que sigue la camara libre. Se actualiza con el GPS de navegacion
-  /// (1 Hz) para que la animacion sea continua entre fixes.
+  /// Centro que sigue la camara libre. Se actualiza con la posicion suavizada
+  /// del servicio a ~60 Hz y con el fix del GPS.
   LatLng _centroLibre = ApiConfig.defaultDriverLocation;
+
+  /// Instante del ultimo suavizado del rumbo libre, para que la respuesta no
+  /// dependa del numero de repintados.
+  int? _ultimoRumboLibreMs;
+
+  /// Ultimo log `[NAV] UI tick` y su fuente, para no inundar logcat a 50 Hz.
+  int _ultimoLogUiMs = 0;
+  FuenteRumbo? _ultimaFuenteLogUi;
 
   /// WebSocket (`/ws/chofer/{id}`): envia la posicion con rumbo para el
   /// cliente y recibe la oferta empujada. El sondeo queda de respaldo.
@@ -586,6 +597,14 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // El detector de desvios cuenta muestras del GPS, asi que se engancha al
     // ritmo del GPS (1 Hz) y no al bucle de camara. Ver [_alFixGps].
     _nav.alFix(_alFixGps);
+    // Giroscopio a la cascada de rumbo: se integra a ~50 Hz y se corrige con el
+    // GPS. El servicio cancela la suscripcion en su `dispose`.
+    _nav.conectarGiroscopio(GiroscopioDispositivo.muestras);
+    // Modo libre reactivo: el giroscopio publica el rumbo a ~50 Hz y la camara
+    // se actualiza con esa señal, sin esperar al fix del GPS (1 Hz). El GPS
+    // sigue entrando al provider como correccion, pero ya no es el disparador
+    // de cada giro de la UI.
+    _nav.rumboListenable.addListener(_alCambiarRumbo);
 
     // Vista previa del panel: viaje ficticio para verlo sin oferta real.
     if (_panelDemo) _activeTrip = _viajeDemo();
@@ -631,7 +650,23 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// el `tilt` nativo hace que el motor situe el punto focal en el tercio
   /// inferior, sin desplazar la camara a mano.
   void _alCambiarCamara() {
-    if (mounted) _mapTick.value++;
+    if (!mounted) return;
+    // Sin viaje, el ticker del servicio suaviza la posicion a ~60 Hz. Aqui se
+    // vuelca al estado de la camara libre para que el centro/zoom tambien
+    // avancen entre fixes, no solo el giro.
+    if (_activeTrip == null) {
+      _actualizarCamaraLibre(notificar: false);
+    }
+    _mapTick.value++;
+  }
+
+  /// El giroscopio (o una correccion de geometria) ha publicado un rumbo nuevo.
+  ///
+  /// Es el disparador del modo libre a ~50 Hz. Se ignora con viaje activo: ahi
+  /// manda la camara de `NavigationModeService`.
+  void _alCambiarRumbo() {
+    if (!mounted || _activeTrip != null) return;
+    _aplicarCamaraLibre();
   }
 
   /// Llega una posicion nueva del GPS (1 Hz) y se la pasa al detector de desvios.
@@ -731,64 +766,94 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   ///
   ///  * Solo corre con `_activeTrip == null`. Con viaje el encuadre lo lleva
   ///    `NavigationModeService` + `NavigationMapView`, sin Kalman ni nada nuevo.
-  ///  * El rumbo sale del movimiento GPS (posicion anterior → actual), nunca de
-  ///    la brujula, y pasa por un Kalman 1D circular para que el mapa no gire a
-  ///    tirones ni se descoloque en el salto de 359° a 1°.
-  ///  * Por debajo de 5 km/h se conserva el ultimo rumbo: parado en un semaforo
-  ///    el GPS no tiene direccion fiable y el mapa no debe girar solo.
-  ///  * Se anima con `animateCamera` a 900 ms, menos que el intervalo entre
-  ///    fixes (1 Hz), asi el movimiento es continuo y no un salto por muestra.
+  ///  * El rumbo lo resuelve la cascada del servicio (GPS -> IMU -> calle ->
+  ///    ruta), no esta pantalla. Asi el modo libre usa la misma fuente que la
+  ///    navegacion y el giro no depende de dos fixes de GPS.
+  ///  * La UI ya no anima con `animateCamera` cada segundo. El map-widget aplica
+  ///    la camara en cada repintado (`moveCamera`) y esta pantalla solo suaviza
+  ///    el rumbo: el giroscopio publica a ~50 Hz, asi que la rotacion es
+  ///    continua en vez de un escalon por fix.
   ///
   /// Se pausa mientras hay una oferta en pantalla (`_selectedOffer`), porque en
   /// ese momento `_encuadrarTrayecto` ya encuadra el trayecto a recogida; asi
   /// las dos logicas no se pelean por la camara. Al aceptar el viaje tampoco
   /// corre, y al volver a quedar libre se reanuda sola.
   void _aplicarCamaraLibre() {
-    if (_activeTrip != null) return;
-    if (_selectedOffer != null || _manualPos) return;
-    final ctl = _controlador;
-    if (ctl == null || !_nav.tieneFix) return;
+    final cambio = _actualizarCamaraLibre();
+    if (cambio && mounted) _mapTick.value++;
+  }
 
-    // La cámara sigue el punto ANCLADO Y SUAVIZADO, no el fix crudo: si el GPS
+  /// Vuelca el estado de navegacion a la camara libre.
+  ///
+  /// Devuelve `true` si algo visible cambio. [notificar] se deja en `false`
+  /// cuando el llamador ya va a repintar (el ticker de `_alCambiarCamara`).
+  bool _actualizarCamaraLibre({bool notificar = true}) {
+    if (_activeTrip != null) return false;
+    if (_selectedOffer != null || _manualPos) return false;
+    if (!_nav.tieneFix) return false;
+
+    // La camara sigue el punto ANCLADO Y SUAVIZADO, no el fix crudo: si el GPS
     // rebota contra un edificio el mapa no debe girar hacia la manzana, y si el
     // anclaje cambia el coche no debe dar un salto delante del conductor.
     final pos = _nav.posicionVisual;
-    final velocidad = _nav.velocidadMps * 3.6;
+    final zoom = CamaraLibre.zoomParaVelocidad(_nav.velocidadMps * 3.6);
+    final lectura = _nav.lecturaRumbo;
+    final objetivo = lectura.rumbo;
+    final bearing = objetivo == null
+        ? _bearingLibre
+        : _suavizarRumboLibre(objetivo);
 
-    final precision = _nav.precisionMetros;
-    final precisionOk = precision == null || precision <= 35.0;
-    final rumbo = precisionOk
-        ? _rumboLibre.actualizar(
-            posicion: pos,
-            velocidadKmh: velocidad,
-            ahoraMs: DateTime.now().millisecondsSinceEpoch,
-          )
-        : _rumboLibre.rumbo;
-
-    // Rumbo GPS real gana siempre. Si aun no hay desplazamiento confiable
-    // (parado/cruce lento), se usa la geometria de la calle encajada como
-    // estabilizador; cuando el movimiento GPS confirme el giro, toma el mando.
-    final rumboCalle = rumbo == null ? _nav.rumboPorCalleAnclada : null;
-    final bearing = rumbo ?? rumboCalle ?? _bearingLibre;
-    final zoom = CamaraLibre.zoomParaVelocidad(velocidad);
-
+    final cambio = bearing != _bearingLibre ||
+        zoom != _zoomLibre ||
+        _metrosEntre(_centroLibre, pos) > 0.05;
     _bearingLibre = bearing;
     _zoomLibre = zoom;
     _centroLibre = pos;
 
-    ctl
-        .animateCamera(
-          CameraUpdate.newCameraPosition(
-            CameraPosition(
-              target: pos,
-              zoom: zoom,
-              tilt: CamaraLibre.pitch,
-              bearing: bearing ?? 0.0,
-            ),
-          ),
-          duration: CamaraLibre.animacion,
-        )
-        .catchError((_) => false);
+    _registrarLogUi(bearing, lectura.fuente);
+
+    if (notificar && cambio && mounted) _mapTick.value++;
+    return cambio;
+  }
+
+  /// Suaviza el rumbo de la camara libre en el tiempo real entre repintados.
+  ///
+  /// La cascada puede saltar de fuente (con histeresis) o corregir un sesgo; el
+  /// limitador de 110°/s convierte ese escalon en un barrido, igual que en
+  /// navegacion. No se usa `animateCamera`: el mapa ya recibe un valor nuevo en
+  /// cada frame y la interpolacion nativa seria otro lazo encima.
+  double _suavizarRumboLibre(double objetivo) {
+    final ahora = DateTime.now().millisecondsSinceEpoch;
+    final ultimo = _ultimoRumboLibreMs;
+    _ultimoRumboLibreMs = ahora;
+
+    final anterior = _bearingLibre;
+    if (anterior == null || ultimo == null) {
+      return normalizarGrados(objetivo);
+    }
+
+    final dt = ((ahora - ultimo) / 1000.0).clamp(0.0, 0.1);
+    if (dt <= 0) return anterior;
+
+    final delta = deltaCorto(anterior, objetivo);
+    final k = 1 - math.exp(-dt / 0.12);
+    final maxPaso =
+        CamaraLibre.velocidadAngularMaximaGradosPorSegundo * dt;
+    final paso = (delta * k).clamp(-maxPaso, maxPaso).toDouble();
+    return normalizarGrados(anterior + paso);
+  }
+
+  /// Log de la UI del modo libre, limitado a 1/s o al cambio de fuente.
+  void _registrarLogUi(double? rumbo, FuenteRumbo fuente) {
+    final ahora = DateTime.now().millisecondsSinceEpoch;
+    final cambioFuente = fuente != _ultimaFuenteLogUi;
+    if (!cambioFuente && ahora - _ultimoLogUiMs < 1000) return;
+    _ultimoLogUiMs = ahora;
+    _ultimaFuenteLogUi = fuente;
+    debugPrint(
+      '[NAV] UI tick: rumbo=${rumbo?.toStringAsFixed(0) ?? '?'}, '
+      'fuente=${fuente.name}',
+    );
   }
 
   // ---------------- RECALCULO DE RUTA ----------------
@@ -985,6 +1050,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _lostTimer?.cancel();
     _subNotif?.cancel();
     _notif.dispose();
+    _nav.rumboListenable.removeListener(_alCambiarRumbo);
     _nav.dispose();
     _mapTick.dispose();
 
@@ -2161,7 +2227,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         // Sin viaje: la camara vuelve al modo libre. Se olvida el ancla del
         // filtro para no medir el rumbo contra una posicion de hace minutos.
         _nav.apagar();
-        _rumboLibre.reiniciar();
+        _nav.reiniciarRumbo();
         return;
       }
       // Cambio de fase: el servicio de navegacion toma el relevo. Se le pasa la
@@ -3585,10 +3651,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
               child: ValueListenableBuilder<int>(
                 valueListenable: _mapTick,
                 builder: (context, _, child) => NavigationMapView(
-                  // Sin viaje: pitch fijo 45, bearing por movimiento y zoom
-                  // dinamico. Los props son informativos porque el widget no
-                  // aplica su `moveCamera` en este modo: la animacion la lanza
-                  // [_aplicarCamaraLibre] con `animateCamera`.
+                  // Sin viaje: pitch fijo 45, bearing por cascada (IMU a ~50
+                  // Hz) y zoom dinamico. El widget aplica estos valores con
+                  // `moveCamera` en cada repintado; la pantalla solo los suaviza.
                   tilt: libre ? CamaraLibre.pitch : _nav.tiltActual,
                   bearing: libre
                       ? (_bearingLibre ?? 0.0)

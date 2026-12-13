@@ -124,8 +124,12 @@ class MapMatchingService {
   /// Tolerancia de rumbo para aceptar un cambio de tramo, en grados.
   static const double toleranciaRumboGrados = 45.0;
 
-  /// Por debajo de 5 km/h se considera que el coche está parado.
-  static const double velocidadMinimaMetrosPorSegundo = 1.4;
+  /// Por debajo de 0,8 m/s (2,9 km/h) se considera que el coche esta parado.
+  ///
+  /// Antes eran 1,4 m/s (5 km/h). Un coche que dobla a 4-8 km/h no esta parado:
+  /// tratarlo como tal conservaba el tramo viejo y el marcador se quedaba
+  /// clavado en el vertice mientras el GPS ya estaba en la calle nueva.
+  static const double velocidadMinimaMetrosPorSegundo = 0.8;
 
   List<LatLng> _ruta = const [];
   int _tramo = 0;

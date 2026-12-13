@@ -42,10 +42,10 @@ class NavigationMapView extends StatefulWidget {
   final double zoom;
 
   /// `true` cuando el chófer circula libre: la cámara la mueve la pantalla con
-  /// `animateCamera` (bearing por movimiento GPS + Kalman).
+  /// valores suavizados a ~50 Hz y este widget los aplica con `moveCamera`.
   ///
-  /// Este widget no aplica entonces su `moveCamera` de seguimiento. Con viaje
-  /// activo el valor es `false` y el comportamiento es exactamente el de antes.
+  /// El valor sigue siendo util para el padding y para resetear las caches al
+  /// entrar/salir de la navegacion.
   final bool camaraLibre;
 
   /// Ruta a dibujar como lista de coordenadas, en orden.
@@ -347,9 +347,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   /// Los umbrales de tolerancia evitan que el mapa se mueva por variaciones de
   /// centimas del GPS, que se ven como un temblor.
   void _aplicarCamara() {
-    // Sin viaje la camara la anima la pantalla (bearing por GPS + Kalman). Este
-    // widget no debe pisarla con su moveCamera instantaneo.
-    if (widget.camaraLibre) return;
+    // En modo libre tambien se aplica aqui: la pantalla ya no lanza
+    // `animateCamera` a 1 Hz. Recibe un bearing suavizado a ~50 Hz y este
+    // `moveCamera` por frame es lo que hace la rotacion continua.
     final ctl = _controlador;
     final centro = widget.center;
     if (ctl == null || centro == null) return;

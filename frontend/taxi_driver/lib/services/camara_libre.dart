@@ -8,10 +8,11 @@ import 'location_service.dart';
 
 /// Rumbo calculado SOLO con el movimiento real del GPS.
 ///
-/// Es la ÚNICA fuente de orientación del mapa, tanto cuando el chófer circula
-/// libre (`_activeTrip == null`) como durante un viaje (`accepted`,
-/// `driver_arrived` e `in_progress`). La geometría de la ruta de OSRM ya no
-/// orienta la cámara ni el rumbo que se publica al pasajero.
+/// Es la medicion base del rumbo, tanto cuando el chófer circula libre
+/// (`_activeTrip == null`) como durante un viaje (`accepted`, `driver_arrived`
+/// e `in_progress`). La cascada de `HeadingProvider` la usa como verdad en
+/// recta; la IMU solo puentea el giro entre fixes y la geometria de la ruta es
+/// respaldo cuando no hay curso GPS.
 ///
 /// Reglas:
 ///
@@ -31,12 +32,12 @@ class RumboMovimiento {
   /// morenea para doblar. 2,5 km/h sigue descartando el baile del GPS parado.
   static const double velocidadMinimaKmh = 2.5;
 
-  /// Desplazamiento mínimo entre dos fixes para que la dirección tenga sentido.
   /// Desplazamiento minimo entre dos fixes para que la direccion tenga sentido.
   /// 0.8 m era demasiado frente al ruido GPS: en intersecciones el "movimiento"
-  /// era deriva y la flecha giraba al azar. 3 m filtra el ruido sin congelar
-  /// un giro real.
-  static const double distanciaMinimaM = 3.0;
+  /// era deriva y la flecha giraba al azar. 3 m filtraba el ruido pero se comia
+  /// la primera muestra de una esquina lenta; 2,5 m mantiene el filtro y deja
+  /// entrar el giro antes.
+  static const double distanciaMinimaM = 2.5;
 
   /// Si el ancla es más vieja que esto (por ejemplo el GPS estuvo pausado
   /// parado), se descarta y se vuelve a sembrar con el fix actual. Evita medir
@@ -121,12 +122,10 @@ class RumboMovimiento {
     }
 
     final distancia = LocationService.distanceBetween(ancla, posicion);
-    // A baja velocidad el ruido GPS domina: en una interseccion a 5-10 km/h
-    // un salto de 3 m puede ser deriva lateral, no un giro. Exigir mas metros
-    // a baja velocidad evita que la flecha "decida" girar o seguir recto por
-    // ruido. A mayor velocidad 3 m basta.
-    final minimo = velocidad < 12.0 ? 5.0 : distanciaMinimaM;
-    if (distancia < minimo) return _rumbo;
+    // A baja velocidad el ruido GPS domina, pero exigir mas metros solo servia
+    // para que la esquina lenta llegase tarde y de golpe: con 2,5 m fijos la
+    // medicion entra en la curva y el rumbo se corrige mientras se dobla.
+    if (distancia < distanciaMinimaM) return _rumbo;
 
     // Si el desplazamiento es pequeno frente a la incertidumbre GPS, la
     // direccion medida es ruido (tipico parado en semaforo/interseccion).
@@ -186,6 +185,13 @@ class CamaraLibre {
   /// Algo menos que el intervalo entre muestras para que la cámara termine de
   /// llegar antes del siguiente fix y el movimiento se vea continuo.
   static const Duration animacion = Duration(milliseconds: 900);
+
+  /// Rapidez maxima de giro de la camara libre, en grados por segundo.
+  ///
+  /// La animacion se escala con el angulo que falta para no pasar de aqui: un
+  /// giro de 90 grados dura ~0,8 s y se ve como un barrido por la esquina. Antes
+  /// la duracion era fija y un escalon de rumbo parecia un salto.
+  static const double velocidadAngularMaximaGradosPorSegundo = 110.0;
 
   /// Zoom de la cámara libre: 19, el mismo que con viaje.
   ///
