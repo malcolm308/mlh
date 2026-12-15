@@ -1,4 +1,4 @@
-"""Actualizaciones OTA de las apps (cliente y chofer).
+"""Actualizaciones OTA de las apps.
 
 Tres endpoints:
 
@@ -10,40 +10,53 @@ Tres endpoints:
 * `GET /app/version` -> decide si la app que pregunta necesita un parche
   ligero (`patch`), el APK completo (`apk`) o nada (`none`).
 
-## Como se publica una version
+## Cliente: sin OTA
 
-El estado vive en `static/ota_client.json` y `static/ota_driver.json`. Formato:
+La app del pasajero se distribuye solo por Google Play: `?app=client` responde
+siempre `none`. Play gestiona las actualizaciones.
+
+## Chofer: APK universal
+
+El APK del chofer es universal (`arm64-v8a` + `armeabi-v7a` en un solo
+archivo), asi que no hay APK por ABI ni parches separados por arquitectura.
+
+El estado vive en `static/ota_driver.json`:
 
 ```json
 {
-  "app": "client",
-  "latest": {"version": "1.0.2", "version_code": 3, "apk": "app_latest.apk"},
+  "app": "driver",
+  "latest": {"version": "1.0.53", "version_code": 6063,
+             "apk": "RapiTaxi_Chofer.apk"},
   "releases": [
-    {"version": "1.0.2", "version_code": 3},
-    {"version": "1.0.1", "version_code": 2},
-    {"version": "1.0.0", "version_code": 1}
+    {"version": "1.0.53", "version_code": 6063},
+    {"version": "1.0.52", "version_code": 6062}
   ],
   "patches": [
-    {"version": "1.0.2-p1", "target_version_code": 2, "abi": "arm64-v8a",
-     "file": "patch_cliente_2.zip", "md5": "..."}
-  ]
+    {"version": "1.0.53-p1", "target_version_code": 6062,
+     "file": "patch_chofer_6062.zip", "md5": "..."}
+  ],
+  "force_update_below": 0
 }
 ```
 
 Reglas (estrictas):
 
 * app == latest                       -> `none`
+* `force_update_below` > 0 y `versionCode` instalado por debajo del umbral
+                                       -> `apk` (cierre de transicion)
+* con `force_update_below` en 0, una version desconocida mas vieja -> `none`
+  (modo transicion: la flota vieja, de otro paquete y firma, sigue trabajando)
 * app hasta `_MAX_PATCH_DISTANCE` versiones por detras:
     * si hay un parche compilado para SU `versionCode` -> `patch`
     * si no hay parche para ese APK base             -> `apk`
 * app mas atras que `_MAX_PATCH_DISTANCE`           -> `apk`
 * version desconocida y mas nueva que `latest` -> `none` (no degradar)
-* version desconocida y anterior       -> `apk` (salvo parche exacto)
+
+Se conservan solo la version actual y la inmediatamente anterior: los parches
+se generan unicamente desde la anterior. Mas atras, APK completo.
 
 El parche se ata al `versionCode` del APK instalado (`target_version_code`).
-Asi un parche construido para la 1.0.1 nunca se aplica sobre la 1.0.0: esa
-instalacion no tiene ni siquiera el plugin nativo de parches y recibiria el
-APK completo.
+Asi un parche construido para la 1.0.52 nunca se aplica sobre la 1.0.51.
 
 Un parche solo se sirve si lleva a la version ACTUAL (`version` empieza por
 `latest.version + '-'`). Si se sirviera uno viejo, la app quedaria marcada
@@ -84,19 +97,18 @@ _MANIFEST_FILES = {
 
 _DEFAULT_APKS = {
     "client": "app_latest.apk",
-    "driver": "app_chofer_latest.apk",
+    "driver": "RapiTaxi_Chofer.apk",
 }
 
-# APK por arquitectura. Los telefonos de 32 bits rechazan el de 64 con
-# "paquete no valido", asi que el endpoint tiene que devolver el correcto.
+# APK por arquitectura. El del chofer es universal: el mismo archivo sirve
+# para telefonos de 32 y 64 bits. El cliente ya no usa OTA.
 _APKS_POR_ABI = {
-    "client": {"32": "app_cliente_32bits.apk", "64": "app_cliente_64bits.apk"},
-    "driver": {"32": "app_chofer_32bits.apk", "64": "app_chofer_64bits.apk"},
+    "driver": {"32": "RapiTaxi_Chofer.apk", "64": "RapiTaxi_Chofer.apk"},
 }
 
-# Cuantas versiones atras se acepta un parche. Mas atras, APK completo: los
-# cambios nativos entre versiones lejanas pueden romper el parche.
-_MAX_PATCH_DISTANCE = 3
+# Cuantas versiones atras se acepta un parche. Solo existe parche para la
+# version inmediatamente anterior; dos o mas atras, APK completo.
+_MAX_PATCH_DISTANCE = 1
 
 
 class VersionRequest(BaseModel):
@@ -149,7 +161,7 @@ def _base_publica(request: Request) -> str:
 
 def _url_estatica(request: Request, archivo: str) -> str:
     # quote() protege nombres con espacios aunque los manifiestos solo usen
-    # nombres ASCII simples ("app_cliente_64bits.apk", "patch_cliente_4024.zip").
+    # nombres ASCII simples ("RapiTaxi_Chofer.apk", "patch_chofer_6062.zip").
     return f"{_base_publica(request)}/static/{quote(archivo)}"
 
 
@@ -327,6 +339,17 @@ def _respuesta_version(
     if not _version_limpia(version_actual):
         raise HTTPException(status_code=400, detail="version_actual es obligatoria")
 
+    # El pasajero se actualiza solo por Google Play: no hay OTA en Render.
+    if app_key == "client":
+        return {
+            "app": "client",
+            "version_actual": _version_limpia(version_actual),
+            "tipo_actualizacion": "none",
+            "url": None,
+            "url_apk": None,
+            "mensaje": "Las actualizaciones llegan por Google Play.",
+        }
+
     manifiesto = _leer_manifiesto(app_key)
     latest = manifiesto.get("latest") or {}
     version_ultima = str(latest.get("version", "1.0.0"))
@@ -377,9 +400,23 @@ def _respuesta_version(
     if indice is None and clave_actual > _clave_version(version_ultima):
         return {**comun, "tipo_actualizacion": "none", "url": None}
 
+    # Cierre de la transicion: la flota vieja (paquete y firma anteriores) no
+    # puede actualizarse encima; mientras el umbral este en 0 sigue trabajando
+    # con `none`. Cuando se suba `force_update_below` por encima de su
+    # versionCode, recibe el APK nuevo y su dialogo la manda a instalarlo.
+    umbral = int(manifiesto.get("force_update_below") or 0)
+    if umbral > 0 and codigo_instalado is not None and codigo_instalado < umbral:
+        return _respuesta_apk(
+            comun, "Tu version ya no es compatible. Instala la nueva app.")
+
+    # Modo transicion abierto: una version desconocida mas vieja (la flota de
+    # `com.taxirapid.taxi_driver` 1.0.42) no se bloquea ni se degrada.
+    if umbral == 0 and indice is None:
+        return {**comun, "tipo_actualizacion": "none", "url": None}
+
     # Parche ligero si existe uno compilado para el `versionCode` EXACTO del
-    # APK instalado y la app no se salto demasiadas versiones. El parche se
-    # ata al codigo base, asi que cada ABI (3xxx/4xxx) recibe el suyo.
+    # APK instalado y la app no se salto la version anterior. El APK del
+    # chofer es universal: un solo parche por actualizacion.
     if indice is None or indice <= _MAX_PATCH_DISTANCE:
         parche = _buscar_parche(
             manifiesto, codigo_instalado, version_ultima, abi)

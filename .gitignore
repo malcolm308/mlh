@@ -118,3 +118,11 @@ scripts/.backfill_saldo.json
 # AAB de entrega para Play Console: artefactos de build, no codigo.
 dist_play/
 *.aab
+
+# APK de prueba (paquete `.dev`) que deja `scripts/compilar_apks_dev.ps1` en
+# static/. Son artefactos locales de un telefono concreto: se instalan a mano y
+# no se sirven desde Render. El APK de uso (RapiTaxi_Chofer.apk) si se versiona.
+static/*_DEV_*.apk
+
+# Salidas sueltas de `flutter test` redirigidas a un fichero.
+frontend/*/test_out*.txt

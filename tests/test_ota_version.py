@@ -1,54 +1,45 @@
-"""Decisiones de `GET /app/version` (parche ligero vs APK completo).
+"""Decisiones de `GET /app/version`.
 
-Casos que cubren el fallo real: un telefono que **ya aplico un parche** sigue
-reportando la version del parche (`1.0.25-p1`) pero conserva el `versionCode`
-de su APK base (`4024`). Ese telefono tiene que seguir recibiendo parche,
-aunque la version nueva ya sea 1.0.26.
+El cliente ya no usa OTA (se actualiza por Google Play). El chofer recibe
+parche solo desde la version inmediatamente anterior y, durante la transicion
+de flota, la app vieja de otro paquete (`com.taxirapid.taxi_driver` 1.0.42)
+sigue recibiendo `none` hasta que se suba `force_update_below`.
 
     python -m unittest tests.test_ota_version -v
 """
+import copy
 import unittest
 from types import SimpleNamespace
 
 from routers import app_updates as ota
 
 MANIFIESTO = {
-    "app": "client",
+    "app": "driver",
     "latest": {
-        "version": "1.0.26",
-        "version_code": 4027,
-        "apk": "app_cliente_64bits.apk",
+        "version": "1.0.53",
+        "version_code": 6063,
+        "apk": "RapiTaxi_Chofer.apk",
     },
     "releases": [
-        {"version": "1.0.26", "version_code": 4027},
-        {"version": "1.0.25", "version_code": 4026},
-        {"version": "1.0.24", "version_code": 4025},
-        {"version": "1.0.23", "version_code": 4024},
-        {"version": "1.0.22", "version_code": 4023},
+        {"version": "1.0.53", "version_code": 6063},
+        {"version": "1.0.52", "version_code": 6062},
+        {"version": "1.0.51", "version_code": 6061},
     ],
     "patches": [
         {
-            "version": "1.0.26-p1",
-            "target_version_code": 4026,
-            "file": "patch_cliente_4026.zip",
+            "version": "1.0.53-p1",
+            "target_version_code": 6062,
+            "file": "patch_chofer_6062.zip",
             "md5": "aaa",
-            "abi": "arm64-v8a",
         },
         {
-            "version": "1.0.26-p1",
-            "target_version_code": 3026,
-            "file": "patch_cliente_3026.zip",
-            "md5": "ccc",
-            "abi": "armeabi-v7a",
-        },
-        {
-            "version": "1.0.26-p1",
-            "target_version_code": 4024,
-            "file": "patch_cliente_4024.zip",
+            "version": "1.0.53-p1",
+            "target_version_code": 6061,
+            "file": "patch_chofer_6061.zip",
             "md5": "bbb",
-            "abi": "arm64-v8a",
         },
     ],
+    "force_update_below": 0,
 }
 
 
@@ -64,49 +55,73 @@ def _request():
 
 class DecisionOtaTest(unittest.TestCase):
     def setUp(self):
+        self.manifiesto = copy.deepcopy(MANIFIESTO)
         self._original = ota._leer_manifiesto
-        ota._leer_manifiesto = lambda app_key: MANIFIESTO
+        ota._leer_manifiesto = lambda app_key: self.manifiesto
 
     def tearDown(self):
         ota._leer_manifiesto = self._original
 
-    def decidir(self, version, codigo, abi=None, app="client"):
+    def responder(self, version, codigo, abi=None, app="driver"):
         return ota._respuesta_version(
-            _request(), app, version, codigo, abi)["tipo_actualizacion"]
+            _request(), app, version, codigo, abi)
+
+    def decidir(self, version, codigo, abi=None, app="driver"):
+        return self.responder(version, codigo, abi, app)["tipo_actualizacion"]
 
     def test_version_limpia_quita_parche_y_build(self):
-        self.assertEqual(ota._version_limpia("1.0.26-p1"), "1.0.26")
-        self.assertEqual(ota._version_limpia("1.0.26+2027"), "1.0.26")
-        self.assertEqual(ota._version_limpia(" 1.0.24 "), "1.0.24")
+        self.assertEqual(ota._version_limpia("1.0.53-p1"), "1.0.53")
+        self.assertEqual(ota._version_limpia("1.0.53+6063"), "1.0.53")
+        self.assertEqual(ota._version_limpia(" 1.0.52 "), "1.0.52")
+
+    def test_cliente_siempre_none(self):
+        # Aunque mande una version vieja, Play gestiona la actualizacion.
+        respuesta = self.responder("1.0.0", 1, app="client")
+        self.assertEqual(respuesta["tipo_actualizacion"], "none")
+        self.assertIsNone(respuesta["url"])
 
     def test_al_dia(self):
-        self.assertEqual(self.decidir("1.0.26", 4027), "none")
+        self.assertEqual(self.decidir("1.0.53", 6063), "none")
 
-    def test_parche_para_la_base_inmediata(self):
-        self.assertEqual(self.decidir("1.0.25", 4026), "patch")
+    def test_version_mas_nueva_no_se_degrada(self):
+        self.assertEqual(self.decidir("1.0.54", 6064), "none")
 
-    def test_parche_cuando_ya_se_aplico_uno(self):
-        # Reporta la version del parche pero mantiene el versionCode base.
-        self.assertEqual(self.decidir("1.0.25-p1", 4024), "patch")
-        self.assertEqual(self.decidir("1.0.26-p1", 4026), "none")
+    def test_transicion_flota_vieja_sigue_trabajando(self):
+        # 1.0.42 del paquete/firma antiguos: no esta en el historial y el
+        # umbral esta en 0, asi que se le deja en `none`.
+        self.assertEqual(self.decidir("1.0.42", 6049), "none")
+        self.assertEqual(self.decidir("1.0.42", 5049, "armeabi-v7a"), "none")
+
+    def test_cierre_de_transicion_manda_el_apk(self):
+        self.manifiesto["force_update_below"] = 6070
+        self.assertEqual(self.decidir("1.0.42", 6049), "apk")
+        self.assertEqual(self.decidir("1.0.42", 5049), "apk")
+        # La version nueva no se ve afectada por el umbral.
+        self.assertEqual(self.decidir("1.0.53", 6063), "none")
+
+    def test_parche_solo_desde_la_version_anterior(self):
+        respuesta = self.responder("1.0.52", 6062)
+        self.assertEqual(respuesta["tipo_actualizacion"], "patch")
+        self.assertTrue(respuesta["url"].endswith("patch_chofer_6062.zip"))
+
+    def test_dos_versiones_atras_pide_apk(self):
+        # 1.0.51 es la anterior a la anterior: APK completo aunque exista un
+        # parche compilado para su versionCode.
+        self.assertEqual(self.decidir("1.0.51", 6061), "apk")
+
+    def test_apk_universal_para_32_y_64(self):
+        for abi in ("arm64-v8a", "armeabi-v7a"):
+            respuesta = self.responder("1.0.51", 6061, abi)
+            self.assertEqual(respuesta["tipo_actualizacion"], "apk")
+            self.assertTrue(
+                respuesta["url"].endswith("/static/RapiTaxi_Chofer.apk"),
+                respuesta["url"],
+            )
 
     def test_sin_parche_para_esa_base_pide_apk(self):
-        self.assertEqual(self.decidir("1.0.24", 4025), "apk")
-
-    def test_salto_de_mas_de_tres_versiones(self):
-        self.assertEqual(self.decidir("1.0.22", 4023), "apk")
-
-    def test_manda_el_abi_del_apk_no_el_del_telefono(self):
-        # Telefono de 64 bits con el APK de 32 bits instalado (versionCode 3026):
-        # el parche valido es el armeabi-v7a, aunque el telefono diga arm64-v8a.
-        self.assertEqual(
-            self.decidir("1.0.25", 3026, "arm64-v8a"), "patch")
-        # Y al reves: el codigo 4026 es un APK de 64 bits; no se le sirve el
-        # parche de 32 bits aunque el telefono reporte armeabi-v7a.
-        self.assertEqual(
-            self.decidir("1.0.25", 4026, "armeabi-v7a"), "patch")
-        self.assertEqual(
-            self.decidir("1.0.25", 4026, "x86_64"), "patch")
+        # 1.0.52 esta dentro del historial pero sin parche para su vc.
+        self.manifiesto["patches"] = []
+        self.assertEqual(self.decidir("1.0.52", 6062), "apk")
 
 
 if __name__ == "__main__":

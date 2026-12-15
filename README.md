@@ -345,211 +345,130 @@ romper a los choferes que no lo tienen.
 
 ## APK y actualizaciones OTA (`/static` + `/app/version`)
 
-Las apps se reparten desde la carpeta `static/` del repositorio y se
-actualizan solas contra el backend.
+### Cliente: solo Google Play
 
-**Distribucion hibrida (64/32 bits).** Cada app se publica partida con
-`--split-per-abi` para no obligar a descargar el APK universal (~60 MB):
+La app del pasajero ya no se reparte como APK desde Render. Los enlaces cortos
+`/c64` y `/c32` responden `302` a su ficha de Play
+(`com.taxirapid.taxi_client`), y `GET /app/version?app=client` devuelve siempre
+`none`: las actualizaciones las gestiona la tienda. En `static/` solo queda el
+APK de prueba `RapiTaxi_Cliente_DEV_arm64.apk`.
 
-- `static/app_cliente_64bits.apk` — cliente `arm64-v8a` (~34 MB). Se comparte con
-  el enlace corto **`/c64`** (`ApiConfig.appDownloadUrl`).
-- `static/app_cliente_32bits.apk` — cliente `armeabi-v7a` (~28 MB), para
-  telefonos antiguos que rechazan el de 64 bits con "paquete no valido".
-  Enlace corto: **`/c32`**.
-- `static/app_chofer_64bits.apk` — chofer `arm64-v8a` (~37 MB). Enlace corto:
-  **`/d64`**.
-- `static/app_chofer_32bits.apk` — chofer `armeabi-v7a` (~32 MB). Enlace corto:
-  **`/d32`**.
-- `routers/descargas.py` — los cuatro enlaces cortos (`/c64`, `/c32`, `/d64`,
-  `/d32`) responden `302` directo al archivo de `/static`, sin pagina
-  intermedia. Sustituyen a los acortadores externos (shty.in), que fallaban o
-  metian publicidad, y son del propio dominio para que WhatsApp los marque como
-  clicables. Si el APK todavia no se publico devuelven `404` con el nombre del
-  archivo.
-- `static/app_cliente_v2.apk`, `static/app_latest.apk` y
-  `static/app_chofer_latest.apk` — copias de los APK de 64 bits, por
-  compatibilidad con los enlaces viejos que ya circulan.
-- `static/patch_cliente_<versionCode>.zip` / `static/patch_chofer_<versionCode>.zip`
-  — parches ligeros (~2.8-3.5 MB). Hay uno por **APK base** y ABI, con nombre
-  unico, para que publicar un parche nuevo no pise al de otra version:
-  hoy hay seis por app para 1.0.27 — `patch_cliente_4027.zip` (1.0.26 de 64
-  bits), `patch_cliente_3027.zip` (1.0.26 de 32 bits), `patch_cliente_4026.zip`
-  (1.0.25 de 64 bits), `patch_cliente_3026.zip` (1.0.25 de 32 bits),
-  `patch_cliente_4025.zip` (1.0.24 de 64 bits) y `patch_cliente_3025.zip`
-  (1.0.24 de 32 bits); los equivalentes del chofer son
-  `patch_chofer_4041/3041/4040/3040/4039/3039.zip`.
-  Hay que mantener las tres versiones anteriores, no solo la inmediata: un
-  telefono que **ya aplico un parche** reporta la version del parche
-  (`1.0.25-p1`) pero conserva su `versionCode` base (`4024`), asi que sigue
-  necesitando el parche de esa base para no caer al APK completo.
-- `static/ota_client.json` / `static/ota_driver.json` — manifiestos que dicen
-  cual es la ultima version, el historial de releases y los parches (con su
-  `abi`, `md5` y `target_version_code`).
-- Endpoints: `GET /healthz` (liveness), `GET /readyz` (Postgres responde) y
-  `GET /app/version?version_actual=1.0.25&version_codigo=4026&app=client`
-  (opcional `&abi=arm64-v8a`).
+### Chofer: APK universal
 
-Regla de decision (`routers/app_updates.py`, `_MAX_PATCH_DISTANCE = 3`):
+En `static/` quedan:
 
-- Al dia -> `tipo_actualizacion: "none"`.
-- Hasta **3 versiones** por detras y hay parche para **ese** `versionCode` ->
-  `"patch"` (descarga ~3 MB, se aplica al reabrir).
-- Sin parche para ese APK base, o **mas de 3 versiones** de salto -> `"apk"`
-  (aviso bloqueante en la app, ~28-38 MB). El aviso se ignora mientras haya un
-  viaje activo y se reevalua al terminar.
+- `static/RapiTaxi_Chofer.apk` — build de uso, universal: incluye
+  `arm64-v8a` y `armeabi-v7a`, asi que sirve para telefonos de 32 y 64 bits.
+  Un solo `versionCode`, sin los desplazamientos de `--split-per-abi`.
+- `static/RapiTaxi_Chofer_DEV_arm64.apk` — build de prueba
+  (`com.taxirapid.driver.dev`), no se sube a git.
 
-Un parche solo sirve para el APK base con el que se compilo
-(`--target-version-code`), asi que las instalaciones anteriores al sistema OTA
-siempre reciben el APK completo. Un parche tampoco se sirve si su `version` no
-empieza por la version actual (`1.0.26-p1`): uno viejo dejaria la app marcada
-como parcheada en una version intermedia y no volveria a actualizarse.
+Los enlaces **`/d64`** y **`/d32`** apuntan al mismo APK universal.
 
-El APK de respaldo se elige por ABI. Los telefonos de 32 bits rechazan el APK
-de 64 con "paquete no valido", asi que el endpoint devuelve
-`app_cliente_32bits.apk` / `app_chofer_32bits.apk` cuando el `versionCode`
-instalado esta en el rango 3xxx o cuando la app manda `abi=armeabi-v7a`
-(`--split-per-abi` desplaza armeabi-v7a +1000 y arm64-v8a +2000).
+### Manifiesto y reglas (`routers/app_updates.py`)
+
+`static/ota_driver.json` guarda la version actual, la anterior y los parches:
+
+- Se conservan **2 versiones de produccion** (actual e inmediatamente
+  anterior) + la de prueba aparte.
+- `_MAX_PATCH_DISTANCE = 1`: parche solo desde la version anterior. Dos o mas
+  versiones atras, APK completo.
+- Un solo parche por actualizacion (el APK es universal, sin separar ABI).
+
+Decision de `GET /app/version?app=driver`:
+
+- Al dia -> `none`.
+- Version mas nueva que la publicada -> `none` (no se degrada).
+- `force_update_below` > 0 y `versionCode` instalado por debajo -> `apk`. Es el
+  cierre de la transicion.
+- Con `force_update_below` en 0, una version desconocida mas vieja -> `none`:
+  la flota antigua (`com.taxirapid.taxi_driver` 1.0.42, firma distinta) sigue
+  trabajando mientras migra.
+- Version anterior con parche para su `versionCode` -> `patch`.
+- Cualquier otro caso -> `apk`.
+
+### Dialogo de actualizacion de la app del chofer
+
+Cuando el backend pide `apk`, la app muestra un dialogo como maximo **una vez
+al dia** (al abrir o al volver del segundo plano):
+
+- **Actualizar ahora** abre la descarga.
+- **Actualizar mas tarde** permite seguir trabajando y arranca un contador de
+  **5 dias**. Cada dia que abre la app vuelve a salir una vez y el contador
+  baja.
+- Al terminar los 5 dias el dialogo pasa a ser **obligatorio** (sin "mas
+  tarde").
+- Nunca interrumpe un viaje activo: queda pendiente hasta que termine.
+- Si cambia la version ofrecida, el contador se reinicia.
+- El estado se guarda en `SharedPreferences`.
+- Los parches no muestran dialogo (se aplican solos) y los builds `.dev` no
+  reciben el aviso, para no autobloquear la app de prueba.
+
+La flota antigua 1.0.42 conserva su dialogo anterior (su clave de firma esta
+perdida y no se puede recompilar): al cerrar la transicion se le manda el APK
+nuevo, que se instala **al lado** porque es otro paquete.
 
 ### Compilar
 
-**Sin claves de mapas.** El estilo se sirve desde Martin y las teselas salen de
-`cuba.mbtiles`; no hay `MAPTILER_API_KEY` que inyectar. El script hace las dos
-apps y copia los 4 APK a `static/`:
+APK universal del chofer (sin `--split-per-abi`):
 
 ```powershell
 cd E:\Taxi_Rapid
 powershell -ExecutionPolicy Bypass -File scripts\compilar_apks.ps1
-# o a mano, para una sola app:
-cd E:\Taxi_Rapid\frontend\taxi_client   # o taxi_driver
-flutter build apk --release --split-per-abi --no-pub
-# -> build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+# o a mano:
+cd E:\Taxi_Rapid\frontend\taxi_driver
+flutter build apk --release --tree-shake-icons --no-pub
+# -> build/app/outputs/flutter-apk/app-release.apk
+Copy-Item build\app\outputs\flutter-apk\app-release.apk ..\..\static\RapiTaxi_Chofer.apk
 ```
 
-Esos APK son los de distribucion normal (`com.taxirapid.taxi_client` y
-`com.taxirapid.driver`). Para probar en un telefono **sin desinstalar la
-version de Play**, usa el script DEV:
+El script DEV sigue compilando las dos apps de prueba con `RAPITAXI_DEV=true`
+(`applicationIdSuffix = ".dev"`):
 
 ```powershell
-cd E:\Taxi_Rapid
 powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
 ```
-
-El script DEV define `RAPITAXI_DEV=true`, asi que Gradle aplica
-`applicationIdSuffix = ".dev"` y el nombre visible pasa a
-`RapiTaxi Cliente (DEV)` / `RapiTaxi Chofer (DEV)`. Los APK quedan en:
 
 - `static/RapiTaxi_Cliente_DEV_arm64.apk`
 - `static/RapiTaxi_Chofer_DEV_arm64.apk`
 
-No genera AAB, no toca Play Console y usa la misma keystore de release. Los
-AAB de Codemagic no definen `RAPITAXI_DEV`, por lo que siguen con el paquete
-original de Play.
+No genera AAB y no toca Play Console; usa la misma keystore de release.
 
-Ojo: `--split-per-abi` desplaza el `versionCode` por ABI: `armeabi-v7a`
-suma 1000 y `arm64-v8a` suma 2000, y encima va el build number. El `arm64-v8a`
-de `1.0.2+3` reporta **2003**. Ese es el numero que va en `--version-code`; el
-del APK base 1.0.1+2 es **2002** y va en `--target-version-code`.
-
-### Publicar un APK nuevo
+### Publicar una version del chofer
 
 ```powershell
 cd E:\Taxi_Rapid
-python scripts/publicar_ota.py --app client --version 1.0.2 --version-code 2003 `
-  --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-git add static/ota_client.json static/app_latest.apk
-git commit -m "chore: publicar APK 1.0.2"
+python scripts/publicar_ota.py --app driver --version 1.0.54 --version-code 6064 `
+  --apk frontend/taxi_driver/build/app/outputs/flutter-apk/app-release.apk
+git add static/RapiTaxi_Chofer.apk static/ota_driver.json
+git commit -m "chore: publicar APK chofer 1.0.54"
 git push origin main
 ```
 
-Si el APK anterior se descargo corrupto, publica con un nombre nuevo para
-saltarse la cache (`--apk-name app_cliente_v2.apk`) y sube ese archivo:
+El script conserva solo las dos ultimas releases del manifiesto y no acepta
+`--app client`.
+
+### Publicar un parche ligero (chofer universal)
+
+Se genera desde el APK nuevo, atado al `versionCode` del APK base anterior:
 
 ```powershell
-python scripts/publicar_ota.py --app client --version 1.0.3 --version-code 2004 `
-  --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk `
-  --apk-name app_cliente_v2.apk
-git add static/ota_client.json static/app_cliente_v2.apk
-```
-
-### Publicar los APK de 64 y 32 bits (distribucion hibrida)
-
-Compila una sola vez con `--split-per-abi` y copia los dos APK a `static/`.
-`--apk-name` solo controla el que registra el manifiesto OTA (el de 64 bits);
-el de 32 bits se copia aparte:
-
-```powershell
-cd E:\Taxi_Rapid\frontend\taxi_client   # o taxi_driver
-flutter build apk --release --split-per-abi --no-pub
+cd E:\Taxi_Rapid\frontend\taxi_driver
+dart run flutter_patcher:pack `
+  --apk build/app/outputs/flutter-apk/app-release.apk `
+  --version 1.0.54-p1 --target-version-code 6063 --out dist\v154_6063
 
 cd E:\Taxi_Rapid
-copy frontend\taxi_client\build\app\outputs\flutter-apk\app-arm64-v8a-release.apk static\app_cliente_64bits.apk
-copy frontend\taxi_client\build\app\outputs\flutter-apk\app-armeabi-v7a-release.apk static\app_cliente_32bits.apk
-python scripts/publicar_ota.py --app client --version 1.0.22 --version-code 4023 `
-  --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk `
-  --apk-name app_cliente_64bits.apk
+python scripts/publicar_ota.py --app driver --version 1.0.54 --version-code 6064 `
+  --apk frontend/taxi_driver/build/app/outputs/flutter-apk/app-release.apk `
+  --patch frontend/taxi_driver/dist/v154_6063/patch.zip `
+  --patch-version 1.0.54-p1 --target-version-code 6063
 ```
 
-Haz lo mismo con `taxi_driver` y `app_chofer_64bits.apk` /
-`app_chofer_32bits.apk` (`--app driver`). Las copias legacy de 64 bits
-(`app_cliente_v2.apk`, `app_latest.apk`, `app_chofer_latest.apk`) se pueden
-dejar como estan: un enlace viejo instala esa version y la app se actualiza
-sola con el parche en el primer arranque (por eso conviene tener parche para
-la base anterior). Refrescarlas solo sirve para que el enlace viejo entregue
-directamente el build nuevo, a costa de ~100 MB mas en el repositorio por
-release.
-
-El mensaje de "Compartir App" lleva los enlaces cortos del backend
-(`https://<host>/c64` y `/c32` en el cliente, `/d64` y `/d32` en el chofer;
-constantes `appDownloadUrl`/`appDownloadUrl32` y
-`driverDownloadUrl`/`driverDownloadUrl32` en `lib/api_config.dart`).
-
-### Publicar un parche ligero (mismo APK, sin reinstalar)
-
-El parche se genera **con el mismo Flutter** y desde el APK ya compilado de la
-version nueva. Hay que generar
-**uno por cada APK base y ABI** que se quiera poder parchear: las **tres
-versiones anteriores** (para 1.0.27: `4027/3027` de 1.0.26, `4026/3026` de
-1.0.25 y `4025/3025` de 1.0.24), porque `_MAX_PATCH_DISTANCE = 3`.
-
-Ojo con `publicar_ota.py`: **poda** los parches cuya version no empiece por la
-version publicada, asi que al publicar `1.0.27` hay que regenerar de una vez
-todos los parches `1.0.27-p1` de las bases que se quieran conservar. Si se
-publica solo el de la base inmediata, los telefonos que ya habian aplicado un
-parche (conservan su `versionCode` viejo) reciben el APK completo.
-
-```powershell
-cd E:\Taxi_Rapid\frontend\taxi_client
-dart run flutter_patcher:pack `
-  --apk build/app/outputs/flutter-apk/app-arm64-v8a-release.apk `
-  --version 1.0.26-p1 --target-version-code 4026 --abi arm64-v8a --out dist\v126_arm64_4026
-dart run flutter_patcher:pack `
-  --apk build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk `
-  --version 1.0.26-p1 --target-version-code 3026 --abi armeabi-v7a --out dist\v126_armv7_3026
-# repite con --target-version-code 4025/3025 (1.0.24) y 4024/3024 (1.0.23)
-# para cubrir las tres versiones anteriores; imprime el md5 de cada zip
-
-cd E:\Taxi_Rapid
-python scripts/publicar_ota.py --app client --version 1.0.26 --version-code 4027 `
-  --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk `
-  --apk-name app_cliente_64bits.apk `
-  --patch frontend/taxi_client/dist/v126_arm64_4026/patch.zip `
-  --patch-version 1.0.26-p1 --target-version-code 4026 --patch-abi arm64-v8a
-python scripts/publicar_ota.py --app client --version 1.0.26 --version-code 4027 `
-  --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk `
-  --apk-name app_cliente_64bits.apk `
-  --patch frontend/taxi_client/dist/v126_armv7_3026/patch.zip `
-  --patch-version 1.0.26-p1 --target-version-code 3026 --patch-abi armeabi-v7a
-```
-
-`publicar_ota.py` copia cada zip a `static/patch_<cliente|chofer>_<versionCodeBase>.zip`
-(nombre unico por base, asi no pisa los demas; se puede forzar con
-`--patch-name`), anota `abi`/`md5`/`target_version_code` y **poda** las entradas
-del manifiesto cuyo archivo falta, cuyo md5 ya no coincide o que no llevan a la
-version publicada.
-
-El parche se aplica en el **siguiente arranque en frio**, nunca en caliente, y
-se revierte solo si la app no arranca. Si no existe parche para el APK base
-instalado (o el salto es de mas de 3 versiones), la app recibe el APK completo.
+Se sirve **un solo parche por actualizacion**: el APK es universal, sin
+separar 32/64 bits. El parche se aplica en el siguiente arranque en frio y se
+revierte solo si la app no arranca. Si no hay parche para el APK base
+instalado, la app recibe el APK completo.
 
 ### Probar OTA contra un servidor local
 

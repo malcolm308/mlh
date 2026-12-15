@@ -1,15 +1,17 @@
-# Compila las apps de cliente y chofer (64 + 32 bits) para el OTA de Render.
+# Compila el APK universal del chofer para el OTA de Render.
 #
 # El mapa usa el estilo propio de Martin (`$API/MARTIN_URL/style/taxi`), sin
-# MapTiler ni claves. Estos APK son los de distribucion normal: NO llevan el
-# sufijo `.dev`. Para el entorno de pruebas aislado usa
-# `scripts\compilar_apks_dev.ps1`.
+# MapTiler ni claves. El APK es universal (arm64-v8a + armeabi-v7a), sin
+# `--split-per-abi`: un solo versionCode y un solo enlace de descarga. NO lleva
+# el sufijo `.dev`; para el entorno de pruebas usa `scripts\compilar_apks_dev.ps1`.
+#
+# El cliente ya no se publica aqui: se distribuye solo por Google Play.
 #
 # Uso:
 #   powershell -ExecutionPolicy Bypass -File scripts\compilar_apks.ps1
 #
-# Despues hay que publicar los manifiestos con scripts\publicar_ota.py y
-# generar los parches (ver README).
+# Despues hay que publicar el manifiesto con scripts\publicar_ota.py y
+# generar el parche (ver README).
 
 $ErrorActionPreference = 'Stop'
 
@@ -18,28 +20,20 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:RAPITAXI_DEV -ErrorAction SilentlyContinue
 
 $raiz = Split-Path -Parent $PSScriptRoot
+$ruta = Join-Path $raiz 'frontend\taxi_driver'
 
-$apps = @(
-    @{ dir = 'taxi_client'; nombre = 'app_cliente' },
-    @{ dir = 'taxi_driver'; nombre = 'app_chofer' }
-)
+Push-Location $ruta
+try {
+    Write-Host '[build] taxi_driver (APK universal) con estilo propio de Martin...' -ForegroundColor Cyan
+    flutter build apk --release --tree-shake-icons --no-pub
+    if ($LASTEXITCODE -ne 0) { throw 'Fallo el build de taxi_driver' }
 
-foreach ($app in $apps) {
-    $ruta = Join-Path $raiz "frontend\$($app.dir)"
-    Push-Location $ruta
-    try {
-        Write-Host "[build] $($app.dir) con estilo propio de Martin..." -ForegroundColor Cyan
-        flutter build apk --release --split-per-abi --no-pub
-        if ($LASTEXITCODE -ne 0) { throw "Fallo el build de $($app.dir)" }
-
-        $salida = 'build\app\outputs\flutter-apk'
-        Copy-Item "$salida\app-arm64-v8a-release.apk" `
-            (Join-Path $raiz "static\$($app.nombre)_64bits.apk") -Force
-        Copy-Item "$salida\app-armeabi-v7a-release.apk" `
-            (Join-Path $raiz "static\$($app.nombre)_32bits.apk") -Force
-        Write-Host "[build] $($app.nombre) 64/32 bits copiados a static\" -ForegroundColor Green
-    }
-    finally {
-        Pop-Location
-    }
+    $salida = 'build\app\outputs\flutter-apk\app-release.apk'
+    $destino = Join-Path $raiz 'static\RapiTaxi_Chofer.apk'
+    Copy-Item $salida $destino -Force
+    $tam = [math]::Round((Get-Item $destino).Length / 1MB, 1)
+    Write-Host "[build] RapiTaxi_Chofer.apk copiado a static\ ($tam MB)" -ForegroundColor Green
+}
+finally {
+    Pop-Location
 }

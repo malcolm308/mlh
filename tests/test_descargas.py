@@ -1,8 +1,9 @@
 """Enlaces cortos de descarga `/c64`, `/c32`, `/d64` y `/d32`.
 
-Sustituyen al acortador externo (shty.in): cada ruta responde 302 directo al
-APK de `/static`, sin pagina intermedia. La redireccion es relativa para que el
-telefono siga en https detras del proxy de Render.
+El cliente ya se distribuye solo por Google Play: `/c64` y `/c32` redirigen a
+su ficha. Los enlaces del chofer siguen respondiendo 302 al APK de `/static`.
+La redireccion del APK es relativa para que el telefono siga en https detras
+del proxy de Render.
 
     python -m unittest tests.test_descargas -v
 """
@@ -33,31 +34,32 @@ class DescargasTest(unittest.TestCase):
         self.assertEqual(respuesta.headers["location"], f"/static/{archivo}")
         self.assertEqual(respuesta.headers["cache-control"], "no-store")
 
-    def test_cliente_64(self):
-        self._publicar(descargas.APK_CLIENTE_64)
-        self._assert_redirige(descargas.apk_cliente_64(),
-                             descargas.APK_CLIENTE_64)
+    def _assert_redirige_play(self, respuesta):
+        self.assertEqual(respuesta.status_code, 302)
+        self.assertEqual(respuesta.headers["location"], descargas.PLAY_CLIENTE)
+        self.assertEqual(respuesta.headers["cache-control"], "no-store")
 
-    def test_cliente_32(self):
-        self._publicar(descargas.APK_CLIENTE_32)
-        self._assert_redirige(descargas.apk_cliente_32(),
-                             descargas.APK_CLIENTE_32)
+    def test_cliente_64_va_a_play(self):
+        self._assert_redirige_play(descargas.apk_cliente_64())
+
+    def test_cliente_32_va_a_play(self):
+        self._assert_redirige_play(descargas.apk_cliente_32())
 
     def test_chofer_64(self):
-        self._publicar(descargas.APK_CHOFER_64)
+        self._publicar(descargas.APK_CHOFER)
         self._assert_redirige(descargas.apk_chofer_64(),
-                             descargas.APK_CHOFER_64)
+                             descargas.APK_CHOFER)
 
     def test_chofer_32(self):
-        self._publicar(descargas.APK_CHOFER_32)
+        self._publicar(descargas.APK_CHOFER)
         self._assert_redirige(descargas.apk_chofer_32(),
-                             descargas.APK_CHOFER_32)
+                             descargas.APK_CHOFER)
 
     def test_apk_sin_publicar_da_404_claro(self):
         with self.assertRaises(HTTPException) as ctx:
-            descargas.apk_cliente_64()
+            descargas.apk_chofer_64()
         self.assertEqual(ctx.exception.status_code, 404)
-        self.assertIn(descargas.APK_CLIENTE_64, ctx.exception.detail)
+        self.assertIn(descargas.APK_CHOFER, ctx.exception.detail)
 
 
 if __name__ == "__main__":

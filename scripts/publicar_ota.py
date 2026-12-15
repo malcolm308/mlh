@@ -1,21 +1,24 @@
 """Publica un APK (y opcionalmente un parche) en `static/` y actualiza el
-manifiesto OTA que lee `GET /app/version`.
+manifiesto OTA del chofer que lee `GET /app/version`.
+
+El APK del chofer es universal: un solo archivo sirve para 32 y 64 bits y se
+publica como `static/RapiTaxi_Chofer.apk`. Se conservan solo la version actual
+y la anterior; los parches se generan unicamente desde la version anterior.
+
+El cliente ya no usa OTA: se distribuye solo por Google Play.
 
 Ejemplos:
 
-    # APK nuevo del cliente, sin parche (instalaciones viejas bajan el APK)
-    python scripts/publicar_ota.py --app client --version 1.0.2 --version-code 3 \
-        --apk frontend/taxi_client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+    # APK nuevo del chofer, sin parche (instalaciones viejas bajan el APK)
+    python scripts/publicar_ota.py --app driver --version 1.0.53 \
+        --version-code 6063 --apk frontend/taxi_driver/build/app/outputs/\
+flutter-apk/app-release.apk
 
-    # Nombre distinto para saltarse la cache del navegador/telefono
-    python scripts/publicar_ota.py --app client --version 1.0.3 --version-code 4004 \
-        --apk .../app-arm64-v8a-release.apk --apk-name app_cliente_v2.apk
-
-    # Parche para quien tenga el APK base 1.0.1 (versionCode 2)
-    python scripts/publicar_ota.py --app client --version 1.0.2 --version-code 3 \
-        --apk .../app-arm64-v8a-release.apk \
-        --patch frontend/taxi_client/dist/patch.zip \
-        --patch-version 1.0.2-p1 --target-version-code 2
+    # Parche para quien tenga el APK base 1.0.52 (versionCode 6062)
+    python scripts/publicar_ota.py --app driver --version 1.0.53 \
+        --version-code 6063 --apk .../app-release.apk \
+        --patch frontend/taxi_driver/dist/patch.zip \
+        --patch-version 1.0.53-p1 --target-version-code 6062
 
 El parche SIEMPRE se ata al `versionCode` del APK sobre el que se compilo: un
 telefono con otra base no lo recibe (el backend le manda el APK completo).
@@ -39,15 +42,15 @@ MANIFIESTOS = {
 }
 APK_DESTINO = {
     "client": "app_latest.apk",
-    "driver": "app_chofer_latest.apk",
+    "driver": "RapiTaxi_Chofer.apk",
 }
 
 # Los archivos usan el nombre en espanol (coherente con los APK publicados).
 NOMBRE_APP = {"client": "cliente", "driver": "chofer"}
 
-# Cuantas versiones se conservan en el historial. Con 2 basta para distinguir
-# "un salto" de "muy atrasada"; se guardan 5 por comodidad al diagnosticar.
-MAX_RELEASES = 5
+# Solo se conservan la version actual y la inmediatamente anterior. Con eso
+# basta para servir parches desde la anterior; mas atras se manda APK.
+MAX_RELEASES = 2
 
 
 def _md5(ruta: Path) -> str:
@@ -76,9 +79,9 @@ def main() -> None:
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument(
         "--apk-name",
-        help="Nombre del APK dentro de static/. Por defecto app_latest.apk "
-             "(cliente) o app_chofer_latest.apk (chofer). Un nombre nuevo "
-             "evita que el navegador o el telefono sirvan una copia cacheada.",
+        help="Nombre del APK dentro de static/. Por defecto "
+             "RapiTaxi_Chofer.apk. Un nombre nuevo evita que el navegador o "
+             "el telefono sirvan una copia cacheada.",
     )
     parser.add_argument("--patch", type=Path, help="patch.zip generado por pack")
     parser.add_argument("--patch-version", help="1.0.2-p1")
@@ -90,6 +93,10 @@ def main() -> None:
                              "patch_<app>_<versionCodeBase>.zip, para no pisar "
                              "los parches de otras bases.")
     args = parser.parse_args()
+
+    if args.app == "client":
+        raise SystemExit(
+            "El cliente se actualiza solo por Google Play: no se publica OTA.")
 
     if not args.apk.is_file():
         raise SystemExit(f"No existe el APK: {args.apk}")
