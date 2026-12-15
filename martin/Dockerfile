@@ -1,4 +1,11 @@
-FROM ghcr.io/maplibre/martin:latest
+# Martin 2.0 (publicado el 2/12/2026) cambio las imagenes Docker a Wolfi sobre
+# `scratch`: no traen shell ni gestor de paquetes y corren como uid 65532. Con
+# `:latest` el build empezaba a fallar en el `RUN apt-get` de abajo
+# (`exec /bin/sh: no such file or directory`). Este Dockerfile necesita shell,
+# `wget` y root para el entrypoint, asi que se fija la ultima 1.x.
+# Migrar a 2.x es un cambio aparte: `martin health` en vez del HEALTHCHECK con
+# wget, usuario no root y configuracion nueva.
+FROM ghcr.io/maplibre/martin:1.16.1
 
 USER root
 
