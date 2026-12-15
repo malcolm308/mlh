@@ -208,6 +208,32 @@ def _steps_y_nodos(ruta: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[int
     return pasos, nodos
 
 
+def _serie_tiempos(tiempos: List[Optional[float]]) -> List[int]:
+    """Timestamps en segundos enteros y estrictamente crecientes, o `[]`.
+
+    OSRM exige una serie monotona: si dos fixes caen en el mismo segundo (o la
+    app manda el mismo `timestamp` repetido), la peticion entera se rechaza,
+    asi que en ese caso es mejor resolver el matching sin tiempos.
+
+    Van como enteros porque el servidor publico responde 400 si lleva
+    decimales (`...6000.000`), y entonces el endpoint devolvia 502.
+    """
+    if not tiempos or any(t is None for t in tiempos):
+        return []
+    try:
+        serie = [int(round(float(t))) for t in tiempos]  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return []
+    if all(b > a for a, b in zip(serie, serie[1:])):
+        return serie
+    return []
+
+
+def _encajados(cuerpo: Dict[str, Any]) -> int:
+    """Cuantos fixes de la ventana encajo OSRM (`tracepoints` no nulos)."""
+    return sum(1 for tp in (cuerpo.get("tracepoints") or []) if tp)
+
+
 def _instruccion(tipo: str, modificador: Optional[str], nombre: str) -> str:
     nombre = (nombre or "").strip()
     calle = f" por {nombre}" if nombre else ""
@@ -382,17 +408,27 @@ async def match_traza(req: MatchRequest):
         "&tidy=false&annotations=nodes"
         f"&radiuses={radios}"
     )
-    # `timestamps` solo si TODOS los fixes traen uno estrictamente creciente:
-    # OSRM rechaza la peticion entera si la serie no es monotona.
-    tiempos = [f.timestamp for f in req.fixes]
-    if all(t is not None for t in tiempos):
-        serie = [float(t) for t in tiempos]  # type: ignore[arg-type]
-        if all(b > a for a, b in zip(serie, serie[1:])):
-            query += "&timestamps=" + ";".join(f"{t:.3f}" for t in serie)
+    url = f"{OSRM_MATCH}/{coords}{query}"
 
-    cuerpo = await _get_osrm(
-        f"{OSRM_MATCH}/{coords}{query}", timeout=_TIMEOUT_MATCH_S
+    # `timestamps` solo si TODOS los fixes traen uno y la serie, ya en
+    # segundos enteros, sigue siendo estrictamente creciente: OSRM rechaza la
+    # peticion entera si no lo es.
+    serie = _serie_tiempos([f.timestamp for f in req.fixes])
+    url_tiempos = (
+        f"{url}&timestamps=" + ";".join(str(t) for t in serie) if serie else None
     )
+
+    cuerpo = await _get_osrm(url_tiempos or url, timeout=_TIMEOUT_MATCH_S)
+
+    # Con `timestamps`, OSRM descarta los fixes que no caben en el tiempo
+    # disponible: una calle de un solo sentido obliga a rodear la manzana y el
+    # hueco entre dos fixes no alcanza, asi que media ventana se queda sin
+    # encajar. Si se cae mas de la mitad, se repite sin tiempos. Para decidir
+    # la calle interesa que encajen todos los fixes, no la velocidad.
+    if url_tiempos and _encajados(cuerpo) * 2 < len(req.fixes):
+        sin_tiempos = await _get_osrm(url, timeout=_TIMEOUT_MATCH_S)
+        if _encajados(sin_tiempos) > _encajados(cuerpo):
+            cuerpo = sin_tiempos
     matchings = cuerpo.get("matchings") or []
     if not matchings:
         raise HTTPException(

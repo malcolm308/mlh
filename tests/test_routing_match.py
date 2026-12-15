@@ -76,23 +76,62 @@ RESPUESTA_OSRM = {
 }
 
 
-def _peticion(accuracies=(3, 200, 10)):
+def _peticion(accuracies=(3, 200, 10), tiempos=None):
     return routing.MatchRequest(
         fixes=[
-            routing.FixGps(lat=23.138158, lng=-82.360317, accuracy=a)
-            for a in accuracies
+            routing.FixGps(
+                lat=23.138158 + i * 0.0001,
+                lng=-82.360317,
+                accuracy=a,
+                timestamp=(tiempos[i] if tiempos else None),
+            )
+            for i, a in enumerate(accuracies)
         ]
     )
 
 
+def _cuerpo_simple(encajados, total, distancia=100.0):
+    """Respuesta de OSRM con `encajados` fixes resueltos y el resto en null."""
+    tracepoints = [
+        {
+            "location": [-82.3601, 23.1390],
+            "name": "Consulado",
+            "waypoint_index": 0,
+            "alternatives_count": 0,
+        }
+        for _ in range(encajados)
+    ]
+    tracepoints += [None] * (total - encajados)
+    return {
+        "code": "Ok",
+        "tracepoints": tracepoints,
+        "matchings": [
+            {
+                "confidence": 0.5,
+                "distance": distancia,
+                "duration": 10.0,
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-82.3601, 23.1390], [-82.3601, 23.1400]],
+                },
+                "legs": [],
+            }
+        ],
+    }
+
+
 class MatchTrazaTest(unittest.IsolatedAsyncioTestCase):
     def _capturar(self, respuesta):
-        """Sustituye `_get_osrm` y devuelve la lista donde cae la URL pedida."""
+        """Sustituye `_get_osrm` y devuelve la lista donde cae la URL pedida.
+
+        `respuesta` puede ser el cuerpo fijo o una funcion `url -> cuerpo`, para
+        simular un primer intento con `timestamps` y otro sin ellos.
+        """
         urls = []
 
         async def falso(url, timeout=routing._TIMEOUT_S):
             urls.append(url)
-            return respuesta
+            return respuesta(url) if callable(respuesta) else respuesta
 
         parche = mock.patch.object(routing, "_get_osrm", falso)
         parche.start()
@@ -165,6 +204,82 @@ class MatchTrazaTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as ctx:
             await routing.match_traza(req)
         self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_timestamps_van_en_segundos_enteros(self):
+        urls = self._capturar(_cuerpo_simple(4, 4))
+        req = _peticion(
+            accuracies=(7, 7, 7, 7),
+            tiempos=(1765826000.4, 1765826009.6, 1765826018.2, 1765826027.9),
+        )
+        await routing.match_traza(req)
+
+        url = urls[0]
+        self.assertIn(
+            "timestamps=1765826000;1765826010;1765826018;1765826028", url)
+        # El servidor publico devuelve 400 con decimales ("...000.000").
+        self.assertNotIn("1765826000.000", url)
+
+    async def test_timestamps_repetidos_no_se_mandan(self):
+        urls = self._capturar(_cuerpo_simple(3, 3))
+        req = _peticion(
+            accuracies=(7, 7, 7),
+            tiempos=(1765826000.1, 1765826000.4, 1765826009.0),
+        )
+        await routing.match_traza(req)
+
+        self.assertNotIn("timestamps=", urls[0])
+
+    async def test_reintenta_sin_tiempos_si_se_cae_la_ventana(self):
+        def respuesta(url):
+            if "timestamps=" in url:
+                return _cuerpo_simple(2, 6, distancia=900.0)
+            return _cuerpo_simple(6, 6, distancia=120.0)
+
+        urls = self._capturar(respuesta)
+        req = _peticion(
+            accuracies=(7,) * 6,
+            tiempos=tuple(1765826000 + i * 9 for i in range(6)),
+        )
+        cuerpo = await routing.match_traza(req)
+
+        self.assertEqual(len(urls), 2, "un intento con tiempos y otro sin ellos")
+        self.assertIn("timestamps=", urls[0])
+        self.assertNotIn("timestamps=", urls[1])
+        # Se queda la respuesta que encaja todos los fixes.
+        self.assertEqual(len(cuerpo["puntos"]), 6)
+        self.assertTrue(all(p["encajado"] for p in cuerpo["puntos"]))
+        self.assertAlmostEqual(cuerpo["distancia_m"], 120.0)
+
+    async def test_no_reintenta_si_encajan_todos(self):
+        urls = self._capturar(_cuerpo_simple(6, 6))
+        req = _peticion(
+            accuracies=(7,) * 6,
+            tiempos=tuple(1765826000 + i * 9 for i in range(6)),
+        )
+        await routing.match_traza(req)
+        self.assertEqual(len(urls), 1)
+
+    async def test_sin_timestamps_no_hay_reintento(self):
+        urls = self._capturar(_cuerpo_simple(2, 6))
+        req = _peticion(accuracies=(7,) * 6)
+        await routing.match_traza(req)
+        self.assertEqual(len(urls), 1)
+
+
+class SerieTiemposTest(unittest.TestCase):
+    def test_redondea_a_segundos(self):
+        self.assertEqual(
+            routing._serie_tiempos([1.4, 2.6, 4.0]), [1, 3, 4])
+
+    def test_rechaza_segundos_repetidos(self):
+        self.assertEqual(routing._serie_tiempos([1.0, 1.2, 3.0]), [])
+
+    def test_rechaza_serie_no_creciente(self):
+        self.assertEqual(routing._serie_tiempos([5.0, 3.0]), [])
+
+    def test_rechaza_si_falta_alguno(self):
+        self.assertEqual(routing._serie_tiempos([1.0, None, 3.0]), [])
+        self.assertEqual(routing._serie_tiempos([]), [])
 
 
 if __name__ == "__main__":
