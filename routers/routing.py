@@ -407,8 +407,12 @@ async def match_traza(req: MatchRequest):
     # Punto encajado de cada fix. `tracepoints[i]` puede ser null cuando OSRM
     # no encontro calle para ese fix; se conserva el indice para no desalinear
     # la ventana del cliente.
+    #
+    # OJO: en la respuesta de OSRM `/match` la lista `tracepoints` va en la
+    # RAIZ del cuerpo, al mismo nivel que `matchings`, no dentro de cada
+    # matching. Leerla de `m` devolvia siempre una lista vacia.
     puntos: List[Dict[str, Any]] = []
-    tracepoints = m.get("tracepoints") or []
+    tracepoints = cuerpo.get("tracepoints") or []
     for i, tp in enumerate(tracepoints):
         if not tp:
             puntos.append({"indice": i, "encajado": False})
