@@ -1,5 +1,4 @@
-"""
-Recalculo de ruta del conductor cuando se desvía de la ruta original.
+"""Ruteo y map-matching del conductor.
 
 El endpoint existe por dos razones:
 
@@ -11,7 +10,14 @@ El endpoint existe por dos razones:
 Formato de la respuesta: identico al que ya devuelve el servicio de routing de
 la app, para que `OsrmRoute` pueda leerlo sin cambios. La geometria va en
 GeoJSON (`LineString`), que es lo que entiende la capa del mapa.
+
+Desde la version 1.0.53 se anade `POST /match`: un proxy a OSRM `/match`
+(HMM/Viterbi sobre la red OSM) que recibe la ventana de fixes GPS con su
+precision y devuelve la traza encajada, las aristas/steps y los nodos. El
+cliente usa ese resultado como decision LOGICA de calle; el marcador se sigue
+dibujando en tiempo real con el filtro local.
 """
+import os
 import sys
 
 sys.path.insert(0, "E:\\Taxi_Rapid")
@@ -26,15 +32,36 @@ router = APIRouter(prefix="/api/routing", tags=["Routing"])
 
 # El mismo servidor que usa la app para la ruta inicial. Se deja configurable
 # por entorno para poder apuntar a una instancia propia sin tocar codigo.
-OSRM_BASE = "https://router.project-osrm.org/route/v1/driving"
+OSRM_BASE = os.getenv(
+    "OSRM_ROUTE_BASE", "https://router.project-osrm.org/route/v1/driving"
+)
+# Servicio de map-matching de traza (`/match`). Es el mismo motor OSRM, pero
+# con el plugin de matching (HMM/Viterbi sobre la red): recibe una secuencia de
+# puntos con su radio de incertidumbre y devuelve la traza encajada.
+OSRM_MATCH = os.getenv(
+    "OSRM_MATCH_BASE", "https://router.project-osrm.org/match/v1/driving"
+)
 
 # Perfiles que acepta OSRM en el path. La app solo usa `driving`; el resto se
-# permite por si el taxi necesita_PROFILE_ distinto mas adelante.
+# permite por si el taxi necesita otro perfil mas adelante.
 _PERFILES = {"driving", "cycling", "walking"}
 
 # Cortafuegos de OSRM: rechaza peticiones demasiado seguidas. Con estos valores
 # se puede atender un desvio por conductor sin acercarse al limite.
 _TIMEOUT_S = 10.0
+
+# El matching de una ventana de 8 fixes tarda mas que una ruta normal. Se le da
+# un margen mayor para que un OSRM lento no devuelva 504 en cada interseccion.
+_TIMEOUT_MATCH_S = 12.0
+
+# Radio maximo que se le pasa a OSRM por fix, en metros. `radiuses` acota la
+# busqueda de OSRM a la incertidumbre real del GPS; un tope evita que una
+# accuracy absurda (200 m) convierta el matching en una loteria.
+_RADIO_MATCH_MAX_M = 60.0
+_RADIO_MATCH_MIN_M = 8.0
+
+# Numero maximo de fixes que acepta una ventana de matching.
+_MAX_FIXES_MATCH = 12
 
 
 class Punto(BaseModel):
@@ -61,6 +88,158 @@ class RecalcularResponse(BaseModel):
     distance_meters: float
     duration_seconds: float
     geometry: Dict[str, Any]
+    # Los steps y los nodos son ADITIVOS: una app vieja que solo lee
+    # `geometry` sigue funcionando igual.
+    steps: List[Dict[str, Any]] = Field(default_factory=list)
+    nodes: List[int] = Field(default_factory=list)
+
+
+class FixGps(BaseModel):
+    """Un fix de la ventana de matching."""
+    lat: float
+    lng: float
+    accuracy: Optional[float] = None
+    timestamp: Optional[float] = None
+    # Rumbo del GPS en grados (0 = norte) si la app lo tiene. OSRM no lo usa,
+    # se devuelve en la respuesta para que el cliente pueda diagnosticar.
+    bearing: Optional[float] = None
+
+
+class MatchRequest(BaseModel):
+    """Ventana de fixes para el map-matching de traza."""
+    fixes: List[FixGps]
+    profile: str = Field(default="driving")
+    radio_max_m: float = Field(default=_RADIO_MATCH_MAX_M, ge=5, le=200)
+
+
+def _perfil_valido(perfil: str) -> str:
+    p = (perfil or "driving").lower()
+    if p not in _PERFILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Perfil no soportado: {perfil}. Use uno de {sorted(_PERFILES)}.",
+        )
+    return p
+
+
+async def _get_osrm(url: str, timeout: float = _TIMEOUT_S) -> Dict[str, Any]:
+    """GET a OSRM con los errores ya traducidos a HTTPException."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cliente:
+            resp = await cliente.get(url)
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="OSRM no respondio a tiempo.")
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"No se pudo contactar OSRM: {e}")
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"OSRM devolvio {resp.status_code}.")
+    try:
+        return resp.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="OSRM devolvio una respuesta ilegible.")
+
+
+def _coords_linea(geometria: Any) -> List[List[float]]:
+    """Normaliza una LineString GeoJSON a [[lng, lat], ...]."""
+    if not isinstance(geometria, dict):
+        return []
+    if geometria.get("type") != "LineString":
+        return []
+    coords = geometria.get("coordinates") or []
+    salida: List[List[float]] = []
+    for par in coords:
+        if isinstance(par, (list, tuple)) and len(par) >= 2:
+            try:
+                salida.append([float(par[0]), float(par[1])])
+            except (TypeError, ValueError):
+                continue
+    return salida
+
+
+def _nodos_de(paso: Dict[str, Any]) -> List[int]:
+    """Nodos OSM de union de un step.
+
+    OSRM con `annotations=nodes` deja los nodos en `step.annotation.nodes` y en
+    `leg.annotation.nodes`. Se prefiere el del step; si falta, se devuelve la
+    lista vacia en vez de inventar indices.
+    """
+    anot = paso.get("annotation") or {}
+    nodos = anot.get("nodes")
+    if isinstance(nodos, list):
+        return [int(n) for n in nodos if isinstance(n, (int, float))]
+    return []
+
+
+def _paso_a_dict(paso: Dict[str, Any]) -> Dict[str, Any]:
+    maniobra = paso.get("maneuver") or {}
+    loc = maniobra.get("location") or [None, None]
+    lng_m, lat_m = (loc + [None, None])[:2]
+    geometria = paso.get("geometry")
+    coords = _coords_linea(geometria)
+    nodos = _nodos_de(paso)
+    nombre = (paso.get("name") or "").strip()
+    return {
+        "nombre": nombre,
+        "tipo_maniobra": str(maniobra.get("type") or ""),
+        "modificador": str(maniobra.get("modifier") or ""),
+        "distancia_metros": float(paso.get("distance") or 0),
+        "duracion_segundos": float(paso.get("duration") or 0),
+        "coordenada": (
+            {"lat": float(lat_m), "lng": float(lng_m)}
+            if lng_m is not None and lat_m is not None
+            else None
+        ),
+        "geometria": {"type": "LineString", "coordinates": coords} if coords else None,
+        "nodos": nodos,
+    }
+
+
+def _steps_y_nodos(ruta: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[int]]:
+    pasos: List[Dict[str, Any]] = []
+    nodos: List[int] = []
+    for etapa in ruta.get("legs", []):
+        anot = etapa.get("annotation") or {}
+        nodos_etapa = anot.get("nodes") or []
+        if isinstance(nodos_etapa, list):
+            nodos.extend(int(n) for n in nodos_etapa if isinstance(n, (int, float)))
+        for paso in etapa.get("steps", []):
+            pasos.append(_paso_a_dict(paso))
+    return pasos, nodos
+
+
+def _instruccion(tipo: str, modificador: Optional[str], nombre: str) -> str:
+    nombre = (nombre or "").strip()
+    calle = f" por {nombre}" if nombre else ""
+    segun_mod = {
+        "left": "Gire a la izquierda%s" % calle,
+        "right": "Gire a la derecha%s" % calle,
+        "slight left": "Ligero cambio a la izquierda%s" % calle,
+        "slight right": "Ligero cambio a la derecha%s" % calle,
+        "sharp left": "Giro fuerte a la izquierda%s" % calle,
+        "sharp right": "Giro fuerte a la derecha%s" % calle,
+        "straight": "Siga recto%s" % calle,
+        "uturn": "De la vuelta en U%s" % calle,
+    }
+    switch = {
+        "depart": "Salga%s" % calle,
+        "straight": "Continúe recto%s" % calle,
+        "turn": segun_mod.get(modificador, "Gire%s" % calle),
+        "new name": "Continúe%s" % calle,
+        "merge": "Incorpórese%s" % calle,
+        "on ramp": "Tome el acceso%s" % calle,
+        "off ramp": "Tome la salida%s" % calle,
+        "end of road": segun_mod.get(modificador, "Al final de la calle gire%s" % calle),
+        "roundabout": "Rotonda: prepárese para girar%s" % calle,
+        "rotary": "Roseta: prepárese para girar%s" % calle,
+        "exit roundabout": "Salga de la rotonda%s" % calle,
+        "fork": segun_mod.get(modificador, "Manténgase en la bifurcación%s" % calle),
+        "arrive": "Llegó a su destino",
+    }
+    texto = switch.get(tipo)
+    if not texto and modificador:
+        texto = segun_mod.get(modificador)
+    return texto or "Continúe hacia su destino"
 
 
 @router.post("/recalculate", response_model=RecalcularResponse)
@@ -70,40 +249,18 @@ async def recalcular(req: RecalcularRequest):
     Devuelve 502 si OSRM no responde o no encuentra ninguna ruta, que es lo
     que la app necesita distinguir de un error de red propio.
     """
-    perfil = (req.profile or "driving").lower()
-    if perfil not in _PERFILES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Perfil no soportado: {req.profile}. Use uno de {sorted(_PERFILES)}.",
-        )
+    perfil = _perfil_valido(req.profile)
 
     # OSRM trabaja en orden lon,lat. El payload llega lat,lng porque es el que
     # usa la app en el resto de endpoints.
     url = (
         f"{OSRM_BASE}/{req.origin.lng},{req.origin.lat};"
         f"{req.destination.lng},{req.destination.lat}"
-        "?overview=full&geometries=geojson&steps=false&alternatives=false"
+        "?overview=full&geometries=geojson&steps=true&alternatives=false"
+        "&annotations=nodes"
     )
 
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_S) as cliente:
-            resp = await cliente.get(url)
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="OSRM no respondio a tiempo.")
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"No se pudo contactar OSRM: {e}")
-
-    if resp.status_code != 200:
-        raise HTTPException(
-            status_code=502,
-            detail=f"OSRM devolvio {resp.status_code}.",
-        )
-
-    try:
-        cuerpo = resp.json()
-    except ValueError:
-        raise HTTPException(status_code=502, detail="OSRM devolvio una respuesta ilegible.")
-
+    cuerpo = await _get_osrm(url)
     rutas = cuerpo.get("routes") or []
     if not rutas:
         # OSRM responde 200 con routes vacio cuando no hay camino posible.
@@ -114,16 +271,29 @@ async def recalcular(req: RecalcularRequest):
     if not isinstance(geometria, dict) or geometria.get("type") != "LineString":
         raise HTTPException(status_code=502, detail="OSRM devolvio una geometria inesperada.")
 
+    pasos, nodos = _steps_y_nodos(ruta)
+    for paso in pasos:
+        paso["instruccion"] = _instruccion(
+            paso.get("tipo_maniobra", ""),
+            paso.get("modificador") or None,
+            paso.get("nombre") or "",
+        )
+
     return RecalcularResponse(
         route={
             "geometry": geometria,
             "distance": ruta.get("distance", 0.0),
             "duration": ruta.get("duration", 0.0),
+            "steps": pasos,
+            "nodes": nodos,
         },
         distance_meters=float(ruta.get("distance", 0.0)),
         duration_seconds=float(ruta.get("duration", 0.0)),
         geometry=geometria,
+        steps=pasos,
+        nodes=nodos,
     )
+
 
 @router.post("/navegacion")
 async def navegacion(req: RecalcularRequest):
@@ -137,84 +307,32 @@ async def navegacion(req: RecalcularRequest):
         distancia_metros
         coordenada      {lat, lng} del punto donde ocurre la maniobra (para
                         que el asistente anote "pase por aki" por radio)
+        geometria       LineString del step, para encajar la posicion contra
+                        la calle exacta y no contra la polilinea entera
+        nodos           nodos OSM de union, alineados con `geometria`
     """
+    _perfil_valido(req.profile)
     url = (
         f"{OSRM_BASE}/{req.origin.lng},{req.origin.lat};"
         f"{req.destination.lng},{req.destination.lat}"
         "?overview=full&geometries=geojson&steps=true&alternatives=false"
+        "&annotations=nodes"
     )
 
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_S) as cliente:
-            resp = await cliente.get(url)
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="OSRM no respondio a tiempo.")
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"No se pudo contactar OSRM: {e}")
-
-    if resp.status_code != 200:
-        raise HTTPException(status_code=502, detail=f"OSRM devolvio {resp.status_code}.")
-    try:
-        cuerpo = resp.json()
-    except ValueError:
-        raise HTTPException(status_code=502, detail="OSRM devolvio una respuesta ilegible.")
-
+    cuerpo = await _get_osrm(url)
     rutas = cuerpo.get("routes") or []
     if not rutas:
         raise HTTPException(status_code=404, detail="No hay ruta entre los puntos dados.")
     ruta = rutas[0]
 
-    pasos = []
-    def _instr(tipo: str, modificador: Optional[str], nombre: str) -> str:
-        nombre = (nombre or "").strip()
-        calle = f" por {nombre}" if nombre else ""
-        segun_mod = {
-            "left": "Gire a la izquierda%s" % calle,
-            "right": "Gire a la derecha%s" % calle,
-            "slight left": "Ligero cambio a la izquierda%s" % calle,
-            "slight right": "Ligero cambio a la derecha%s" % calle,
-            "sharp left": "Giro fuerte a la izquierda%s" % calle,
-            "sharp right": "Giro fuerte a la derecha%s" % calle,
-            "straight": "Siga recto%s" % calle,
-            "uturn": "De la vuelta en U%s" % calle,
-        }
-        switch = {
-            "depart": "Salga%s" % calle,
-            "straight": "Continúe recto%s" % calle,
-            "turn": segun_mod.get(modificador, "Gire%s" % calle),
-            "new name": "Continúe%s" % calle,
-            "merge": "Incorpórese%s" % calle,
-            "on ramp": "Tome el acceso%s" % calle,
-            "off ramp": "Tome la salida%s" % calle,
-            "end of road": segun_mod.get(modificador, "Al final de la calle gire%s" % calle),
-            "roundabout": "Rotonda: prepárese para girar%s" % calle,
-            "rotary": "Roseta: prepárese para girar%s" % calle,
-            "exit roundabout": "Salga de la rotonda%s" % calle,
-            "fork": segun_mod.get(modificador, "Manténgase en la bifurcación%s" % calle),
-            "arrive": "Llegó a su destino",
-        }
-        texto = switch.get(tipo)
-        if not texto and modificador:
-            texto = segun_mod.get(modificador)
-        return texto or "Continúe hacia su destino"
-    for etapa in ruta.get("legs", []):
-        for s in etapa.get("steps", []):
-            maniobra = s.get("maneuver") or {}
-            punto = maniobra.get("location") or [None, None]
-            # OSRM entrega location en orden [lng, lat].
-            lng_m, lat_m = punto
-            if lng_m is None or lat_m is None:
-                continue
-            pasos.append({
-                "instruccion": _instr(
-                    str(maniobra.get("type") or ""),
-                    maniobra.get("modifier"),
-                    s.get("name") or "",
-                ),
-                "distancia_metros": float(s.get("distance") or 0),
-                "tipo_maniobra": str(maniobra.get("type") or ""),
-                "coordenada": {"lat": float(lat_m), "lng": float(lng_m)},
-            })
+    pasos, nodos = _steps_y_nodos(ruta)
+    for paso in pasos:
+        paso["instruccion"] = _instruccion(
+            paso.get("tipo_maniobra", ""),
+            paso.get("modificador") or None,
+            paso.get("nombre") or "",
+        )
+
     return {
         "origin": {"lat": req.origin.lat, "lng": req.origin.lng},
         "destination": {"lat": req.destination.lat, "lng": req.destination.lng},
@@ -222,6 +340,101 @@ async def navegacion(req: RecalcularRequest):
         "distance_meters": float(ruta.get("distance") or 0),
         "duration_seconds": float(ruta.get("duration") or 0),
         "steps": pasos,
+        "nodes": nodos,
+    }
+
+
+@router.post("/match")
+async def match_traza(req: MatchRequest):
+    """Map-matching de una ventana de fixes GPS contra la red OSM.
+
+    Sustituye la eleccion heuristica de calle por el HMM/Viterbi de OSRM:
+
+      * entrada: 5–8 fixes con `accuracy` (radio de incertidumbre) y, si se
+        puede, `timestamp`;
+      * `radiuses` = accuracy real de cada fix, acotada a
+        [_RADIO_MATCH_MIN_M, _RADIO_MATCH_MAX_M];
+      * `gaps=ignore` deja fuera los fixes imposibles sin romper la traza;
+      * devuelve la geometria encajada, los steps con nombre/sentido, los
+        nodos OSM de union y el punto encajado de cada fix.
+
+    El cliente NO debe usar la respuesta para mover el marcador: la decision
+    es logica (calle/arista/progreso). El dibujo en tiempo real lo lleva el
+    filtro local.
+    """
+    _perfil_valido(req.profile)
+    if len(req.fixes) < 2:
+        raise HTTPException(status_code=400, detail="Se necesitan al menos 2 fixes.")
+    if len(req.fixes) > _MAX_FIXES_MATCH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Demasiados fixes: maximo {_MAX_FIXES_MATCH}.",
+        )
+
+    coords = ";".join(f"{f.lng},{f.lat}" for f in req.fixes)
+    radios = ";".join(
+        f"{min(max(float(f.accuracy or _RADIO_MATCH_MIN_M), _RADIO_MATCH_MIN_M), req.radio_max_m):.1f}"
+        for f in req.fixes
+    )
+
+    query = (
+        "?overview=full&geometries=geojson&steps=true&gaps=ignore"
+        "&tidy=false&annotations=nodes"
+        f"&radiuses={radios}"
+    )
+    # `timestamps` solo si TODOS los fixes traen uno estrictamente creciente:
+    # OSRM rechaza la peticion entera si la serie no es monotona.
+    tiempos = [f.timestamp for f in req.fixes]
+    if all(t is not None for t in tiempos):
+        serie = [float(t) for t in tiempos]  # type: ignore[arg-type]
+        if all(b > a for a, b in zip(serie, serie[1:])):
+            query += "&timestamps=" + ";".join(f"{t:.3f}" for t in serie)
+
+    cuerpo = await _get_osrm(
+        f"{OSRM_MATCH}/{coords}{query}", timeout=_TIMEOUT_MATCH_S
+    )
+    matchings = cuerpo.get("matchings") or []
+    if not matchings:
+        raise HTTPException(
+            status_code=404,
+            detail="OSRM no pudo encajar la traza en ninguna calle.",
+        )
+
+    m = matchings[0]
+    geometria = m.get("geometry")
+    pasos, nodos = _steps_y_nodos(m)
+
+    # Punto encajado de cada fix. `tracepoints[i]` puede ser null cuando OSRM
+    # no encontro calle para ese fix; se conserva el indice para no desalinear
+    # la ventana del cliente.
+    puntos: List[Dict[str, Any]] = []
+    tracepoints = m.get("tracepoints") or []
+    for i, tp in enumerate(tracepoints):
+        if not tp:
+            puntos.append({"indice": i, "encajado": False})
+            continue
+        loc = tp.get("location") or [None, None]
+        lng_t, lat_t = (loc + [None, None])[:2]
+        puntos.append({
+            "indice": i,
+            "encajado": lat_t is not None and lng_t is not None,
+            "lat": float(lat_t) if lat_t is not None else None,
+            "lng": float(lng_t) if lng_t is not None else None,
+            "nombre": tp.get("name"),
+            "indice_step": tp.get("waypoint_index"),
+            "alternativas": tp.get("alternatives_count"),
+        })
+
+    return {
+        "ok": True,
+        "confianza": float(m.get("confidence") or 0.0),
+        "geometria": geometria,
+        "distancia_m": float(m.get("distance") or 0),
+        "duracion_s": float(m.get("duration") or 0),
+        "steps": pasos,
+        "nodos": nodos,
+        "puntos": puntos,
+        "origen": "osrm:match",
     }
 
 

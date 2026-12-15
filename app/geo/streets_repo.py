@@ -101,11 +101,28 @@ def _doc(fila: dict, *, con_dist: bool = False) -> dict:
             props = json.loads(props)
         except ValueError:
             props = {}
+    # Sentido de circulacion. `streets.properties` guarda el `oneway` de OSM tal
+    # cual; se normaliza aqui para que el grafo local y el cliente no tengan que
+    # interpretar "yes"/"1"/"-1"/True de cinco formas distintas.
+    oneway_osm = props.get("oneway")
+    oneway = False
+    invertida = False
+    if isinstance(oneway_osm, bool):
+        oneway = oneway_osm
+    elif isinstance(oneway_osm, (int, float)):
+        oneway = int(oneway_osm) in (1, -1)
+        invertida = int(oneway_osm) == -1
+    elif isinstance(oneway_osm, str):
+        valor = oneway_osm.strip().lower()
+        oneway = valor in ("yes", "true", "1", "-1")
+        invertida = valor == "-1"
     doc = {
         "_id": fila.get("mongo_id"),
         "nombre": fila.get("nombre"),
         "tipo": props.get("tipo"),
         "osm_id": props.get("osm_id"),
+        "oneway": oneway,
+        "oneway_invertida": invertida,
         "geom": latlon,
         "geom_geojson": geojson or {"type": "LineString", "coordinates": []},
         "punto": {
@@ -170,6 +187,98 @@ def calles_cerca(lat: float, lon: float, radio_m: float) -> list[dict]:
         log.exception("streets_repo.calles_cerca falló")
         return []
     return [_doc(f, con_dist=True) for f in filas]
+
+
+def _distancia_m(a: list, b: list) -> float:
+    """Distancia en metros entre dos pares [lat, lon] a escala urbana."""
+    import math
+
+    dlat = (float(b[0]) - float(a[0])) * 111320.0
+    cos_lat = math.cos(math.radians((float(a[0]) + float(b[0])) / 2.0))
+    dlon = (float(b[1]) - float(a[1])) * 111320.0 * cos_lat
+    return math.hypot(dlat, dlon)
+
+
+def grafo_local(lat: float, lon: float, radio_m: float = 120.0,
+                max_aristas: int = 800) -> Optional[dict]:
+    """Grafo vial local con nodos, aristas dirigidas, adyacencia y `oneway`.
+
+    Es el sustituto de "la calle mas cercana" para el modo SIN VIAJE: el
+    matcher necesita saber por que aristas puede continuar el coche, no solo
+    cual esta mas cerca. Los nodos se cuantizan a 5 decimales (~1,1 m), que es
+    como OSM comparte los extremos de dos ways que se tocan.
+
+    Devuelve `None` si no hay malla suficiente. El formato es aditivo respecto
+    a `/geo/calle-cercana`: un cliente viejo ignora el campo `grafo`.
+    """
+    calles = calles_cerca(lat, lon, radio_m)
+    if not calles:
+        return None
+
+    nodos: dict = {}
+    lista_nodos: list = []
+    aristas: list = []
+    adyacencia: dict = {}
+
+    def nodo(punto) -> int:
+        clave = (round(float(punto[0]), 5), round(float(punto[1]), 5))
+        idx = nodos.get(clave)
+        if idx is None:
+            idx = len(lista_nodos)
+            nodos[clave] = idx
+            lista_nodos.append({"id": idx, "lat": clave[0], "lon": clave[1]})
+            adyacencia[idx] = []
+        return idx
+
+    def agregar(calle: dict, nodo_a: int, nodo_b: int,
+                geom: list, sentido: int) -> None:
+        if len(aristas) >= max_aristas:
+            return
+        largo = _distancia_m(geom[0], geom[-1])
+        if largo < 1.0:
+            return
+        eid = len(aristas)
+        aristas.append({
+            "id": eid,
+            "calle_id": calle.get("_id"),
+            "nombre": calle.get("nombre"),
+            "tipo": calle.get("tipo"),
+            "oneway": bool(calle.get("oneway")),
+            "sentido": sentido,
+            "nodo_inicio": nodo_a,
+            "nodo_fin": nodo_b,
+            "geometria": [[float(p[0]), float(p[1])] for p in geom],
+            "largo_m": round(largo, 1),
+        })
+        adyacencia[nodo_a].append(eid)
+
+    for calle in calles:
+        geom = calle.get("geom") or []
+        if len(geom) < 2:
+            continue
+        oneway = bool(calle.get("oneway"))
+        invertida = bool(calle.get("oneway_invertida"))
+        ida = (not oneway) or not invertida
+        vuelta = (not oneway) or invertida
+        for i in range(len(geom) - 1):
+            a, b = geom[i], geom[i + 1]
+            if _distancia_m(a, b) < 0.5:
+                continue
+            na, nb = nodo(a), nodo(b)
+            if ida:
+                agregar(calle, na, nb, [a, b], 1)
+            if vuelta:
+                agregar(calle, nb, na, [b, a], -1)
+
+    if not aristas:
+        return None
+    return {
+        "version": 1,
+        "radio_m": float(radio_m),
+        "nodos": lista_nodos,
+        "aristas": aristas,
+        "adyacencia": adyacencia,
+    }
 
 
 def calle_mas_cercana(lat: float, lon: float, radio_m: float) -> Optional[dict]:

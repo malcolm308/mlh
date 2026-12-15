@@ -2040,6 +2040,7 @@ def calle_cercana(
     lat: float = Query(..., ge=-90, le=90),
     lon: float = Query(..., ge=-180, le=180),
     radio_m: float = Query(120, ge=10, le=300),
+    grafo: bool = Query(False),
 ):
     """Punto de la vía más cercana para anclar el marcador del chofer.
 
@@ -2047,11 +2048,16 @@ def calle_cercana(
     migrada), no Mongo. Se devuelve el punto proyectado y un trozo corto de la
     geometría para que la app pueda seguir la calle entre dos fixes GPS sin
     dibujar el vehículo sobre los edificios.
+
+    Con `grafo=1` se añade además la malla local (nodos, aristas dirigidas,
+    adyacencia y `oneway`) dentro del radio. Es lo que usa el matcher libre para
+    saber por dónde puede continuar el coche en una intersección; el campo es
+    aditivo y un cliente viejo lo ignora.
     """
     if not _en_mapa(lat, lon):
         return {"ok": False, "motivo": "fuera_del_area"}
 
-    clave = "%.5f|%.5f|%d" % (lat, lon, int(radio_m))
+    clave = "%.5f|%.5f|%d|%d" % (lat, lon, int(radio_m), 1 if grafo else 0)
     ahora = time.time()
     with _snap_lock:
         golpe = _snap_cache.get(clave)
@@ -2075,6 +2081,8 @@ def calle_cercana(
             "tipo": r.get("tipo"),
             "origen": "supabase:streets",
         }
+        if grafo:
+            respuesta["grafo"] = streets_repo.grafo_local(lat, lon, radio_m)
 
     with _snap_lock:
         if len(_snap_cache) > SNAP_MAX:
