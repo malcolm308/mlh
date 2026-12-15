@@ -12,6 +12,7 @@ endpoint que consume el panel:
 from __future__ import annotations
 
 import asyncio
+import re
 import types
 import unittest
 from contextlib import contextmanager
@@ -52,6 +53,118 @@ class _FakeConn:
 
     def rollback(self):
         self.rollbacks += 1
+
+
+class _FakeCursor:
+    """Cursor minimo: `sort(...).limit(...)` y luego iteracion."""
+
+    def __init__(self, docs):
+        self._docs = list(docs)
+
+    def sort(self, clave, *_args, **_kwargs):
+        campos = ([c for c, _ in clave] if isinstance(clave, (list, tuple))
+                  else [clave])
+        self._docs.sort(key=lambda d: tuple(str(d.get(c) or "")
+                                           for c in campos))
+        return self
+
+    def limit(self, n):
+        self._docs = self._docs[:n]
+        return self
+
+    def __iter__(self):
+        return iter(self._docs)
+
+
+class _FakeListCollection:
+    """Coleccion con `find`, para probar los listados del buscador.
+
+    Aplica el `$or` con `$regex` como Mongo, para que la prueba del texto
+    escapado (por ejemplo "[" o "(") sea real y no un adorno.
+    """
+
+    def __init__(self, docs=()):
+        self.docs = list(docs)
+
+    def find(self, query, projection=None):
+        docs = self.docs
+        condiciones = (query or {}).get("$or")
+        if condiciones:
+            def coincide(doc):
+                for cond in condiciones:
+                    for campo, regla in cond.items():
+                        patron = regla.get("$regex")
+                        if patron is not None and re.search(
+                                patron, str(doc.get(campo) or ""),
+                                re.IGNORECASE):
+                            return True
+                return False
+            docs = [d for d in docs if coincide(d)]
+        return _FakeCursor(docs)
+
+
+class TestListadoBilletera(unittest.TestCase):
+    """El panel necesita la lista completa para «aplicar a todos»."""
+
+    def setUp(self):
+        self.originales = (
+            billetera.chofer_coleccion, billetera.cliente_coleccion)
+
+    def tearDown(self):
+        (billetera.chofer_coleccion,
+         billetera.cliente_coleccion) = self.originales
+
+    def test_listado_choferes_devuelve_mas_de_50(self):
+        coleccion = _FakeListCollection()
+        for i in range(70):
+            coleccion.docs.append({
+                "_id": ObjectId(),
+                "Nombre": "Chofer %02d" % i,
+                "Apellidos": "Pérez",
+                "email": "chofer%d@correo.com" % i,
+                "Fondo": i,
+            })
+        billetera.chofer_coleccion = coleccion
+
+        filas = asyncio.run(
+            billetera.listar_choferes(admin={"id": "admin"}))
+
+        self.assertEqual(len(filas), 70)
+        self.assertEqual(filas[0]["nombre"], "Chofer 00 Pérez")
+        self.assertEqual(filas[-1]["nombre"], "Chofer 69 Pérez")
+        self.assertEqual(filas[0]["saldo"], 0)
+
+    def test_listado_choferes_no_rompe_con_regex_invalido(self):
+        coleccion = _FakeListCollection([
+            {"_id": ObjectId(), "Nombre": "Ana", "Apellidos": "Díaz",
+             "email": "ana@correo.com", "Fondo": 10},
+        ])
+        billetera.chofer_coleccion = coleccion
+
+        # Sin `re.escape`, el "[" haria que Mongo rechazara la consulta.
+        filas = asyncio.run(
+            billetera.listar_choferes(q="[", admin={"id": "admin"}))
+
+        self.assertEqual(filas, [])
+
+    def test_listado_clientes_devuelve_mas_de_50(self):
+        coleccion = _FakeListCollection()
+        for i in range(70):
+            coleccion.docs.append({
+                "_id": ObjectId(),
+                "Nombre": "Cliente %02d" % i,
+                "Apellidos": "Gómez",
+                "numero_de_telefono": "5%07d" % i,
+                "Fondo": 5,
+            })
+        billetera.cliente_coleccion = coleccion
+
+        filas = asyncio.run(
+            billetera.listar_clientes(admin={"id": "admin"}))
+
+        self.assertEqual(len(filas), 70)
+        self.assertEqual(filas[0]["nombre"], "Cliente 00 Gómez")
+        self.assertEqual(filas[0]["saldo"], 5)
 
 
 class TestRecargaGrupal(unittest.TestCase):

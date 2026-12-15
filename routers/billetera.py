@@ -537,18 +537,25 @@ async def get_saldo(driver_id: str, admin: dict = Depends(require_admin)):
 
 
 @router.get("/choferes")
-async def listar_choferes(q: Optional[str] = None, limit: int = 50,
+async def listar_choferes(q: Optional[str] = None, limit: int = 500,
                           admin: dict = Depends(require_admin)):
-    """Lista corta de choferes para el buscador de la app de administracion."""
+    """Lista de choferes para el buscador y la recarga grupal del panel.
+
+    El panel necesita la lista completa para poder marcar «aplicar a todos»:
+    con el tope anterior de 50 filas, los choferes que no entraban en la
+    primera pagina quedaban fuera de la seleccion sin avisar.
+    """
     query = {}
-    if q:
-        texto = q.strip()
+    if q and q.strip():
+        texto = re.escape(q.strip())
         query["$or"] = [
             {"email": {"$regex": texto, "$options": "i"}},
             {"Nombre": {"$regex": texto, "$options": "i"}},
             {"Apellidos": {"$regex": texto, "$options": "i"}},
         ]
-    docs = list(chofer_coleccion.find(query, {"password": 0}).limit(min(limit, 200)))
+    docs = list(chofer_coleccion.find(query, {"password": 0})
+                .sort([("Nombre", 1), ("Apellidos", 1)])
+                .limit(min(limit, 1000)))
     return [
         {
             "driver_id": str(d["_id"]),
@@ -722,9 +729,9 @@ async def resumen(admin: dict = Depends(require_admin)):
 # ===================== BILLETERA DE CLIENTES =====================
 
 @router.get("/clientes")
-async def listar_clientes(q: Optional[str] = None, limit: int = 50,
+async def listar_clientes(q: Optional[str] = None, limit: int = 500,
                           admin: dict = Depends(require_admin)):
-    """Lista corta de pasajeros para el buscador del panel.
+    """Lista de pasajeros para el buscador y el abono grupal del panel.
 
     Devuelve el saldo del Fondo para que el operador vea de un golpe a quien
     va a abonar, sin una peticion extra por cada fila.
@@ -740,7 +747,7 @@ async def listar_clientes(q: Optional[str] = None, limit: int = 50,
         ]
     docs = list(cliente_coleccion.find(query, {"password": 0})
                 .sort([("Nombre", 1), ("Apellidos", 1)])
-                .limit(min(limit, 200)))
+                .limit(min(limit, 1000)))
     return [
         {
             "client_id": str(d["_id"]),

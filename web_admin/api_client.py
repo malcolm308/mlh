@@ -583,9 +583,13 @@ class ApiClient:
 
     # ---------------- billetera ----------------
 
-    def billetera_choferes(self, q: Optional[str] = None) -> list:
-        return self._json("GET", "/billetera/choferes",
-                          params={"q": q} if q else None)
+    def billetera_choferes(self, q: Optional[str] = None,
+                           limit: int = 500) -> list:
+        """Choferes con su saldo. `limit` alto para no perder gente del panel."""
+        params = {"limit": limit}
+        if q:
+            params["q"] = q
+        return self._json("GET", "/billetera/choferes", params=params)
 
     def billetera_saldo(self, driver_id: str) -> dict:
         return self._json(
@@ -636,10 +640,13 @@ class ApiClient:
 
     # ---------------- billetera de clientes ----------------
 
-    def billetera_clientes(self, q: Optional[str] = None) -> list:
-        """Pasajeros con su Fondo actual (buscador del panel)."""
-        return self._json("GET", "/billetera/clientes",
-                          params={"q": q} if q else None)
+    def billetera_clientes(self, q: Optional[str] = None,
+                           limit: int = 500) -> list:
+        """Pasajeros con su Fondo actual (buscador y abono grupal del panel)."""
+        params = {"limit": limit}
+        if q:
+            params["q"] = q
+        return self._json("GET", "/billetera/clientes", params=params)
 
     def billetera_cliente_saldo(self, client_id: str) -> dict:
         return self._json(
