@@ -46,23 +46,39 @@ def _galeria(api, vehiculo: dict) -> None:
         return
 
     columnas = st.columns(3)
-    for i, (campo, ref) in enumerate(fotos.items()):
+    i = 0
+    for campo, ref in fotos.items():
         ref = ref or {}
         archivo = ref.get("archivo")
-        if not archivo:
+        url = ref.get("url")
+        # Las fotos que vienen del registro no tienen copia en el garaje: la
+        # referencia trae `archivo=None` y la URL del documento original. Antes
+        # se saltaban y la galeria quedaba vacia aunque la foto existiera.
+        if not archivo and not url:
             continue
+        caption = ui.FOTO_LABELS.get(campo, campo)
         with columnas[i % 3]:
             try:
-                datos = ui.cargar("imagen:%s" % archivo, 600,
-                                  lambda a=archivo: api.descargar_imagen(a))
-                st.image(ui.imagen_desde_bytes(datos),
-                         caption=ui.FOTO_LABELS.get(campo, campo),
-                         width=300)
+                if archivo:
+                    datos = ui.cargar(
+                        "imagen:%s" % archivo, 600,
+                        lambda a=archivo: api.descargar_imagen(a))
+                    st.image(ui.imagen_desde_bytes(datos), caption=caption,
+                             width=300)
+                elif isinstance(url, str) and url.startswith(
+                        ("http://", "https://")):
+                    st.image(url, caption=caption, width=300)
+                else:
+                    datos = ui.cargar(
+                        "documento:%s" % url, 600,
+                        lambda u=url: api.descargar_documento(u))
+                    st.image(ui.imagen_desde_bytes(datos), caption=caption,
+                             width=300)
             except ApiError as exc:
                 st.caption("No se pudo cargar %s: %s"
-                           % (ui.FOTO_LABELS.get(campo, campo),
-                              explicar_error(exc)))
+                           % (caption, explicar_error(exc)))
                 continue
+            i += 1
             estado = (ref.get("estado") or "pendiente").lower()
             st.caption("Estado: %s%s" % (
                 ui.estado_cuenta(estado),

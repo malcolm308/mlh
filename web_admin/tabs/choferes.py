@@ -38,6 +38,34 @@ def _etiqueta(c: dict) -> str:
                              ui.estado_cuenta(c.get("estado")))
 
 
+def _imagen_documento(api, info: dict, caption: str) -> None:
+    """Pinta un documento del registro aunque viva en disco.
+
+    Cloudinary devuelve una URL publica que el navegador puede abrir. Un
+    documento en disco se sirve por `/documentos/imagen/{archivo}` con token
+    de administrador: `st.image` no manda ese token, asi que se piden los
+    bytes y se pintan directamente.
+    """
+    url = info.get("url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        st.image(url, caption=caption, use_container_width=True)
+        return
+    archivo = info.get("archivo")
+    if not archivo:
+        st.warning("Documento no subido: %s" % caption)
+        return
+    try:
+        datos = ui.cargar(
+            "documento:%s" % archivo, 600,
+            lambda a=archivo: api.descargar_documento(a))
+    except ApiError as exc:
+        st.warning("No se pudo cargar %s: %s"
+                   % (caption, explicar_error(exc)))
+        return
+    st.image(ui.imagen_desde_bytes(datos), caption=caption,
+             use_container_width=True)
+
+
 def _detalle(api, chofer: dict) -> None:
     docs = chofer.get("documentos") or {}
     with st.container(border=True):
@@ -81,11 +109,14 @@ def _detalle(api, chofer: dict) -> None:
         detalle = docs.get("detalle") or {}
         if detalle:
             st.markdown("##### 📄 Documentos subidos")
-            # Licencia y carnet en un desplegable, fotos del vehiculo en otro.
+            # Identidad y licencia en un desplegable; las fotos del vehiculo
+            # (incluida la circulacion) en otro.
             licencia_campos = ["rostro", "carnet_frente", "carnet_atras",
-                               "licencia_frente", "licencia_atras", "circulacion"]
-            vehiculo_campos = ["vehiculo_interior_frente", "vehiculo_interior_atras",
-                               "vehiculo_exterior_frente", "vehiculo_exterior_atras"]
+                               "licencia_frente", "licencia_atras"]
+            vehiculo_campos = ["vehiculo_exterior_frente",
+                               "vehiculo_exterior_atras",
+                               "vehiculo_interior_frente",
+                               "vehiculo_interior_atras", "circulacion"]
             with st.expander("📄 Ver identidad y licencia", expanded=False):
                 cols = st.columns(3)
                 i = 0
@@ -94,13 +125,8 @@ def _detalle(api, chofer: dict) -> None:
                     if not info.get("aplica", True):
                         continue
                     with cols[i % 3]:
-                        url = info.get("url")
-                        if url:
-                            st.image(url, caption=info.get("etiqueta") or campo,
-                                     use_container_width=True)
-                        else:
-                            st.warning("Documento no subido: %s"
-                                       % (info.get("etiqueta") or campo))
+                        _imagen_documento(
+                            api, info, info.get("etiqueta") or campo)
                     i += 1
             with st.expander("🚗 Ver fotos del vehículo", expanded=False):
                 cols = st.columns(2)
@@ -110,13 +136,8 @@ def _detalle(api, chofer: dict) -> None:
                     if not info.get("aplica", True):
                         continue
                     with cols[i % 2]:
-                        url = info.get("url")
-                        if url:
-                            st.image(url, caption=info.get("etiqueta") or campo,
-                                     use_container_width=True)
-                        else:
-                            st.warning("Documento no subido: %s"
-                                       % (info.get("etiqueta") or campo))
+                        _imagen_documento(
+                            api, info, info.get("etiqueta") or campo)
                     i += 1
 
         with st.form("decision_chofer"):

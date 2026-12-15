@@ -124,6 +124,17 @@ ALIAS_FOTO_VEHICULO = {
     "circulacion": "foto_circulacion",
 }
 
+# El panel y la app piden las fotos por su alias (`foto_exterior_delante`),
+# pero el registro y la subida desde Mi Garaje las guardan con el nombre
+# canonico. Sin este puente la foto existe y la tarjeta la pinta como faltante.
+CAMPO_CANONICO = {
+    "foto_exterior_delante": "vehiculo_exterior_frente",
+    "foto_exterior_atras": "vehiculo_exterior_atras",
+    "foto_circulacion": "circulacion",
+    "license_front": "licencia_frente",
+    "license_back": "licencia_atras",
+}
+
 
 # driver_id -> (timestamp, {campo: url}). Las fotos del registro casi no
 # cambian; 20 s evita repetir la lectura de Mongo al pintar una lista.
@@ -226,11 +237,13 @@ def _foto_campo_url(doc: dict, campo: str) -> Optional[str]:
 
     Se prefiere la ruta autorizada `/garaje/imagen/{archivo}` (sirve tanto si
     la foto vive en Cloudinary como en disco local); si el documento solo
-    guarda la URL absoluta, se devuelve esa.
+    guarda la URL absoluta, se devuelve esa. Se aceptan tanto el alias publico
+    (`foto_exterior_delante`) como el nombre canonico del registro.
     """
     fotos = doc.get("fotos")
     if isinstance(fotos, dict):
-        ref = fotos.get(campo) or {}
+        ref = (fotos.get(campo)
+               or fotos.get(CAMPO_CANONICO.get(campo, campo)) or {})
         if isinstance(ref, dict) and ref.get("archivo"):
             return "/garaje/imagen/%s" % ref["archivo"]
     directa = doc.get(campo)
@@ -249,6 +262,8 @@ def _foto_campo_url(doc: dict, campo: str) -> Optional[str]:
     salida = _fotos_salida(doc) or {}
     ref = salida.get(campo_registro) or {}
     if isinstance(ref, dict):
+        if ref.get("archivo"):
+            return "/garaje/imagen/%s" % ref["archivo"]
         url = ref.get("url")
         if isinstance(url, str) and url.strip():
             return url.strip()

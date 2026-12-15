@@ -66,6 +66,45 @@ def _etiqueta_chofer(c: dict) -> str:
                         c.get("email") or "sin correo")
 
 
+def _mostrar_resultado_grupal(clave: str, etiqueta: str) -> None:
+    """Pinta el detalle de la ultima recarga grupal (si la hay).
+
+    El resultado se guarda antes del `st.rerun` porque el resumen tiene que
+    verse ya con los saldos actualizados.
+    """
+    resultado = st.session_state.pop(clave, None)
+    if not resultado:
+        return
+
+    aplicados = resultado.get("aplicados") or []
+    fallidos = resultado.get("fallidos") or []
+    if aplicados:
+        st.success("Recarga aplicada a %d %s · %s en total." % (
+            len(aplicados), etiqueta,
+            ui.dinero(resultado.get("monto_total"))))
+    if fallidos:
+        st.warning("No se pudo recargar a %d de %d." % (
+            len(fallidos), resultado.get("total") or len(fallidos)))
+
+    filas = []
+    for a in aplicados:
+        filas.append({
+            "Persona": a.get("nombre") or "—",
+            "Saldo antes": ui.dinero(a.get("saldo_anterior")),
+            "Saldo después": ui.dinero(a.get("saldo_nuevo")),
+            "Resultado": "Aplicado",
+        })
+    for f in fallidos:
+        filas.append({
+            "Persona": f.get("driver_id") or f.get("client_id") or "—",
+            "Saldo antes": "—",
+            "Saldo después": "—",
+            "Resultado": "Error: %s" % (f.get("error") or "—"),
+        })
+    if filas:
+        st.dataframe(pd.DataFrame(filas), hide_index=True)
+
+
 def _acciones_chofer(api, chofer: dict) -> None:
     driver_id = chofer["driver_id"]
     with st.container(border=True):
@@ -135,6 +174,70 @@ def _acciones_chofer(api, chofer: dict) -> None:
     _tabla_movimientos(filas, "Ese chófer no tiene movimientos todavía.")
 
 
+def _recarga_grupal_choferes(api, choferes: list, busqueda: str) -> None:
+    """Recarga el mismo monto a varios choferes de la busqueda actual."""
+    st.markdown("#### 👥 Recargar a varios chóferes")
+    st.caption(
+        "Selecciona varios de la lista y aplica el mismo monto a cada uno. "
+        "Si alguno falla, los demás reciben su recarga igual y el detalle "
+        "queda abajo."
+    )
+    _mostrar_resultado_grupal("billetera:grupal:resultado", "chóferes")
+
+    opciones = {
+        "%d. %s" % (i, _etiqueta_chofer(c)): c["driver_id"]
+        for i, c in enumerate(choferes, start=1)
+    }
+    sufijo = busqueda.strip().lower()
+    clave_ids = "billetera_grupal_ids:%s" % sufijo
+    # Si la lista de resultados cambió (otro chofer se registró o se filtró
+    # distinto), una selección vieja puede apuntar a una etiqueta que ya no
+    # existe y Streamlit rechaza el multiselect.
+    previos = st.session_state.get(clave_ids) or []
+    validos = [x for x in previos if x in opciones]
+    if validos != previos:
+        st.session_state[clave_ids] = validos
+
+    with st.form("form_recarga_grupal_%s" % sufijo):
+        elegidos = st.multiselect(
+            "Chóferes a recargar", list(opciones), key=clave_ids)
+        todos = st.checkbox(
+            "Aplicar a todos los resultados de la búsqueda (%d)"
+            % len(choferes),
+            key="billetera_grupal_todos:%s" % sufijo)
+        monto = st.number_input(
+            "Monto por chófer (CUP)", min_value=0.01, step=50.0,
+            format="%.2f", key="billetera_grupal_monto")
+        metodo = st.selectbox("Método", METODOS_RECARGA,
+                              key="billetera_grupal_metodo")
+        referencia = st.text_input("Referencia (opcional)",
+                                   key="billetera_grupal_referencia")
+        nota = st.text_input("Nota (opcional)", key="billetera_grupal_nota")
+        aplicar = st.form_submit_button("Aplicar recarga grupal",
+                                        type="primary")
+
+    if not aplicar:
+        return
+    ids = (list(opciones.values()) if todos
+           else [opciones[e] for e in elegidos if e in opciones])
+    if not ids:
+        st.warning("Selecciona al menos un chófer o marca «todos».")
+        return
+    try:
+        resultado = api.billetera_recarga_grupal(
+            ids, monto, metodo, referencia, nota)
+    except ApiError as exc:
+        st.error(explicar_error(exc))
+        return
+    st.session_state["billetera:grupal:resultado"] = resultado
+    aplicados = len(resultado.get("aplicados") or [])
+    fallidos = len(resultado.get("fallidos") or [])
+    ui.flash("success" if not fallidos else "warning",
+             "Recarga grupal: %d de %d chóferes." % (aplicados, len(ids)))
+    ui.invalidar("billetera")
+    st.rerun()
+
+
 def _render_choferes(api) -> None:
     st.subheader("💰 Billetera de chóferes")
     st.caption(
@@ -174,6 +277,9 @@ def _render_choferes(api) -> None:
     except ApiError:
         actual = chofer
     _acciones_chofer(api, actual)
+
+    st.divider()
+    _recarga_grupal_choferes(api, choferes, busqueda)
 
 
 # ===================== CLIENTES =====================
@@ -266,6 +372,68 @@ def _acciones_cliente(api, cliente: dict) -> None:
         filas, "Ese cliente no tiene movimientos de Fondo todavía.")
 
 
+def _recarga_grupal_clientes(api, clientes: list, busqueda: str) -> None:
+    """Abona el mismo monto al Fondo de varios clientes de la busqueda."""
+    st.markdown("#### 👥 Abonar a varios clientes")
+    st.caption(
+        "Selecciona varios de la lista y aplica el mismo abono a cada uno. "
+        "Si alguno falla, los demás reciben su abono igual y el detalle "
+        "queda abajo."
+    )
+    _mostrar_resultado_grupal("billetera:grupal:clientes", "clientes")
+
+    opciones = {
+        "%d. %s" % (i, _etiqueta_cliente(c)): c["client_id"]
+        for i, c in enumerate(clientes, start=1)
+    }
+    sufijo = busqueda.strip().lower()
+    clave_ids = "billetera_grupal_cli_ids:%s" % sufijo
+    previos = st.session_state.get(clave_ids) or []
+    validos = [x for x in previos if x in opciones]
+    if validos != previos:
+        st.session_state[clave_ids] = validos
+
+    with st.form("form_recarga_grupal_cli_%s" % sufijo):
+        elegidos = st.multiselect(
+            "Clientes a abonar", list(opciones), key=clave_ids)
+        todos = st.checkbox(
+            "Aplicar a todos los resultados de la búsqueda (%d)"
+            % len(clientes),
+            key="billetera_grupal_cli_todos:%s" % sufijo)
+        monto = st.number_input(
+            "Monto por cliente (CUP)", min_value=0.01, step=50.0,
+            format="%.2f", key="billetera_grupal_cli_monto")
+        metodo = st.selectbox("Método", METODOS_RECARGA,
+                              key="billetera_grupal_cli_metodo")
+        referencia = st.text_input("Referencia (opcional)",
+                                   key="billetera_grupal_cli_referencia")
+        nota = st.text_input("Nota (opcional)",
+                             key="billetera_grupal_cli_nota")
+        aplicar = st.form_submit_button("Aplicar abono grupal",
+                                        type="primary")
+
+    if not aplicar:
+        return
+    ids = (list(opciones.values()) if todos
+           else [opciones[e] for e in elegidos if e in opciones])
+    if not ids:
+        st.warning("Selecciona al menos un cliente o marca «todos».")
+        return
+    try:
+        resultado = api.billetera_cliente_recarga_grupal(
+            ids, monto, metodo, referencia, nota)
+    except ApiError as exc:
+        st.error(explicar_error(exc))
+        return
+    st.session_state["billetera:grupal:clientes"] = resultado
+    aplicados = len(resultado.get("aplicados") or [])
+    fallidos = len(resultado.get("fallidos") or [])
+    ui.flash("success" if not fallidos else "warning",
+             "Abono grupal: %d de %d clientes." % (aplicados, len(ids)))
+    ui.invalidar("billetera")
+    st.rerun()
+
+
 def _render_clientes(api) -> None:
     st.subheader("💰 Billetera de clientes")
     st.caption(
@@ -309,6 +477,9 @@ def _render_clientes(api) -> None:
     except ApiError:
         actual = cliente
     _acciones_cliente(api, actual)
+
+    st.divider()
+    _recarga_grupal_clientes(api, clientes, busqueda)
 
 
 # ===================== ENTRADA =====================

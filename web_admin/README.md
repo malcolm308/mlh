@@ -48,7 +48,7 @@ No hace falta configurar Mongo ni Postgres en este servicio.
 | Vehículos | Revisión de fotos y aprobación/rechazo del garaje. | `GET /admin/vehicles`, `PUT /admin/vehicles/{id}/approve`, `GET /garaje/imagen/{archivo}` |
 | Promociones y tarifas | Comisión, bono, descuento, referidos, caducidad, coeficientes por distancia y espera de cortesía. | `GET/PUT /admin/configuracion` |
 | Chóferes | Habilitar o rechazar cuentas y ver documentos faltantes. | `GET /admin/choferes`, `POST /admin/choferes/{id}/estado` |
-| Billetera | Chóferes y clientes: saldo, recargas/abonos, descuentos y movimientos. | `GET /billetera/choferes`, `GET /billetera/saldo/{id}`, `POST /billetera/recarga`, `POST /billetera/descargo`, `GET /billetera/movimientos`, `GET /billetera/clientes`, `GET /billetera/clientes/{id}`, `POST /billetera/clientes/recarga`, `POST /billetera/clientes/descargo`, `GET /billetera/clientes/{id}/movimientos` |
+| Billetera | Chóferes y clientes: saldo, recargas/abonos individuales o grupales, descuentos y movimientos. | `GET /billetera/choferes`, `GET /billetera/saldo/{id}`, `POST /billetera/recarga`, `POST /billetera/recarga-grupal`, `POST /billetera/descargo`, `GET /billetera/movimientos`, `GET /billetera/clientes`, `GET /billetera/clientes/{id}`, `POST /billetera/clientes/recarga`, `POST /billetera/clientes/recarga-grupal`, `POST /billetera/clientes/descargo`, `GET /billetera/clientes/{id}/movimientos` |
 | Viajes | Totales del día, evolución y detalle. | `GET /admin/trips/resumen`, `GET /admin/trips/diarios`, `GET /admin/trips/dia` |
 | Clientes | Tabla completa de pasajeros de la app (buscar por teléfono, correo o nombre; fondo, viajes y estado), exportación a CSV y borrado físico de una cuenta. | `GET /users/admin/buscar`, `POST /users/admin/eliminar/{id}` |
 
@@ -66,6 +66,17 @@ el mismo saldo con el que la app del pasajero paga los viajes por Billetera y
 hace transferencias entre pasajeros, así que un abono desde el panel se ve al
 instante en la app. Los movimientos se guardan en `wallet_movements` con
 `user_type = 'client'`, separados de los de chóferes.
+
+### Recarga grupal
+
+Debajo de la ficha individual, la billetera de chóferes y la de clientes tienen
+un bloque **Recargar a varios**: `st.multiselect` sobre los resultados de la
+búsqueda actual, un monto único y la opción *Aplicar a todos*. El backend
+(`POST /billetera/recarga-grupal` y `POST /billetera/clientes/recarga-grupal`)
+acredita a cada persona por separado y devuelve `aplicados` y `fallidos`, así
+que un id que ya no exista no cancela el resto de la selección. El resultado se
+muestra con el saldo antes/después de cada cuenta y cada movimiento conserva el
+administrador que lo aplicó.
 
 ## Viajes huérfanos y Telegram
 

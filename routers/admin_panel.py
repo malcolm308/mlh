@@ -139,12 +139,19 @@ def _documentos_de(doc: dict) -> dict:
             continue
         ref = por_campo.get(campo)
         url = None
+        archivo = ref.get("archivo") if ref else None
         if ref:
             url = ref.get("url") or ref.get("secure_url")
+            if not url and archivo:
+                # Documento guardado en disco (sin Cloudinary): el panel lo
+                # pide por el endpoint autorizado y lo pinta desde los bytes.
+                # Antes se mandaba `url=None` y el panel decia "no subido"
+                # aunque el archivo existiera.
+                url = "/documentos/imagen/%s" % archivo
         estado[campo] = {
             "etiqueta": etiqueta,
             "subido": bool(ref),
-            "archivo": ref.get("archivo") if ref else None,
+            "archivo": archivo,
             "url": url,
             "aplica": True,
         }

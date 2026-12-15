@@ -14,12 +14,14 @@ Endpoints (todos requieren token de administrador salvo el saldo):
     GET  /billetera/saldo/{driver_id}          saldo de un chofer
     GET  /billetera/choferes                  lista corta para el buscador
     POST /billetera/recarga                   recarga de saldo (admin)
+    POST /billetera/recarga-grupal            recarga a varios choferes
     POST /billetera/descargo                  debito manual (admin)
     GET  /billetera/movimientos               historial de movimientos
     GET  /billetera/resumen                   totales de recargas del dia
     GET  /billetera/clientes                  lista corta de pasajeros
     GET  /billetera/clientes/{client_id}      saldo de un pasajero
     POST /billetera/clientes/recarga          abono al Fondo del pasajero
+    POST /billetera/clientes/recarga-grupal   abono a varios pasajeros
     POST /billetera/clientes/descargo         debito del Fondo del pasajero
     GET  /billetera/clientes/{id}/movimientos historial del pasajero
 """
@@ -113,6 +115,35 @@ class DescargoClienteIn(BaseModel):
     telefono: Optional[str] = None
     monto: float = Field(..., gt=0)
     metodo: str = "ajuste"
+    nota: Optional[str] = None
+
+
+class RecargaGrupalIn(BaseModel):
+    """Recarga el mismo monto a varios choferes desde el panel.
+
+    La seleccion multiple del panel manda los ids ya resueltos. Cada chofer se
+    acredita por separado: si uno falla, los demas no se pierden y la respuesta
+    detalla quien quedo fuera.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    driver_ids: list[str] = Field(..., min_length=1, max_length=200)
+    monto: float = Field(..., gt=0)
+    metodo: str = "efectivo"
+    referencia: Optional[str] = None
+    nota: Optional[str] = None
+
+
+class RecargaGrupalClientesIn(BaseModel):
+    """Abono del mismo monto al Fondo de varios pasajeros."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    client_ids: list[str] = Field(..., min_length=1, max_length=200)
+    monto: float = Field(..., gt=0)
+    metodo: str = "efectivo"
+    referencia: Optional[str] = None
     nota: Optional[str] = None
 
 
@@ -340,6 +371,154 @@ def acreditar_bono_referido(driver_identifier: str, monto: float, nota: str) -> 
         return False
 
 
+def _metodo_recarga(valor: Optional[str]) -> str:
+    """Normaliza y valida el metodo de recarga."""
+    metodo = (valor or "efectivo").strip().lower()
+    if metodo not in METODOS_RECARGA:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Metodo invalido. Opciones: {', '.join(METODOS_RECARGA)}",
+        )
+    return metodo
+
+
+def _ids_unicos(ids) -> list:
+    """Quita vacios y repetidos conservando el orden de la seleccion."""
+    vistos = set()
+    limpios = []
+    for ident in ids or []:
+        texto = str(ident or "").strip()
+        if not texto or texto in vistos:
+            continue
+        vistos.add(texto)
+        limpios.append(texto)
+    return limpios
+
+
+def _recargar_chofer_con(conn, admin, identificador, monto, metodo,
+                         referencia, nota) -> dict:
+    """Aplica la recarga de un chofer sobre una conexion ya abierta.
+
+    Se usa tanto en la recarga individual como en la grupal. Si falla el libro
+    de movimientos se revierte el saldo y se relanza el error para que el
+    llamador decida si sigue con los demas.
+    """
+    doc = _driver_doc(identificador)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Chofer no encontrado")
+
+    driver_id = str(doc["_id"])
+    monto = round(float(monto), 2)
+    anterior = _saldo(doc)
+    nuevo = round(anterior + monto, 2)
+
+    try:
+        chofer_coleccion.update_one({"_id": doc["_id"]}, {"$inc": {"Fondo": monto}})
+        movement_id = _registrar_movimiento(
+            conn, driver_id, admin, "recarga", monto, anterior, nuevo,
+            metodo, referencia, nota,
+        )
+        _espejo_wallet(
+            conn, movement_id=movement_id, user_id=driver_id,
+            user_type="driver", tipo="recarga", monto=monto,
+            metodo=metodo, nota=nota)
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            logger.exception("No se pudo revertir la transaccion de %s", driver_id)
+        # Si fallo el registro del movimiento se revierte el saldo
+        try:
+            chofer_coleccion.update_one(
+                {"_id": doc["_id"]}, {"$inc": {"Fondo": -monto}})
+        except Exception:
+            logger.exception("No se pudo revertir la recarga de %s", driver_id)
+        logger.exception("Fallo la recarga de %s", driver_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se pudo registrar la recarga: {e}")
+
+    return {
+        "ok": True,
+        "movement_id": movement_id,
+        "driver_id": driver_id,
+        "nombre": " ".join(filter(None, [
+            doc.get("Nombre"), doc.get("Apellidos")])).strip(),
+        "monto": monto,
+        "saldo_anterior": round(anterior, 2),
+        "saldo_nuevo": nuevo,
+        "metodo": metodo,
+        "message": f"Recarga de {monto} CUP aplicada",
+    }
+
+
+def _recargar_cliente_con(conn, admin, identificador, monto, metodo,
+                          referencia, nota) -> dict:
+    """Abona al Fondo de un pasajero sobre una conexion ya abierta."""
+    doc = _cliente_doc(identificador)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+    client_id = str(doc["_id"])
+    monto = round(float(monto), 2)
+    anterior = _saldo(doc)
+    nuevo = round(anterior + monto, 2)
+
+    try:
+        resultado = cliente_coleccion.update_one(
+            {"_id": doc["_id"]}, {"$inc": {"Fondo": monto}})
+        if resultado.matched_count == 0:
+            raise HTTPException(status_code=404, detail="Cliente no encontrado")
+        movement_id = _registrar_movimiento(
+            conn, client_id, admin, "recarga", monto, anterior, nuevo,
+            metodo, referencia, nota, user_type="client",
+        )
+        _espejo_wallet(
+            conn, movement_id=movement_id, user_id=client_id,
+            user_type="client", tipo="recarga", monto=monto,
+            metodo=metodo, nota=nota)
+        conn.commit()
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            logger.exception(
+                "No se pudo revertir la transaccion del cliente %s", client_id)
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            logger.exception(
+                "No se pudo revertir la transaccion del cliente %s", client_id)
+        # Si falla el libro, se revierte el saldo para no dejar dinero sin
+        # respaldo contable.
+        try:
+            cliente_coleccion.update_one(
+                {"_id": doc["_id"]}, {"$inc": {"Fondo": -monto}})
+        except Exception:
+            logger.exception("No se pudo revertir la recarga del cliente %s",
+                             client_id)
+        logger.exception("Fallo la recarga del cliente %s", client_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se pudo registrar la recarga: {e}")
+
+    return {
+        "ok": True,
+        "movement_id": movement_id,
+        "client_id": client_id,
+        "nombre": _nombre_cliente(doc),
+        "telefono": _telefono_cliente(doc),
+        "monto": monto,
+        "saldo_anterior": round(anterior, 2),
+        "saldo_nuevo": nuevo,
+        "metodo": metodo,
+        "message": f"Recarga de {monto} CUP aplicada al cliente",
+    }
+
+
 # ===================== ENDPOINTS =====================
 
 @router.get("/saldo/{driver_id}")
@@ -388,53 +567,51 @@ async def recargar(body: RecargaIn, admin: dict = Depends(REQUIERE_OPERADOR_CART
     if not identificador:
         raise HTTPException(status_code=400, detail="Indique driver_id o email del chofer")
 
-    doc = _driver_doc(identificador)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Chofer no encontrado")
+    metodo = _metodo_recarga(body.metodo)
+    with get_connection() as conn:
+        return _recargar_chofer_con(
+            conn, admin, identificador, body.monto, metodo,
+            body.referencia, body.nota)
 
-    metodo = (body.metodo or "efectivo").strip().lower()
-    if metodo not in METODOS_RECARGA:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Metodo invalido. Opciones: {', '.join(METODOS_RECARGA)}",
-        )
 
-    driver_id = str(doc["_id"])
-    monto = round(float(body.monto), 2)
-    anterior = _saldo(doc)
-    nuevo = round(anterior + monto, 2)
+@router.post("/recarga-grupal")
+async def recargar_grupal(body: RecargaGrupalIn,
+                          admin: dict = Depends(REQUIERE_OPERADOR_CARTERA)):
+    """Recarga el mismo monto a varios choferes (seleccion multiple).
 
-    try:
-        chofer_coleccion.update_one({"_id": doc["_id"]}, {"$inc": {"Fondo": monto}})
-        with get_connection() as conn:
-            movement_id = _registrar_movimiento(
-                conn, driver_id, admin, "recarga", monto, anterior, nuevo,
-                metodo, body.referencia, body.nota,
-            )
-            _espejo_wallet(
-                conn, movement_id=movement_id, user_id=driver_id,
-                user_type="driver", tipo="recarga", monto=monto,
-                metodo=metodo, nota=body.nota)
-            conn.commit()
-    except Exception as e:
-        # Si fallo el registro del movimiento se revierte el saldo
-        try:
-            chofer_coleccion.update_one({"_id": doc["_id"]}, {"$inc": {"Fondo": -monto}})
-        except Exception:
-            logger.exception("No se pudo revertir la recarga de %s", driver_id)
-        logger.exception("Fallo la recarga de %s", driver_id)
-        raise HTTPException(status_code=500, detail=f"No se pudo registrar la recarga: {e}")
+    Cada chofer se acredita por separado. Un id que no exista o cuya recarga
+    falle no cancela a los demas: la respuesta trae `aplicados` y `fallidos`
+    para que el panel muestre el detalle de la seleccion.
+    """
+    metodo = _metodo_recarga(body.metodo)
+    ids = _ids_unicos(body.driver_ids)
+    if not ids:
+        raise HTTPException(status_code=400,
+                            detail="Seleccione al menos un chofer")
+
+    aplicados = []
+    fallidos = []
+    with get_connection() as conn:
+        for identificador in ids:
+            try:
+                resultado = _recargar_chofer_con(
+                    conn, admin, identificador, body.monto, metodo,
+                    body.referencia, body.nota)
+            except HTTPException as exc:
+                fallidos.append({
+                    "driver_id": identificador,
+                    "error": str(exc.detail),
+                })
+            else:
+                aplicados.append(resultado)
 
     return {
-        "ok": True,
-        "movement_id": movement_id,
-        "driver_id": driver_id,
-        "nombre": " ".join(filter(None, [doc.get("Nombre"), doc.get("Apellidos")])).strip(),
-        "monto": monto,
-        "saldo_anterior": round(anterior, 2),
-        "saldo_nuevo": nuevo,
-        "metodo": metodo,
-        "message": f"Recarga de {monto} CUP aplicada",
+        "ok": not fallidos,
+        "total": len(ids),
+        "aplicados": aplicados,
+        "fallidos": fallidos,
+        "monto_unitario": round(float(body.monto), 2),
+        "monto_total": round(float(body.monto) * len(aplicados), 2),
     }
 
 
@@ -607,64 +784,52 @@ async def recargar_cliente(body: RecargaClienteIn,
             status_code=400,
             detail="Indique client_id, email o telefono del cliente")
 
-    doc = _cliente_doc(identificador)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+    metodo = _metodo_recarga(body.metodo)
+    with get_connection() as conn:
+        return _recargar_cliente_con(
+            conn, admin, identificador, body.monto, metodo,
+            body.referencia, body.nota)
 
-    metodo = (body.metodo or "efectivo").strip().lower()
-    if metodo not in METODOS_RECARGA:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Metodo invalido. Opciones: {', '.join(METODOS_RECARGA)}",
-        )
 
-    client_id = str(doc["_id"])
-    monto = round(float(body.monto), 2)
-    anterior = _saldo(doc)
-    nuevo = round(anterior + monto, 2)
+@router.post("/clientes/recarga-grupal")
+async def recargar_clientes_grupal(
+        body: RecargaGrupalClientesIn,
+        admin: dict = Depends(REQUIERE_OPERADOR_CARTERA)):
+    """Abona el mismo monto al Fondo de varios pasajeros.
 
-    try:
-        resultado = cliente_coleccion.update_one(
-            {"_id": doc["_id"]}, {"$inc": {"Fondo": monto}})
-        if resultado.matched_count == 0:
-            raise HTTPException(status_code=404, detail="Cliente no encontrado")
-        with get_connection() as conn:
-            movement_id = _registrar_movimiento(
-                conn, client_id, admin, "recarga", monto, anterior, nuevo,
-                metodo, body.referencia, body.nota, user_type="client",
-            )
-            _espejo_wallet(
-                conn, movement_id=movement_id, user_id=client_id,
-                user_type="client", tipo="recarga", monto=monto,
-                metodo=metodo, nota=body.nota)
-            conn.commit()
-    except HTTPException:
-        raise
-    except Exception as e:
-        # Si falla el libro, se revierte el saldo para no dejar dinero sin
-        # respaldo contable.
-        try:
-            cliente_coleccion.update_one(
-                {"_id": doc["_id"]}, {"$inc": {"Fondo": -monto}})
-        except Exception:
-            logger.exception("No se pudo revertir la recarga del cliente %s",
-                             client_id)
-        logger.exception("Fallo la recarga del cliente %s", client_id)
-        raise HTTPException(
-            status_code=500,
-            detail=f"No se pudo registrar la recarga: {e}")
+    Igual que en choferes, cada abono es independiente: un cliente que no
+    exista no impide acreditar a los demas. La respuesta detalla los
+    `aplicados` y los `fallidos`.
+    """
+    metodo = _metodo_recarga(body.metodo)
+    ids = _ids_unicos(body.client_ids)
+    if not ids:
+        raise HTTPException(status_code=400,
+                            detail="Seleccione al menos un cliente")
+
+    aplicados = []
+    fallidos = []
+    with get_connection() as conn:
+        for identificador in ids:
+            try:
+                resultado = _recargar_cliente_con(
+                    conn, admin, identificador, body.monto, metodo,
+                    body.referencia, body.nota)
+            except HTTPException as exc:
+                fallidos.append({
+                    "client_id": identificador,
+                    "error": str(exc.detail),
+                })
+            else:
+                aplicados.append(resultado)
 
     return {
-        "ok": True,
-        "movement_id": movement_id,
-        "client_id": client_id,
-        "nombre": _nombre_cliente(doc),
-        "telefono": _telefono_cliente(doc),
-        "monto": monto,
-        "saldo_anterior": round(anterior, 2),
-        "saldo_nuevo": nuevo,
-        "metodo": metodo,
-        "message": f"Recarga de {monto} CUP aplicada al cliente",
+        "ok": not fallidos,
+        "total": len(ids),
+        "aplicados": aplicados,
+        "fallidos": fallidos,
+        "monto_unitario": round(float(body.monto), 2),
+        "monto_total": round(float(body.monto) * len(aplicados), 2),
     }
 
 

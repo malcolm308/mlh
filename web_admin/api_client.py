@@ -470,14 +470,47 @@ class ApiClient:
             % (quote(vehiculo_id, safe=""), quote(campo, safe="")),
             json=payload)
 
+    def _descargar_url(self, url: str) -> bytes:
+        """Descarga una imagen publica (Cloudinary) sin pasar por el API."""
+        try:
+            resp = self.session.get(
+                url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+        except requests.RequestException as exc:
+            raise ErrorDeRed("No se pudo descargar la imagen: %s" % exc)
+        if not resp.ok:
+            raise ApiError("La imagen respondió HTTP %d." % resp.status_code,
+                           status=resp.status_code)
+        return resp.content
+
     def descargar_imagen(self, archivo: str) -> bytes:
         """Foto de vehiculo/documento. Exige token de administrador."""
         if not archivo:
             raise ApiError("La imagen no indica archivo.")
+        if archivo.startswith(("http://", "https://")):
+            return self._descargar_url(archivo)
         if archivo.startswith("/"):
             path = archivo
         else:
             path = "/garaje/imagen/" + quote(archivo, safe="")
+        resp = self._request("GET", path, accept="image/*")
+        return resp.content
+
+    def descargar_documento(self, archivo: str) -> bytes:
+        """Documento del registro (`uploads/documentos`), no foto del garaje.
+
+        Los documentos sin Cloudinary viven en disco y se sirven por
+        `/documentos/imagen/{archivo}`. Se piden los bytes y se pintan con
+        `st.image`: una etiqueta `<img>` del navegador no manda el token de
+        administrador y la foto saldria como "no subida".
+        """
+        if not archivo:
+            raise ApiError("El documento no indica archivo.")
+        if archivo.startswith(("http://", "https://")):
+            return self._descargar_url(archivo)
+        if archivo.startswith("/"):
+            path = archivo
+        else:
+            path = "/documentos/imagen/" + quote(archivo, safe="")
         resp = self._request("GET", path, accept="image/*")
         return resp.content
 
@@ -569,6 +602,19 @@ class ApiClient:
             "nota": nota.strip() or None,
         })
 
+    def billetera_recarga_grupal(self, driver_ids: list, monto: float,
+                                 metodo: str = "efectivo",
+                                 referencia: str = "",
+                                 nota: str = "") -> dict:
+        """Recarga el mismo monto a varios choferes en una sola peticion."""
+        return self._json("POST", "/billetera/recarga-grupal", json={
+            "driver_ids": list(driver_ids),
+            "monto": monto,
+            "metodo": metodo,
+            "referencia": referencia.strip() or None,
+            "nota": nota.strip() or None,
+        })
+
     def billetera_descargo(self, driver_id: str, monto: float,
                            metodo: str = "ajuste", nota: str = "") -> dict:
         return self._json("POST", "/billetera/descargo", json={
@@ -606,6 +652,19 @@ class ApiClient:
         """Abono al Fondo del pasajero (transferencia desde el panel)."""
         return self._json("POST", "/billetera/clientes/recarga", json={
             "client_id": client_id,
+            "monto": monto,
+            "metodo": metodo,
+            "referencia": referencia.strip() or None,
+            "nota": nota.strip() or None,
+        })
+
+    def billetera_cliente_recarga_grupal(self, client_ids: list, monto: float,
+                                         metodo: str = "efectivo",
+                                         referencia: str = "",
+                                         nota: str = "") -> dict:
+        """Abona el mismo monto al Fondo de varios pasajeros."""
+        return self._json("POST", "/billetera/clientes/recarga-grupal", json={
+            "client_ids": list(client_ids),
             "monto": monto,
             "metodo": metodo,
             "referencia": referencia.strip() or None,

@@ -44,6 +44,8 @@ FOTO_LABELS = {
     "vehiculo_interior_frente": "Interior · frente",
     "vehiculo_interior_atras": "Interior · atrás",
     "circulacion": "Circulación",
+    "licencia_frente": "Licencia · frente",
+    "licencia_atras": "Licencia · dorso",
     "license_front": "Licencia · frente",
     "license_back": "Licencia · dorso",
 }
