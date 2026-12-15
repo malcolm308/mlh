@@ -17,6 +17,13 @@ class AnclajeCalle {
   final String? tipo;
   final String origen;
 
+  /// Malla vial local (nodos, aristas dirigidas, adyacencia y `oneway`).
+  ///
+  /// Solo viene con `grafo=1` y solo la usa el matcher en modo SIN VIAJE. Es
+  /// `null` cuando el backend todavía no expone el grafo: en ese caso el
+  /// matcher degrada al encaje de una sola calle.
+  final Map<String, dynamic>? grafo;
+
   const AnclajeCalle({
     required this.punto,
     required this.geom,
@@ -24,6 +31,7 @@ class AnclajeCalle {
     this.nombre,
     this.tipo,
     this.origen = 'supabase:streets',
+    this.grafo,
   });
 
   /// Convierte la respuesta del backend. Devuelve `null` si viene vacía o
@@ -58,6 +66,9 @@ class AnclajeCalle {
       nombre: j['nombre']?.toString(),
       tipo: j['tipo']?.toString(),
       origen: j['origen']?.toString() ?? 'supabase:streets',
+      grafo: j['grafo'] is Map
+          ? Map<String, dynamic>.from(j['grafo'] as Map)
+          : null,
     );
   }
 
@@ -115,6 +126,7 @@ class CalleCercanaService {
       'lat': p.latitude.toStringAsFixed(6),
       'lon': p.longitude.toStringAsFixed(6),
       'radio_m': radioMetros.toStringAsFixed(0),
+      'grafo': '1',
     });
 
     try {

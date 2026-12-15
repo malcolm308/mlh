@@ -178,7 +178,11 @@ class CamaraLibre {
   CamaraLibre._();
 
   /// Inclinación pedida para la vista libre.
-  static const double pitch = 45.0;
+  ///
+  /// Fija en 55°, dentro del rango 45°-60° del plan maestro: la misma
+  /// perspectiva 3D que en navegacion, sin leer nunca el pitch/roll del
+  /// telefono. El mapa solo gira en Z (yaw).
+  static const double pitch = 55.0;
 
   /// Duración de la transición entre fixes del GPS (1 Hz).
   ///

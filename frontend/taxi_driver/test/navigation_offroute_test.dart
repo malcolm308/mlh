@@ -65,16 +65,24 @@ double _distancia(LatLng a, LatLng b) {
   return math.sqrt(dLat * dLat + dLng * dLng);
 }
 
-GeoFix _fix(LatLng pos, double velocidadKmh) => GeoFix(
+GeoFix _fix(
+  LatLng pos,
+  double velocidadKmh, {
+  double accuracy = 5,
+}) =>
+    GeoFix(
       position: pos,
       speedMps: velocidadKmh / 3.6,
+      accuracy: accuracy,
       provider: 'gps',
     );
 
-/// Deja el coche fuera de ruta, avanzando al ESTE, con dos fixes separados 1 s.
+/// Deja el coche fuera de ruta, avanzando al ESTE, con dos fixes separados 3 s.
 ///
-/// La ruta va al NORTE, así que 50 m al este ya son desvío. El segundo fix se
-/// acepta porque 50 m/s está por debajo del tope de salto imposible.
+/// La ruta va al NORTE, así que 120 m al este son un desvío claro: el Kalman,
+/// con precisión de 5 m y `dt = 3 s`, deja la posición filtrada a ~72 m de la
+/// polilínea, por encima del umbral de salida (30 m). El desplazamiento es de
+/// 40 m/s, por debajo del tope de salto imposible (55 m/s).
 Future<NavigationModeService> _fueraDeRuta(
   WidgetTester tester, {
   double velocidadKmh = 30,
@@ -92,10 +100,10 @@ Future<NavigationModeService> _fueraDeRuta(
   ]);
   nav.informarFix(_fix(inicio, velocidadKmh));
 
-  NavigationModeService.relojPruebaMs = 2000;
+  NavigationModeService.relojPruebaMs = 4000;
   await tester.pump(const Duration(seconds: 1));
   nav.informarFix(_fix(
-    LatLng(lat, lng + _dLon(50, lat)),
+    LatLng(lat, lng + _dLon(120, lat)),
     velocidadKmh,
   ));
   await tester.pump(const Duration(milliseconds: 16));
@@ -105,83 +113,96 @@ Future<NavigationModeService> _fueraDeRuta(
 void main() {
   tearDown(() => NavigationModeService.relojPruebaMs = null);
 
-  group('avance entre fixes fuera de ruta', () {
-    testWidgets('el marcador sigue moviéndose con el último rumbo', (tester) async {
-      final nav = await _fueraDeRuta(tester);
-      addTearDown(() => _limpiar(nav));
+  /// Monta el escenario fuera de ruta, ejecuta [cuerpo] y limpia SIEMPRE.
+  ///
+  /// El apagado va en `finally` y no en `addTearDown`: si una aserción falla,
+  /// el ticker seguiría activo y el framework reportaría un error de animación
+  /// encima del fallo real, ocultándolo.
+  Future<void> conServicio(
+    WidgetTester tester,
+    Future<void> Function(NavigationModeService nav) cuerpo, {
+    double velocidadKmh = 30,
+  }) async {
+    final nav = await _fueraDeRuta(tester, velocidadKmh: velocidadKmh);
+    try {
+      await cuerpo(nav);
+    } finally {
+      _limpiar(nav);
+    }
+  }
 
-      final real = nav.posicionFiltrada;
-      expect(nav.enRuta, isFalse, reason: 'el coche se desvió al este');
+  group('la posición publicada no se extrapola entre fixes', () {
+    testWidgets('entre fixes la posición lógica no avanza', (tester) async {
+      await conServicio(tester, (nav) async {
+        expect(nav.enRuta, isFalse, reason: 'el coche se desvió al este');
+        final antes = nav.posicion;
+        final visualAntes = nav.posicionVisual;
 
-      NavigationModeService.relojPruebaMs = 3000;
-      await tester.pump(const Duration(milliseconds: 16));
+        // Pasa un segundo sin fix nuevo. La posición publicada sigue siendo la
+        // última medida; la que avanza por frame es la visual del filtro
+        // cinemático.
+        NavigationModeService.relojPruebaMs = 5000;
+        await tester.pump(const Duration(milliseconds: 16));
 
-      final estimada = nav.posicion;
-      final avance = _distancia(real, estimada);
-      expect(avance, greaterThan(3.0));
-      expect(avance, lessThan(13.0));
-      expect(estimada.longitude, greaterThan(real.longitude));
-      expect(nav.gpsDebil, isFalse);
-      nav.apagar();
+        expect(_distancia(antes, nav.posicion), lessThan(0.01));
+        expect(_distancia(visualAntes, nav.posicionVisual), greaterThan(0.0));
+        // Un segundo sin GPS todavía no es señal débil (el umbral son 1,5 s).
+        expect(nav.gpsDebil, isFalse);
+      });
     });
 
-    testWidgets('nunca se aleja más de 30 m del último fix real', (tester) async {
-      final nav = await _fueraDeRuta(tester, velocidadKmh: 60);
-      addTearDown(() => _limpiar(nav));
+    testWidgets('gpsDebil se enciende a los 1,5 s sin fix', (tester) async {
+      await conServicio(tester, (nav) async {
+        final antes = nav.posicion;
+        NavigationModeService.relojPruebaMs = 5700; // 1,7 s desde el último fix
+        await tester.pump(const Duration(milliseconds: 16));
 
-      final real = nav.posicionFiltrada;
-      NavigationModeService.relojPruebaMs = 4500;
-      await tester.pump(const Duration(milliseconds: 16));
-
-      expect(_distancia(real, nav.posicion), lessThan(30.5));
-      expect(_distancia(real, nav.posicion), greaterThan(20.0));
-      expect(nav.gpsDebil, isTrue);
-      nav.apagar();
+        expect(nav.gpsDebil, isTrue);
+        // El aviso no extrapola la posición publicada: sigue en el último fix.
+        expect(_distancia(antes, nav.posicion), lessThan(0.01));
+      }, velocidadKmh: 60);
     });
 
-    testWidgets('sin fix 5 s se queda en el tope y no vuelve atrás',
+    testWidgets('mucho tiempo sin fix tampoco extrapola la posición publicada',
         (tester) async {
-      final nav = await _fueraDeRuta(tester);
-      addTearDown(() => _limpiar(nav));
+      await conServicio(tester, (nav) async {
+        final antes = nav.posicion;
+        NavigationModeService.relojPruebaMs = 7000;
+        await tester.pump(const Duration(milliseconds: 16));
 
-      final real = nav.posicionFiltrada;
+        expect(nav.gpsDebil, isTrue);
+        expect(_distancia(antes, nav.posicion), lessThan(0.01));
 
-      // Cinco segundos sin GPS: la extrapolación llega a su tope de 30 m.
-      NavigationModeService.relojPruebaMs = 7000;
-      await tester.pump(const Duration(milliseconds: 16));
-      final enTope = _distancia(real, nav.posicion);
-      expect(enTope, greaterThan(20.0));
-      expect(enTope, lessThan(31.0));
-      expect(nav.gpsDebil, isTrue);
-
-      // Dos segundos más: ni sigue volando ni salta hacia atrás. El marcador
-      // se queda donde llegó hasta que vuelva un fix de verdad.
-      NavigationModeService.relojPruebaMs = 9000;
-      await tester.pump(const Duration(milliseconds: 16));
-      expect(_distancia(real, nav.posicion), closeTo(enTope, 0.5));
-      expect(nav.gpsDebil, isTrue);
-      nav.apagar();
+        NavigationModeService.relojPruebaMs = 9000;
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(_distancia(antes, nav.posicion), lessThan(0.01));
+      }, velocidadKmh: 60);
     });
 
-    testWidgets('un fix nuevo quita el aviso y salta a la posición medida',
+    testWidgets('un fix nuevo mueve el marcador y quita el aviso',
         (tester) async {
-      final nav = await _fueraDeRuta(tester);
-      addTearDown(() => _limpiar(nav));
+      await conServicio(tester, (nav) async {
+        NavigationModeService.relojPruebaMs = 6000;
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(nav.gpsDebil, isTrue);
 
-      NavigationModeService.relojPruebaMs = 6000;
-      await tester.pump(const Duration(milliseconds: 16));
-      expect(nav.gpsDebil, isTrue);
+        final real = nav.posicionFiltrada;
+        final antes = nav.posicion;
+        // El coche sigue al norte por la misma calle, 20 m más adelante: un fix
+        // real y aceptable que sí debe mover el marcador con el GPS.
+        final nuevo = LatLng(
+          real.latitude + 20.0 / 111320.0,
+          real.longitude,
+        );
+        NavigationModeService.relojPruebaMs = 7000;
+        nav.informarFix(_fix(nuevo, 30));
+        await tester.pump(const Duration(milliseconds: 16));
 
-      final real = nav.posicionFiltrada;
-      NavigationModeService.relojPruebaMs = 7000;
-      nav.informarFix(_fix(real, 0));
-      await tester.pump(const Duration(milliseconds: 16));
-
-      expect(nav.gpsDebil, isFalse);
-      // El filtro GPS suaviza el nuevo fix unos metros; lo que se comprueba es
-      // que ya no está en la posición estimada ni sigue avanzando solo.
-      expect(_distancia(real, nav.posicion), lessThan(5.0));
-      nav.apagar();
+        expect(nav.gpsDebil, isFalse);
+        // El GPS (filtrado) sí mueve el marcador; ya no se queda en la posición
+        // estimada de antes.
+        expect(_distancia(antes, nav.posicion), greaterThan(1.0));
+      });
     });
   });
 }

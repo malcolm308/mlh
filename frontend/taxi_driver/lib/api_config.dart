@@ -44,11 +44,12 @@ class ApiConfig {
 
   /// APK de la app del CHOFER. Es el que reparte un chofer al invitar a otro
   /// chofer: quien se lo descarga termina en el registro de choferes, no en
-  /// el del pasajero. Enlace corto al `arm64-v8a` (64 bits) por defecto.
+  /// el del pasajero.
+  ///
+  /// El APK del chofer es **universal** (`arm64-v8a` + `armeabi-v7a` en un solo
+  /// archivo), así que hay un único enlace: sirve para telefonos de 32 y 64
+  /// bits y no hay que elegir variante.
   static const String driverDownloadUrl = '$baseUrl/d64';
-
-  /// APK de chófer `armeabi-v7a` (32 bits) para telefonos antiguos.
-  static const String driverDownloadUrl32 = '$baseUrl/d32';
 
   /// Build destinado a Google Play (`--dart-define=PLAY_STORE_BUILD=true`).
   ///
@@ -241,9 +242,11 @@ class ApiConfig {
   /// sin avisar. Era el fallo que mas se notaba: no era que el rumbo llegase mal,
   /// era que el motor se comia la inclinacion por rendimiento.
   ///
-  /// Bajar a 38 mantiene la lectura de profundidad y el heading-up; lo que se
-  /// sacrifica es el efecto de paralaje, que es la parte cara.
-  static const double tiltReducidoPorRendimiento = 38.0;
+  /// Bajar a 45 mantiene la lectura de profundidad y el heading-up; lo que se
+  /// sacrifica es el efecto de paralaje, que es la parte cara. Nunca baja a 0
+  /// dentro de la navegacion: perder la perspectiva en plena conduccion era
+  /// peor que perder unos frames.
+  static const double tiltReducidoPorRendimiento = 45.0;
 
   /// Tilt con el vehiculo inmovil.
   ///

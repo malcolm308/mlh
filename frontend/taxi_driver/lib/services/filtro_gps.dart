@@ -2,22 +2,60 @@ import 'dart:math' as math;
 
 import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
 
+/// Diagnostico de la ultima muestra procesada por [FiltroGps].
+///
+/// Existe para poder escribir en la traza que el Kalman esta haciendo su
+/// trabajo: valor crudo, valor filtrado, precision, dt, distancia, ganancia y
+/// si el fix se descarto. Sin estos numeros no hay forma de distinguir un filtro
+/// que suaviza de uno que se quedo congelado.
+class DiagnosticoFiltroGps {
+  const DiagnosticoFiltroGps({
+    required this.crudo,
+    required this.filtrado,
+    required this.accuracyMetros,
+    required this.dtSegundos,
+    required this.distanciaMetros,
+    required this.ganancia,
+    required this.descartado,
+    required this.motivo,
+  });
+
+  final LatLng crudo;
+  final LatLng filtrado;
+  final double? accuracyMetros;
+  final double dtSegundos;
+  final double distanciaMetros;
+  final double ganancia;
+  final bool descartado;
+
+  /// `ninguno`, `precision`, `salto` o `dt`.
+  final String motivo;
+}
+
 /// Filtro de posicion GPS del chofer.
 ///
-/// Ya NO es una media movil de los ultimos fixes. Esa media, a 1 Hz, iba dos o
-/// tres segundos por detras y al girar mezclaba la calle anterior con la nueva:
-/// el coche se dibujaba cortando la esquina y desplazado de la calle.
+/// La posicion que se dibuja sale UNICA Y EXCLUSIVAMENTE del GPS. No hay
+/// prediccion por velocidad ni integracion inercial: entre dos fixes el
+/// marcador no se mueve. Eso es deliberado: el dead reckoning anterior
+/// empujaba el coche por delante del punto medido y, cuando el GPS volvia,
+/// habia que deshacer el avance con un salto hacia atras.
 ///
-/// Ahora se usa un filtro predictivo adaptativo:
+/// El suavizado es un **filtro de Kalman 1D por eje**:
 ///
-///  * predice donde deberia estar el coche con su vector de velocidad;
-///  * corrige esa prediccion con el fix nuevo, con un peso que crece con la
-///    velocidad (en marcha se confia casi por completo en el GPS; parado se
-///    suaviza mas para que no tiemble);
-///  * descarta fixes con precision inservible o saltos imposibles;
-///  * usa el campo `accuracy` de Android, que antes se ignoraba.
+///  * el modelo de proceso es de posicion constante (`x_k = x_{k-1}`); la
+///    incertidumbre crece con el tiempo (`P += Q * dt`);
+///  * la medicion es el fix del GPS, con varianza `R = accuracy²`;
+///  * la ganancia `K = P / (P + R)` decide cuanto manda el fix nuevo. Con
+///    `accuracy` buena la posicion se corrige rapido; con `accuracy` mala se
+///    queda cerca de la anterior.
 ///
-/// El resultado es una posicion estable pero sin el retraso de la media movil.
+/// Descarta sin mover el marcador:
+///  * fixes con `accuracy > 20 m` (ruido inutilizable para conducir);
+///  * saltos de velocidad implicita imposibles (`> 55 m/s`).
+///
+/// Un fix descartado NO mueve el ancla temporal: si se moviera, el siguiente
+/// fix bueno pareceria otro salto contra una posicion mala y el marcador se
+/// quedaria congelado.
 class FiltroGps {
   FiltroGps({this.maxPuntos = 4});
 
@@ -25,70 +63,86 @@ class FiltroGps {
   @Deprecated('El filtro ya no usa una ventana de puntos')
   final int maxPuntos;
 
-  /// Un salto mayor que esto en menos de [ventanaSaltoSegundos] es ruido.
-  static const double saltoMaximoMetros = 120;
-
-  /// Ventana en la que se considera que un salto es imposible.
-  static const double ventanaSaltoSegundos = 2.0;
-
   /// Con peor precision que esto el fix no mueve el marcador.
-  static const double precisionInservibleMetros = 80;
+  static const double precisionInservibleMetros = 20.0;
 
-  /// Precision a partir de la cual se suaviza con mas fuerza.
-  static const double precisionMalaMetros = 30;
+  /// Precision asumida cuando el fix no declara `accuracy`.
+  static const double _precisionPorDefectoMetros = 20.0;
 
-  /// Precision por debajo de la cual se puede confiar casi por completo.
-  static const double precisionBuenaMetros = 10;
+  /// Velocidad implicita por encima de la cual un desplazamiento es un salto.
+  static const double velocidadMaximaMps = 55.0;
 
-  /// Fixes malos seguidos que se toleran antes de mover el marcador aunque sea
-  /// poco. Con tres o mas, quedarse quieto es peor que avanzar 25 m.
-  static const int maxDescartesConsecutivos = 3;
-
-  /// Avance maximo por muestra en la recuperacion tras varios descartes.
-  static const double pasoRecuperacionMetros = 25.0;
-
-  /// Hueco a partir del cual la velocidad aprendida ya no sirve para predecir.
+  /// Ruido del proceso del Kalman, en m² por segundo.
   ///
-  /// Con el GPS perdido varios segundos, proyectar el vector viejo durante todo
-  /// el hueco deja el marcador 10-30 m por delante del punto medido y el fix
-  /// nuevo apenas lo corrige. Pasado este umbral el fix manda: se acepta tal
-  /// cual, que es lo que evita el salto hacia atras al recuperar senal.
-  static const double huecoConfianzaSegundos = 3.0;
+  /// Modela cuanto puede haberse movido el coche desde el ultimo fix. 4 m²/s
+  /// da una ganancia en regimen de ~0,3 con 5 m de precision a 1 Hz: el fix
+  /// nuevo corrige de inmediato y el marcador no arrastra el retraso de una
+  /// media movil.
+  static const double _ruidoProcesoM2PorSegundo = 4.0;
 
-  LatLng? _ultimoCrudo;
-  DateTime? _ultimoInstante;
-  LatLng? _ultimoFiltrado;
+  LatLng? _posicion;
+  DateTime? _instante;
+  double _varianza = 0.0;
   double? _velocidadKmh;
   double? _precisionMetros;
-  int _descartesConsecutivos = 0;
-
-  // Vector de velocidad en m/s: este (x) y norte (y).
-  double _vx = 0;
-  double _vy = 0;
+  bool _confiable = false;
+  double _sigmaLat = 20.0;
+  double _sigmaLong = 20.0;
+  DiagnosticoFiltroGps? _ultimoDiagnostico;
 
   /// Ultima velocidad implicita calculada (km/h).
   ///
-  /// Respaldo cuando el fix no trae velocidad del GPS. Sale del desplazamiento
-  /// entre fixes ya aceptados, no de la posicion filtrada.
+  /// Sale del desplazamiento entre fixes aceptados o del `speed` que entregue
+  /// el GPS. No se usa para mover la posicion.
   double? get velocidadKmh => _velocidadKmh;
 
-  /// Ultima precision conocida, en metros.
+  /// Precision REAL del ultimo fix procesado, en metros.
+  ///
+  /// A diferencia de antes, un fix rechazado por `accuracy` si actualiza este
+  /// valor: el matcher necesita saber que el GPS viene mal, no heredar la
+  /// precision buena de hace un segundo.
   double? get precisionMetros => _precisionMetros;
 
+  /// `true` si el ultimo fix movio la posicion (no fue descartado).
+  bool get confiable => _confiable;
+
+  /// `sigma` del filtro en latitud, en metros.
+  ///
+  /// Es `max(accuracy declarada, error del filtro, 8 m)`: el matcher usa este
+  /// valor como radio de la elipse de gating (k≈3), no una constante.
+  double get sigmaLatMetros => _sigmaLat;
+
+  /// `sigma` del filtro en longitud, en metros.
+  double get sigmaLongMetros => _sigmaLong;
+
+  /// `sigma` isotropo (el mayor de los dos ejes).
+  double get sigmaMetros => math.max(_sigmaLat, _sigmaLong);
+
+  /// Diagnostico de la ultima llamada a [filtrar].
+  DiagnosticoFiltroGps? get ultimoDiagnostico => _ultimoDiagnostico;
+
   void reiniciar() {
-    _ultimoCrudo = null;
-    _ultimoInstante = null;
-    _ultimoFiltrado = null;
+    _posicion = null;
+    _instante = null;
+    _varianza = 0.0;
     _velocidadKmh = null;
     _precisionMetros = null;
-    _descartesConsecutivos = 0;
-    _vx = 0;
-    _vy = 0;
+    _confiable = false;
+    _sigmaLat = 20.0;
+    _sigmaLong = 20.0;
+    _ultimoDiagnostico = null;
+  }
+
+  /// Recalcula los `sigma` de gating con la precision real y el error del filtro.
+  void _actualizarSigma(double precision) {
+    final errorFiltro = math.sqrt(_varianza);
+    _sigmaLat = math.max(8.0, math.max(precision, errorFiltro));
+    _sigmaLong = _sigmaLat;
   }
 
   /// Devuelve la posicion filtrada para [punto].
   ///
-  /// [accuracyMetros] es el radio de error horizontal de Android. Si es `null`,
+  /// [accuracyMetros] es el radio de error horizontal de Android. Si es `null`
   /// se usa la ultima precision conocida o un valor conservador de 20 m.
   LatLng filtrar(
     LatLng punto, {
@@ -97,200 +151,118 @@ class FiltroGps {
     double? velocidadKmh,
   }) {
     final t = ahora ?? DateTime.now();
-    // La precision del fix solo se memoriza cuando el fix es utilizable. Si se
-    // guardara una lectura pesima, todos los fixes posteriores sin `accuracy`
-    // heredarian ese valor y el marcador se quedaria congelado.
-    final precisionNueva = (accuracyMetros != null && accuracyMetros > 0)
+
+    if (velocidadKmh != null && velocidadKmh >= 0) {
+      _velocidadKmh = velocidadKmh;
+    }
+
+    final precisionDeclarada = (accuracyMetros != null && accuracyMetros > 0)
         ? accuracyMetros
         : _precisionMetros;
-    final precision = precisionNueva ?? 20.0;
+    final precision =
+        precisionDeclarada ?? _precisionPorDefectoMetros;
+    final varianzaMedicion = precision * precision;
 
-    // Primer fix: no hay nada con lo que predecir.
-    final anterior = _ultimoCrudo;
-    final instanteAnterior = _ultimoInstante;
-    final filtradoAnterior = _ultimoFiltrado;
-    if (anterior == null ||
-        instanteAnterior == null ||
-        filtradoAnterior == null) {
-      if (precision <= precisionInservibleMetros) {
-        _precisionMetros = precision;
-      }
-      _ultimoCrudo = punto;
-      _ultimoInstante = t;
-      _ultimoFiltrado = punto;
-      if (velocidadKmh != null) _velocidadKmh = velocidadKmh;
+    final anterior = _posicion;
+    final instanteAnterior = _instante;
+
+    // Primer fix: no hay estado previo con el que suavizar. Se toma tal cual,
+    // que es la unica referencia disponible para arrancar.
+    if (anterior == null || instanteAnterior == null) {
+      _precisionMetros = precision;
+      _posicion = punto;
+      _instante = t;
+      _varianza = varianzaMedicion;
+      _confiable = precision <= precisionInservibleMetros;
+      _actualizarSigma(precision);
+      _ultimoDiagnostico = DiagnosticoFiltroGps(
+        crudo: punto,
+        filtrado: punto,
+        accuracyMetros: precisionDeclarada,
+        dtSegundos: 0,
+        distanciaMetros: 0,
+        ganancia: 1,
+        descartado: false,
+        motivo: 'ninguno',
+      );
       return punto;
     }
 
     final dt = t.difference(instanteAnterior).inMilliseconds / 1000.0;
     final distancia = _distancia(anterior, punto);
-    final (dx, dy) = _desplazamientoMetros(anterior, punto);
 
-    // Dos fixes con la misma marca de tiempo (por ejemplo GPS + red en el mismo
-    // instante) no son un fix MALO: es un evento repetido. Antes `dt <= 0` caia
-    // en el descarte, y dos muestras simultaneas congelaban el marcador y
-    // gastaban uno de los descartes tolerados.
+    // Dos fixes con la misma marca de tiempo no son un salto: es un evento
+    // repetido (GPS + red en el mismo instante). No se mueve nada.
     if (dt <= 0) {
-      if (distancia > 1.0) _moverAncla(punto, t, instanteAnterior);
-      return filtradoAnterior;
-    }
-
-    // Un fix con precision pesima o un salto imposible no mueve el marcador,
-    // PERO el ancla crudo SI avanza: antes se descartaba el fix sin tocar el
-    // ancla, y el siguiente fix bueno se comparaba con una posicion de hace
-    // varios segundos, volvia a parecer un salto y se descartaba tambien. Ese
-    // bucle era el marcador congelado hasta que llegaba un recalculo de ruta.
-    final saltoImposible = dt < ventanaSaltoSegundos && distancia > saltoMaximoMetros;
-    final descartable = precision > precisionInservibleMetros || saltoImposible;
-
-    if (descartable) {
-      _descartesConsecutivos++;
-      _moverAncla(punto, t, instanteAnterior);
-
-      // Mientras el fix no es utilizable se sigue avanzando con el vector de
-      // velocidad ya aprendido, con un tope. Antes se devolvia el mismo punto y,
-      // en un canion urbano de 2-3 fixes seguidos, el coche se veia clavado.
-      if (_descartesConsecutivos < maxDescartesConsecutivos) {
-        final (avanceX, avanceY) = _avancePorVelocidad(dt);
-        final predicho = _desplazar(filtradoAnterior, avanceX, avanceY);
-        _ultimoFiltrado = predicho;
-        return predicho;
-      }
-
-      // Tres o mas fixes malos seguidos: el canyon GPS no se va a arreglar solo.
-      // Se acepta un avance LIMITADO hacia la posicion real para que el coche no
-      // se quede clavado, sin dar un salto de cientos de metros de una vez.
-      final fraccion = distancia > 0
-          ? math.min(distancia, pasoRecuperacionMetros) / distancia
-          : 0.0;
-      final recuperado = _desplazar(
-        filtradoAnterior,
-        dx * fraccion,
-        dy * fraccion,
+      _precisionMetros = precision;
+      _confiable = false;
+      _actualizarSigma(precision);
+      _ultimoDiagnostico = DiagnosticoFiltroGps(
+        crudo: punto,
+        filtrado: anterior,
+        accuracyMetros: precisionDeclarada,
+        dtSegundos: dt,
+        distanciaMetros: distancia,
+        ganancia: 0,
+        descartado: true,
+        motivo: 'dt',
       );
-      _ultimoFiltrado = recuperado;
-      _vx = 0;
-      _vy = 0;
-      _descartesConsecutivos = 0;
-      return recuperado;
+      return anterior;
     }
-    _descartesConsecutivos = 0;
+
+    final velocidadImplicita = distancia / dt;
+    final precisionMala = precision > precisionInservibleMetros;
+    final saltoImposible = velocidadImplicita > velocidadMaximaMps;
+    if (precisionMala || saltoImposible) {
+      // Se propaga la precision REAL del fix rechazado (aunque sea pesima) y
+      // `confiable = false`: el matcher tiene que ver que el GPS viene mal, no
+      // heredar la precision buena de hace un segundo.
+      _precisionMetros = precision;
+      _confiable = false;
+      _actualizarSigma(precision);
+      _ultimoDiagnostico = DiagnosticoFiltroGps(
+        crudo: punto,
+        filtrado: anterior,
+        accuracyMetros: precisionDeclarada,
+        dtSegundos: dt,
+        distanciaMetros: distancia,
+        ganancia: 0,
+        descartado: true,
+        motivo: precisionMala ? 'precision' : 'salto',
+      );
+      return anterior;
+    }
+
+    // Kalman de posicion constante: la incertidumbre crece con el tiempo y el
+    // fix la reduce segun su precision.
+    _varianza += _ruidoProcesoM2PorSegundo * dt;
+    final ganancia = _varianza / (_varianza + varianzaMedicion);
+    final filtrado = LatLng(
+      anterior.latitude + (punto.latitude - anterior.latitude) * ganancia,
+      anterior.longitude + (punto.longitude - anterior.longitude) * ganancia,
+    );
+
+    _posicion = filtrado;
+    _instante = t;
+    _varianza = (1 - ganancia) * _varianza;
     _precisionMetros = precision;
-
-    final velocidadObservadaKmh = (distancia / dt) * 3.6;
-    final velocidad = (velocidadKmh != null && velocidadKmh >= 0)
-        ? velocidadKmh
-        : velocidadObservadaKmh;
-    _velocidadKmh = velocidad;
-
-    // Vector de velocidad suavizado. Con dt largo (GPS perdido un rato) se
-    // confia mas en la muestra nueva para no arrastrar una direccion vieja.
-    //
-    // Parado, el desplazamiento entre fixes es ruido del sensor (el punto
-    // "baila" varios metros): aprenderlo como velocidad haria que la
-    // prediccion se fuera sola y el marcador derivara con el coche quieto.
-    if (velocidad < 3) {
-      _vx *= 0.30;
-      _vy *= 0.30;
-    } else {
-      final alfaVelocidad = dt >= 0.8 ? 0.55 : 0.30;
-      _vx = _vx * (1 - alfaVelocidad) + (dx / dt) * alfaVelocidad;
-      _vy = _vy * (1 - alfaVelocidad) + (dy / dt) * alfaVelocidad;
+    _confiable = true;
+    _actualizarSigma(precision);
+    if (velocidadKmh == null && dt > 0.2) {
+      _velocidadKmh = velocidadImplicita * 3.6;
     }
 
-    final predicho = _desplazar(
-      filtradoAnterior,
-      _vx * math.min(dt, ventanaSaltoSegundos),
-      _vy * math.min(dt, ventanaSaltoSegundos),
+    _ultimoDiagnostico = DiagnosticoFiltroGps(
+      crudo: punto,
+      filtrado: filtrado,
+      accuracyMetros: precisionDeclarada,
+      dtSegundos: dt,
+      distanciaMetros: distancia,
+      ganancia: ganancia,
+      descartado: false,
+      motivo: 'ninguno',
     );
-
-    // Peso del fix nuevo. En marcha se confia en el GPS; parado se suaviza.
-    var alfa = switch (velocidad) {
-      < 3 => 0.18,
-      < 10 => 0.35,
-      < 25 => 0.55,
-      < 45 => 0.72,
-      _ => 0.86,
-    };
-    if (precision > precisionMalaMetros) {
-      alfa *= 0.70;
-    } else if (precision <= precisionBuenaMetros) {
-      alfa = math.min(1.0, alfa * 1.15);
-    }
-
-    // Si el fix cae muy lejos de la prediccion, no es ruido: es un giro o un
-    // cambio real de carril. Se confia mas en el dato nuevo para no cortar la
-    // esquina ni quedarse en la calle anterior.
-    final errorPrediccion = _distancia(predicho, punto);
-    if (errorPrediccion > 15 && velocidad > 5) {
-      alfa = math.max(alfa, 0.88);
-    }
-
-    // Tras un hueco largo la prediccion es una suposicion, no una medida: el
-    // fix recien llegado es la unica verdad y el marcador debe ir a el sin
-    // arrastrar los metros que proyecto el vector viejo.
-    if (dt >= huecoConfianzaSegundos) alfa = 1.0;
-
-    final salida = _interpolar(predicho, punto, alfa);
-
-    _ultimoCrudo = punto;
-    _ultimoInstante = t;
-    _ultimoFiltrado = salida;
-    return salida;
-  }
-
-  /// Desplazamiento que se aplica en un fix descartado, con la velocidad
-  /// aprendida. Se limita para que un dt largo (GPS perdido 10 s) no dispare el
-  /// punto cientos de metros.
-  (double, double) _avancePorVelocidad(double dt) {
-    const pasoMaximoMetros = 40.0;
-    var dx = _vx * dt;
-    var dy = _vy * dt;
-    final modulo = math.sqrt(dx * dx + dy * dy);
-    if (modulo > pasoMaximoMetros && modulo > 0) {
-      final f = pasoMaximoMetros / modulo;
-      dx *= f;
-      dy *= f;
-    }
-    return (dx, dy);
-  }
-
-  /// Desplazamiento en metros: (este, norte).
-  static (double, double) _desplazamientoMetros(LatLng desde, LatLng hasta) {
-    const metrosPorGrado = 111320.0;
-    final cosLat = math.cos(desde.latitude * math.pi / 180.0);
-    final dy = (hasta.latitude - desde.latitude) * metrosPorGrado;
-    final dx = (hasta.longitude - desde.longitude) * metrosPorGrado * cosLat;
-    return (dx, dy);
-  }
-
-  /// Mueve [punto] [este] metros al este y [norte] al norte.
-  static LatLng _desplazar(LatLng punto, double este, double norte) {
-    const metrosPorGrado = 111320.0;
-    final cosLat = math.cos(punto.latitude * math.pi / 180.0);
-    if (cosLat.abs() < 1e-6) return punto;
-    return LatLng(
-      punto.latitude + norte / metrosPorGrado,
-      punto.longitude + este / (metrosPorGrado * cosLat),
-    );
-  }
-
-  /// Interpola linealmente entre [a] y [b] con peso [alfa] para [b].
-  static LatLng _interpolar(LatLng a, LatLng b, double alfa) {
-    final f = alfa.clamp(0.0, 1.0);
-    return LatLng(
-      a.latitude + (b.latitude - a.latitude) * f,
-      a.longitude + (b.longitude - a.longitude) * f,
-    );
-  }
-
-  /// Actualiza la referencia cruda sin adoptar la posición del fix.
-  ///
-  /// Así el siguiente fix se mide contra la lectura inmediatamente anterior y
-  /// no contra una posición antigua que hacía descartar todos los fixes futuros.
-  void _moverAncla(LatLng punto, DateTime t, DateTime instanteAnterior) {
-    _ultimoCrudo = punto;
-    if (!t.isBefore(instanteAnterior)) _ultimoInstante = t;
+    return filtrado;
   }
 
   static double _distancia(LatLng a, LatLng b) {

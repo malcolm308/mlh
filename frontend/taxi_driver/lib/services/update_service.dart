@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_patcher/flutter_patcher.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../api_config.dart';
@@ -18,12 +19,18 @@ enum UpdateKind { none, patch, apk }
 ///
 ///  * `patch`: descarga en segundo plano y la aplica el plugin. El parche se
 ///    activa en el siguiente arranque en frio, sin molestar al chofer.
-///  * `apk`: la version esta demasiado atrasada. Se muestra un dialogo
-///    BLOQUEANTE que abre la descarga del APK completo.
+///  * `apk`: la version esta demasiado atrasada. Se ofrece el APK completo con
+///    un dialogo que sale como MAXIMO UNA VEZ AL DIA: "Actualizar ahora" o
+///    "Actualizar mas tarde". Quien aplaza tiene 5 dias de gracia; al sexto
+///    dia el aviso pasa a ser BLOQUEANTE (solo "Actualizar ahora").
 ///
 /// Regla de oro: si hay un viaje activo (`viajeActivo = true`) no se
 /// interrumpe NUNCA. El aviso queda pendiente y se muestra cuando el viaje
 /// pasa a `completed`/`cancelled` (o `expired`).
+///
+/// Los builds de prueba (paquete `*.dev`) y los de Google Play no reciben
+/// este aviso: la DEV no debe autobloquearse y en Play las actualizaciones
+/// las gestiona la tienda.
 class UpdateService {
   UpdateService._();
 
@@ -31,6 +38,19 @@ class UpdateService {
 
   /// Identificador que entiende el backend: `client` o `driver`.
   static const String appId = 'driver';
+
+  /// Dias de gracia desde el primer aviso antes de volverlo obligatorio.
+  static const int diasGracia = 5;
+
+  /// Preferencias del aviso de APK: a que version corresponde, cuando se
+  /// mostro por primera vez y cuando se mostro por ultima vez (AAAA-MM-DD).
+  static const String _prefVersion = 'ota_apk_version';
+  static const String _prefPrimera = 'ota_apk_primera';
+  static const String _prefUltima = 'ota_apk_ultima';
+
+  /// Reloj inyectable: las pruebas simulan el paso de los dias sin esperar.
+  @visibleForTesting
+  DateTime Function() reloj = DateTime.now;
 
   bool _consultando = false;
   bool _dialogoAbierto = false;
@@ -49,16 +69,26 @@ class UpdateService {
   /// URL del APK pendiente. `null` si no hace falta actualizacion forzada.
   String? _apkPendiente;
 
+  /// Version del APK pendiente. Si cambia, el contador de 5 dias se reinicia.
+  String? _apkVersion;
+
   /// Parches ya intentados en esta ejecucion (evita descargas repetidas al
   /// recuperar la app o al reconsultar tras un viaje).
   final Set<String> _parchesIntentados = <String>{};
+
+  /// `true` si la app instalada es un build de prueba (`*.dev`). Se calcula en
+  /// [revisar] con el `PackageInfo` que ya se consulta alli.
+  bool _esDev = false;
 
   /// Hay una actualizacion obligatoria esperando a que termine el viaje.
   bool get hayActualizacionPendiente => _apkPendiente != null;
 
   /// Solo para pruebas: fija el APK pendiente sin consultar la red.
   @visibleForTesting
-  void depurarApkPendiente(String? url) => _apkPendiente = url;
+  void depurarApkPendiente(String? url, {String? version}) {
+    _apkPendiente = url;
+    _apkVersion = version ?? url;
+  }
 
   /// Solo para pruebas: olvida el estado del dialogo entre casos.
   @visibleForTesting
@@ -66,12 +96,14 @@ class UpdateService {
     _dialogoAbierto = false;
     _dialogoContexto = null;
     _puedeCerrarDialogo = null;
+    _esDev = false;
   }
 
   /// Solo para pruebas: simula que el backend dejo de pedir actualizacion.
   @visibleForTesting
   void depurarSinActualizacion() {
     _apkPendiente = null;
+    _apkVersion = null;
     _cerrarDialogoSiNoHaceFalta();
   }
 
@@ -88,6 +120,7 @@ class UpdateService {
     _consultando = true;
     try {
       final info = await PackageInfo.fromPlatform();
+      _esDev = info.packageName.endsWith('.dev');
       final codigo = int.tryParse(info.buildNumber) ?? 0;
       // ABI real del telefono: el backend elige el APK de 32 o 64 bits sin
       // depender de deducirlo del versionCode.
@@ -117,12 +150,16 @@ class UpdateService {
           // Si venia un APK pendiente de un viaje anterior y el backend ya
           // sirve un parche, el parche lo resuelve: se descarta el aviso.
           _apkPendiente = null;
+          _apkVersion = null;
           await _aplicarParche(datos, codigo);
         case 'apk':
           final url = (datos['url_apk'] ?? datos['url'] ?? '').toString();
           _apkPendiente = url.isEmpty ? null : url;
+          final version = (datos['version_ultima'] ?? '').toString().trim();
+          _apkVersion = version.isEmpty ? _apkPendiente : version;
         default:
           _apkPendiente = null;
+          _apkVersion = null;
       }
       if (_apkPendiente == null) _cerrarDialogoSiNoHaceFalta();
     } catch (e) {
@@ -194,15 +231,26 @@ class UpdateService {
     }
   }
 
-  /// Muestra el dialogo bloqueante si hace falta y no hay viaje en curso.
+  /// Muestra el aviso de APK si toca hoy y no hay viaje en curso.
   ///
-  /// El dialogo no se puede cerrar con el boton atras ni tocando fuera: la
-  /// unica salida es instalar la version nueva, salvo que una reconsulta
-  /// demuestre que el backend ya no la exige ([_cerrarDialogoSiNoHaceFalta]).
+  /// Sale como maximo UNA VEZ AL DIA: la fecha del ultimo aviso se guarda en
+  /// `SharedPreferences`. Los primeros [diasGracia] dias se puede aplazar con
+  /// "Actualizar mas tarde"; despues el dialogo es bloqueante. Si la version
+  /// ofrecida cambia, el contador arranca de cero.
+  ///
+  /// El dialogo obligatorio no se puede cerrar con el boton atras ni tocando
+  /// fuera, salvo que una reconsulta demuestre que el backend ya no lo exige
+  /// ([_cerrarDialogoSiNoHaceFalta]).
   Future<void> mostrarSiHaceFalta(BuildContext context) async {
     final url = _apkPendiente;
     if (url == null || viajeActivo || _dialogoAbierto) return;
     if (!context.mounted) return;
+    // En Play las actualizaciones las gestiona la tienda y la app de prueba
+    // (`*.dev`) no debe autobloquearse con el APK de produccion.
+    if (ApiConfig.playStoreBuild || _esDev) return;
+
+    final aviso = await _apuntarAvisoDeHoy(_apkVersion ?? url);
+    if (aviso == null || !context.mounted) return;
 
     final puedeCerrar = ValueNotifier<bool>(false);
     _puedeCerrarDialogo = puedeCerrar;
@@ -216,15 +264,33 @@ class UpdateService {
         builder: (ctx) => ValueListenableBuilder<bool>(
           valueListenable: puedeCerrar,
           builder: (contextoDialogo, permitir, child) => PopScope(
-            canPop: permitir,
+            // Aplazable: el boton atras equivale a "mas tarde". Obligatorio:
+            // solo se cierra si el backend deja de exigir la actualizacion.
+            canPop: permitir || !aviso.obligatorio,
             child: AlertDialog(
-              title: const Text('Actualización requerida'),
-              content: const Text(
-                'Tu versión ya no es compatible con el servicio. '
-                'Instala la nueva versión para seguir recibiendo viajes. '
-                'Tu cuenta y tus ganancias no se pierden.',
+              title: Text(
+                aviso.obligatorio
+                    ? 'Actualización requerida'
+                    : 'Actualización disponible',
+              ),
+              content: Text(
+                aviso.obligatorio
+                    ? 'Tu versión ya no es compatible con el servicio. '
+                          'Instala la nueva versión para seguir recibiendo '
+                          'viajes. Tu cuenta y tus ganancias no se pierden.'
+                    : 'Hay una versión nueva con mejoras y correcciones. '
+                          'Puedes instalarla ahora o más tarde. '
+                          '${aviso.textoRestante}',
               ),
               actions: [
+                if (!aviso.obligatorio)
+                  TextButton(
+                    onPressed: () {
+                      puedeCerrar.value = true;
+                      Navigator.of(contextoDialogo, rootNavigator: true).pop();
+                    },
+                    child: const Text('Actualizar más tarde'),
+                  ),
                 FilledButton(
                   onPressed: () => _abrirDescarga(contextoDialogo, url),
                   child: const Text('Actualizar ahora'),
@@ -240,6 +306,43 @@ class UpdateService {
       _puedeCerrarDialogo = null;
       puedeCerrar.dispose();
     }
+  }
+
+  static String _fecha(DateTime valor) =>
+      '${valor.year.toString().padLeft(4, '0')}-'
+      '${valor.month.toString().padLeft(2, '0')}-'
+      '${valor.day.toString().padLeft(2, '0')}';
+
+  static DateTime _soloFecha(DateTime valor) =>
+      DateTime(valor.year, valor.month, valor.day);
+
+  /// Anota el aviso de hoy y decide si toca mostrarlo.
+  ///
+  /// Devuelve `null` si ya se mostro hoy (una vez al dia). La primera vez
+  /// arranca el contador de [diasGracia]; a partir del sexto dia el aviso es
+  /// obligatorio. Cambiar de version reinicia el contador.
+  Future<_AvisoApk?> _apuntarAvisoDeHoy(String version) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_prefVersion) != version) {
+      await prefs.setString(_prefVersion, version);
+      await prefs.remove(_prefPrimera);
+      await prefs.remove(_prefUltima);
+    }
+
+    final hoy = _fecha(reloj());
+    if (prefs.getString(_prefUltima) == hoy) return null;
+
+    var primera = prefs.getString(_prefPrimera);
+    if (primera == null || DateTime.tryParse(primera) == null) {
+      primera = hoy;
+      await prefs.setString(_prefPrimera, hoy);
+    }
+    await prefs.setString(_prefUltima, hoy);
+
+    final inicio = _soloFecha(DateTime.parse(primera));
+    final transcurridos = _soloFecha(reloj()).difference(inicio).inDays;
+    final restantes = diasGracia - transcurridos;
+    return _AvisoApk(restantes: restantes, obligatorio: restantes <= 0);
   }
 
   /// Cierra el aviso si una reconsulta (`none` o `patch`) dejo sin efecto la
@@ -274,5 +377,26 @@ class UpdateService {
         ),
       );
     }
+  }
+}
+
+/// Resultado de decidir si hoy toca el aviso de APK y si ya es obligatorio.
+class _AvisoApk {
+  /// Dias de gracia que quedan (0 o negativo = obligatorio).
+  final int restantes;
+
+  /// Ya vencio el plazo: sin "Actualizar mas tarde".
+  final bool obligatorio;
+
+  const _AvisoApk({required this.restantes, required this.obligatorio});
+
+  /// Frase del contador que se muestra en el dialogo aplazable.
+  String get textoRestante {
+    if (obligatorio) return '';
+    if (restantes == 1) {
+      return 'Te queda 1 día antes de que la actualización sea obligatoria.';
+    }
+    return 'Te quedan $restantes días antes de que la actualización sea '
+        'obligatoria.';
   }
 }

@@ -161,6 +161,13 @@ class NavigationMapView extends StatefulWidget {
   @visibleForTesting
   static bool rutaCambioParaPrueba(List<LatLng> a, List<LatLng> b) =>
       !_NavigationMapViewState._mismaRuta(a, b);
+
+  @visibleForTesting
+  static List<LatLng> rutaRecortadaParaPrueba(
+    List<LatLng> ruta,
+    LatLng pos,
+  ) =>
+      _NavigationMapViewState._recortarRuta(ruta, pos);
 }
 
 class _NavigationMapViewState extends State<NavigationMapView> {
@@ -242,19 +249,13 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
   /// Ruta ya recortada que se esta dibujando y la base sobre la que se calculo.
   ///
-  /// El recorte se hace por detras del vehiculo dejando [_rastroRutaMetros] de
-  /// cola. Se cachea porque la posicion cambia en cada frame y recalcular toda
-  /// la polilinea a 60 Hz seria tirar CPU; solo se rehace al cambiar la ruta o
-  /// al avanzar mas de 2 m.
+  /// El recorte se hace EN el vehiculo: la linea no conserva cola por detras.
+  /// Se cachea porque la posicion cambia en cada frame y recalcular toda la
+  /// polilinea a 60 Hz seria tirar CPU; solo se rehace al cambiar la ruta o al
+  /// avanzar mas de 2 m.
   List<LatLng>? _rutaRecortada;
   List<LatLng>? _rutaRecortadaBase;
   LatLng? _posRecorte;
-
-  /// Cola de ruta que se conserva DETRAS del vehiculo, en metros.
-  ///
-  /// Sin este rastro la linea desaparece justo debajo de la flecha y da la
-  /// sensacion de que la ruta se corta. 12 m son unos dos coches.
-  static const double _rastroRutaMetros = 12.0;
 
   /// Mas alla de esta distancia el vehiculo se considera fuera de la ruta y no
   /// se recorta nada: seguir cortando por la geometria vieja seria un error.
@@ -870,12 +871,12 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     ctl.setGeoJsonSource(_idRuta, _lineaGeoJson(dibujo));
   }
 
-  /// Ruta lista para pintar: la completa, o recortada por detras del vehiculo.
+  /// Ruta lista para pintar: la completa, o recortada en el vehiculo.
   ///
-  /// El recorte deja [_rastroRutaMetros] de cola para que la linea no
-  /// desaparezca justo bajo la flecha. Se hace aqui y no en el servicio de
-  /// navegacion porque la ruta de matching debe conservar la geometria completa
-  /// (si se recortara, el map-matching perderia los tramos ya recorridos).
+  /// La linea no pasa del marcador: no se conserva cola por detras. Se hace
+  /// aqui y no en el servicio de navegacion porque la ruta de matching debe
+  /// conservar la geometria completa (si se recortara, el map-matching
+  /// perderia los tramos ya recorridos).
   List<LatLng> _rutaParaDibujo() {
     final ruta = widget.ruta;
     final pos = widget.posicionVehiculo;
@@ -891,11 +892,11 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
     _rutaRecortadaBase = List<LatLng>.from(ruta);
     _posRecorte = pos;
-    _rutaRecortada = _recortarRuta(ruta, pos, _rastroRutaMetros);
+    _rutaRecortada = _recortarRuta(ruta, pos);
     return _rutaRecortada!;
   }
 
-  /// Recorta [ruta] hasta [rastro] metros por detras del punto [pos].
+  /// Recorta [ruta] EN el punto [pos]: la polilinea no pasa del marcador.
   ///
   /// Si el vehiculo esta a mas de [_distanciaMaximaRecorteMetros] de la linea
   /// (desvio o ruta que aun no llega a su posicion) se devuelve la ruta entera:
@@ -903,7 +904,6 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   static List<LatLng> _recortarRuta(
     List<LatLng> ruta,
     LatLng pos,
-    double rastro,
   ) {
     final acumulado = List<double>.filled(ruta.length, 0);
     for (var i = 1; i < ruta.length; i++) {
@@ -933,7 +933,8 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
     final largo = acumulado[mejorI + 1] - acumulado[mejorI];
     final progreso = acumulado[mejorI] + largo * mejorT;
-    final inicio = progreso - rastro;
+    // Sin cola: la linea arranca exactamente donde esta el marcador.
+    final inicio = progreso;
     if (inicio <= 0) {
       if (_distanciaGeografica(pos, ruta.first) > 2.0) {
         return <LatLng>[pos, ...ruta];

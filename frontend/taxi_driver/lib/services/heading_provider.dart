@@ -75,6 +75,15 @@ class _PuntoRumbo {
   const _PuntoRumbo(this.posicion, this.ahoraMs, this.accuracyMetros);
 }
 
+/// Tramo de giro reciente, para detectar curvas que no llegan al umbral de
+/// "en giro" pero cambian de calle igual.
+class _MuestraGiroReal {
+  final int ahoraMs;
+  final double grados;
+
+  const _MuestraGiroReal(this.ahoraMs, this.grados);
+}
+
 /// Resultado del ajuste ponderado de la ventana GPS.
 class _AjusteVentana {
   final double rumbo;
@@ -268,57 +277,57 @@ class HeadingProvider {
   /// Por debajo de esta velocidad el coche se considera parado para la IMU.
   static const double velocidadParadoMps = 0.5;
 
-  /// A partir de esta velocidad el curso del GPS manda en recta y corrige la
-  /// deriva de la IMU. Por debajo, el GPS es ruidoso y manda la IMU.
-  static const double velocidadCorreccionGpsMps = 3.0;
+  /// Velocidad a partir de la cual manda el curso GPS (m/s).
+  ///
+  /// 2,5 m/s son 9 km/h: por encima de eso el bearing entre dos fixes ya es
+  /// fiable y la EMA del curso gobierna el rumbo. Es el reparto estricto del
+  /// plan maestro: en movimiento manda el GPS, no la IMU.
+  static const double velocidadMandaGpsMps = 2.5;
 
-  /// Una calle que se aparta mas de esto del rumbo IMU se descarta: o es la
-  /// calle vieja de una esquina, o el `geom` de OSM viene al reves (180 grados).
+  /// Velocidad por debajo de la cual el GPS suelta el rumbo y vuelve a mandar
+  /// la IMU (m/s).
+  ///
+  /// 2,0 frente a 2,5 de entrada: la histeresis evita que la fuente parpadee
+  /// cuando el GPS oscila alrededor del umbral (se midieron 197 cambios de
+  /// fuente en 9,7 s con el selector anterior).
+  static const double velocidadSueltaGpsMps = 2.0;
+
+  /// Peso de la muestra nueva en la EMA del curso GPS.
+  static const double _alfaEmaRumboGps = 0.4;
+
+  /// Cambio de curso que se aplica de golpe, sin esperar a la EMA.
+  ///
+  /// Una esquina real cambia de rumbo decenas de grados entre dos fixes. Si se
+  /// promediara, el mapa llegaria a la calle nueva tarde y por el lado viejo.
+  static const double _saltoEmaRumboGpsGrados = 45.0;
+
+  /// Una calle que se aparta mas de esto del rumbo de referencia se descarta:
+  /// o es la calle vieja de una esquina, o el `geom` de OSM viene al reves.
   static const double maxDesacuerdoCalleGrados = 60.0;
 
-  /// Discrepancia maxima IMU-GPS que se acepta como correccion.
+  /// Tiempo minimo que queda bloqueada la calle anterior tras un giro real.
   ///
-  /// Se permite un margen amplio (120°) para recuperar una IMU desviada, pero
-  /// se descarta el caso absurdo de un curso exactamente al reves.
-  static const double maxDesacuerdoCorreccionGrados = 120.0;
+  /// El map-matching puede tardar uno o dos fixes en cambiar de calle, y una
+  /// respuesta vieja de Supabase aun mas. Cuatro segundos cubren ese hueco y,
+  /// pasado el bloqueo, la calle solo vuelve si su rumbo ya es otro.
+  static const int _msBloqueoCallePostGiro = 4000;
 
-  /// Velocidad maxima con la que la calle endereza la deriva de la IMU.
+  /// Ventana en la que se suma el yaw para detectar un giro real.
+  static const int _ventanaGiroRealMs = 4000;
+
+  /// Ventana del giro relativo publicado al matcher (~2,5 s).
+  static const int _ventanaYawRecienteMs = 2500;
+
+  /// Cambio de rumbo neto que ya es un cambio de calle, no ruido.
   ///
-  /// La calle solo manda cuando el GPS no tiene curso fiable (lento o parado) o
-  /// cuando, yendo rapido, no hay curso GPS. En recta con curso GPS el objetivo
-  /// de correccion es el GPS, no la calle.
-  static const double _correccionCalleGradosPorSegundo = 4.0;
+  /// El estado "en giro" exige 15 grados por segundo y no ve una esquina lenta
+  /// a 5 grados por segundo; este acumulador si. El sesgo residual del
+  /// giroscopio en marcha (del orden de 1 grado por segundo) queda muy por
+  /// debajo: en 4 s suma 4 grados.
+  static const double _giroRealGrados = 18.0;
 
-  /// Velocidad maxima con la que el GPS endereza la deriva de la IMU.
-  ///
-  /// En recta el rumbo que se publica ya es el del GPS; esto solo mantiene la
-  /// IMU alineada para que el puente de la proxima curva empiece en el angulo
-  /// correcto. No es un salto: se limita por segundo.
-  static const double _correccionGpsGradosPorSegundo = 8.0;
-
-  /// Constante de tiempo del filtro complementario IMU -> calle/GPS.
-  static const double _constanteCorreccionSegundos = 2.0;
-
-  /// Por encima de este yaw el coche esta describiendo una curva aunque no
-  /// llegue a entrar en el estado "en giro": durante ese rato NO se corrige la
-  /// IMU con el GPS, que todavia apunta a la calle anterior.
-  static const double _giroSuaveGradosPorSegundo = 3.0;
-
-  /// Por encima de este yaw se usa directamente la IMU aunque el GPS aun no
-  /// marque una discrepancia grande: es una curva real y el GPS va retrasado.
-  static const double _giroUsoImuGradosPorSegundo = 6.0;
-
-  /// Discrepancia IMU-GPS que ya se considera un giro en curso o recien
-  /// terminado. Mantiene la IMU como fuente hasta que llegue un curso GPS nuevo
-  /// posterior a la curva.
-  static const double _desacuerdoUsoImuGrados = 15.0;
-
-  /// Debajo de este error no merece la pena corregir (ruido del sensor).
-  static const double _desacuerdoMinimoCorreccionGrados = 1.5;
-
-  /// Tras terminar un giro se deja que el anclaje de calle se actualice antes
-  /// de volver a corregir; si no, la calle vieja tiraria del rumbo recien girado.
-  static const int _msPostGiroSinCorreccion = 1000;
+  /// Diferencia de rumbo que identifica un anclaje de calle nuevo.
+  static const double _gradosCalleNueva = 20.0;
 
   /// Solo se usa la calle anclada si esta a menos de estos metros.
   static const double distanciaAnclajeMaximaMetros = 20.0;
@@ -418,11 +427,31 @@ class HeadingProvider {
   int? _giroAltoDesdeMs;
   int? _giroBajoDesdeMs;
 
-  /// Instante en que se salio del estado "en giro".
+  /// Giro reciente acumulado (ms, grados), para detectar curvas lentas.
+  final List<_MuestraGiroReal> _giroReal = <_MuestraGiroReal>[];
+
+  /// Ventana de giro relativo publicada al matcher (no se vacia al detectar un
+  /// giro: es justo cuando interesa).
+  final List<_MuestraGiroReal> _yawReciente = <_MuestraGiroReal>[];
+
+  /// Instante del ultimo giro real detectado por el acumulador.
+  int? _ultimoGiroRealMs;
+
+  /// Hasta cuando queda bloqueada la calle que habia antes del giro.
+  int? _bloqueoCalleHastaMs;
+
+  /// Rumbo de la calle descartada al girar.
   ///
-  /// Durante el segundo siguiente no se corrige la IMU con la calle: el anclaje
-  /// que llega justo despues puede seguir siendo el de la calle anterior.
-  int? _finGiroMs;
+  /// Se guarda el valor ya desambiguado. La calle no vuelve a corregir hasta
+  /// que llega un anclaje con otro rumbo, aunque el bloqueo de tiempo expire:
+  /// si no, una respuesta vieja devolveria el mapa al rumbo anterior.
+  double? _calleDescartada;
+
+  /// Ultimo rumbo de calle valido, aunque el anclaje actual no lo entregue.
+  ///
+  /// Sirve para descartar la calle correcta al detectar el giro, incluso si en
+  /// ese fix el map-matching no devolvio geometria.
+  double? _ultimaCalleConocida;
 
   // ---------------- estado: GPS ----------------
 
@@ -439,6 +468,17 @@ class HeadingProvider {
   ///
   /// Es la base del rumbo en recta y la referencia para desambiguar la calle.
   double? _ultimoRumboGps;
+
+  /// Curso GPS suavizado con EMA. Es el rumbo que se aplica en movimiento.
+  double? _rumboGpsEma;
+
+  /// `true` cuando el selector esta en modo GPS (velocidad >= 2,5 m/s).
+  ///
+  /// Se mantiene hasta bajar de 2,0 m/s para no parpadear en el umbral.
+  bool _gpsManda = false;
+
+  /// Instante del ultimo log de curso GPS, para no inundar la traza.
+  int? _ultimoLogGpsMs;
 
   /// Resultado de la ventana GPS, cacheado por fix.
   ///
@@ -467,9 +507,29 @@ class HeadingProvider {
   /// `true` si la maquina de estados considera que el coche esta doblando.
   bool get enGiro => _enGiro;
 
+  /// Cambio de rumbo RELATIVO integrado en los ultimos ~2,5 s, en grados.
+  ///
+  /// No es un yaw absoluto: dice cuanto ha girado el coche respecto a hace un
+  /// par de segundos. El matcher lo usa como pista de esquina; `null` si no hay
+  /// muestras frescas del giroscopio.
+  double? get deltaYawReciente {
+    if (_yawReciente.isEmpty) return null;
+    var suma = 0.0;
+    for (final m in _yawReciente) {
+      suma += m.grados;
+    }
+    return suma;
+  }
+
   /// Fuente que mantiene el arbitro (no siempre la que devuelve `leer`, que
   /// puede caer a `retenido` si esa fuente se quedo sin valor).
   FuenteRumbo get fuenteArbitrada => _arbiter.actual;
+
+  /// Curso GPS suavizado con EMA, o `null` si aun no hubo curso valido.
+  double? get rumboGpsEma => _rumboGpsEma;
+
+  /// `true` si el selector esta gobernado por el curso GPS (>= 2,5 m/s).
+  bool get gpsManda => _gpsManda;
 
   /// Engancha un stream de giroscopio. Sustituye al anterior si lo hubiera.
   void conectarGiroscopio(Stream<MuestraGiro> muestras) {
@@ -519,8 +579,10 @@ class HeadingProvider {
     final dtValido = dt != null && dt > 0 && dt <= 0.5;
     if (!dtValido) {
       // Hueco o primer dato: la EMA arranca limpia en vez de promediar con una
-      // muestra de hace medio segundo.
+      // muestra de hace medio segundo. El acumulador de giro tambien se
+      // reinicia: sus muestras viejas ya no describen lo que hace el coche.
       _yawRateEma = crudo;
+      _giroReal.clear();
     } else {
       final ema = _yawRateEma;
       _yawRateEma = ema == null ? crudo : ema * (1 - _alfaYawRate) + crudo * _alfaYawRate;
@@ -567,87 +629,107 @@ class HeadingProvider {
       if (actual != null && limpio.abs() >= _giroMuertoGradosPorSegundo) {
         _rumboImu = normalizarGrados(actual + limpio * dt);
       }
-      // La calle y el GPS solo enderezan la deriva; nunca sustituyen al giro.
-      _corregirRumboImu(muestra.ahoraMs, dt);
+      // El giro acumulado marca el cambio de calle. Ya no hay correccion
+      // complementaria de la IMU con GPS/calle: por encima de 2,5 m/s manda el
+      // curso GPS y por debajo la IMU integra libre (solo cae a calle/ruta si
+      // no hay muestra fresca del giroscopio).
+      _detectarGiroReal(limpio * dt, muestra.ahoraMs);
+      _acumularYawReciente(limpio * dt, muestra.ahoraMs);
     }
     _publicarLectura(muestra.ahoraMs);
   }
 
-  /// Filtro complementario: acerca la IMU al GPS o a la calle con peso bajo.
+  /// Suma el giro de los ultimos segundos y marca un cambio de calle real.
   ///
-  /// En recta el rumbo publicado ya es el del GPS; esto solo mantiene la IMU
-  /// alineada para que el puente de la proxima curva empiece en el angulo
-  /// correcto. Durante un giro (y un segundo despues) no se toca nada: el GPS
-  /// que llega puede ser todavia el de la calle anterior y arrastraria la IMU
-  /// hacia atras justo cuando el coche acaba de doblar.
-  void _corregirRumboImu(int ahoraMs, double dt) {
-    if (_enGiro) return;
-
-    // Una curva suave no llega al umbral de "en giro", pero tampoco debe
-    // frenarse: mientras el yaw sea apreciable se deja integrar libre.
-    final yaw = _yawRateEma?.abs() ?? 0.0;
-    if (yaw > _giroSuaveGradosPorSegundo) return;
-
-    final finGiro = _finGiroMs;
-    if (finGiro != null && ahoraMs - finGiro < _msPostGiroSinCorreccion) {
-      return;
+  /// El estado [enGiro] solo ve curvas de mas de 15 grados por segundo. Una
+  /// esquina lenta a 5 grados por segundo no lo activa, pero cambia de calle
+  /// igual: ese es el caso que dejaba que el anclaje viejo devolviera el rumbo.
+  void _detectarGiroReal(double deltaGrados, int ahoraMs) {
+    _giroReal.add(_MuestraGiroReal(ahoraMs, deltaGrados));
+    while (_giroReal.isNotEmpty &&
+        ahoraMs - _giroReal.first.ahoraMs > _ventanaGiroRealMs) {
+      _giroReal.removeAt(0);
     }
 
-    final imu = _rumboImu;
-    if (imu == null || dt <= 0) return;
+    var suma = 0.0;
+    for (final muestra in _giroReal) {
+      suma += muestra.grados;
+    }
+    if (suma.abs() < _giroRealGrados) return;
 
-    double? objetivo;
-    var maxGradosPorSegundo = _correccionGpsGradosPorSegundo;
+    final repetido = _ultimoGiroRealMs != null &&
+        ahoraMs - _ultimoGiroRealMs! < 1000;
+    _ultimoGiroRealMs = ahoraMs;
+    final hasta = ahoraMs + _msBloqueoCallePostGiro;
+    if (_bloqueoCalleHastaMs == null || hasta > _bloqueoCalleHastaMs!) {
+      _bloqueoCalleHastaMs = hasta;
+    }
+    final calle = _rumboCalle ?? _ultimaCalleConocida;
+    if (calle != null) _calleDescartada = calle;
 
-    final calle = _rumboCalle;
-    final distancia = _distanciaAnclaje;
-    final calleValida = calle != null &&
-        (distancia == null || distancia <= distanciaAnclajeMaximaMetros);
+    // La ventana de posiciones anterior al giro ya no describe la direccion
+    // actual. Sin borrarla, el corrector GPS lento seguiria comparando la IMU
+    // recien girada con la cuerda de la calle de la que se viene y la tiraria
+    // hacia atras durante un par de fixes.
+    _puntos.clear();
+    _gpsCache = null;
+    _gpsCacheValida = false;
+    _giroReal.clear();
 
-    final velocidad = _velocidadMps;
-    final rapido =
-        velocidad != null && velocidad >= velocidadCorreccionGpsMps;
+    // Un giro sostenido dispara varias veces: solo se registra el primero para
+    // no llenar el log, pero cada disparo renueva el bloqueo.
+    if (!repetido) {
+      debugPrint(
+        '[NAV] Giro real: ${suma.toStringAsFixed(0)}° en '
+        '${_ventanaGiroRealMs ~/ 1000} s, calle bloqueada',
+      );
+    }
+  }
 
-    // En recta y en marcha la verdad es el curso GPS. Se acepta incluso una
-    // discrepancia grande: si la IMU esta 90 grados desviada, el GPS manda y
-    // hay que recuperarla poco a poco. Solo se descarta el caso absurdo de un
-    // curso exactamente al reves.
-    if (rapido) {
-      final gps = _ultimoRumboGps ?? _rumboPorVentana();
-      if (gps != null &&
-          deltaCorto(imu, gps).abs() <= maxDesacuerdoCorreccionGrados) {
-        objetivo = gps;
-      }
+  /// Acumula el giro relativo en la ventana publicada al matcher.
+  ///
+  /// A diferencia de [_giroReal], esta ventana no se vacia al detectar un giro:
+  /// el matcher necesita ver el angulo justo cuando se esta cruzando el nodo.
+  void _acumularYawReciente(double deltaGrados, int ahoraMs) {
+    _yawReciente.add(_MuestraGiroReal(ahoraMs, deltaGrados));
+    while (_yawReciente.isNotEmpty &&
+        ahoraMs - _yawReciente.first.ahoraMs > _ventanaYawRecienteMs) {
+      _yawReciente.removeAt(0);
+    }
+  }
+
+  /// Decide si el anclaje de calle actual puede seguir corrigiendo el rumbo.
+  ///
+  /// Tras un giro real el map-matching puede seguir devolviendo la calle
+  /// anterior durante varios fixes, y el rumbo viejo tiraria de la IMU recien
+  /// girada hasta devolverla a la esquina. Se descarta ese valor y solo se
+  /// acepta un anclaje con otro rumbo; el bloqueo de [_msBloqueoCallePostGiro]
+  /// da tiempo ademas a que llegue la respuesta nueva de la calle.
+  bool _calleUsable(int ahoraMs, double calle) {
+    final descartada = _calleDescartada;
+    if (descartada == null) return true;
+
+    final bloqueo = _bloqueoCalleHastaMs;
+    if (bloqueo != null && ahoraMs < bloqueo) {
+      // Durante el bloqueo no se acepta ninguna calle, ni la vieja ni un tramo
+      // transversal que el map-matching pueda devolver a mitad de la esquina.
+      return false;
     }
 
-    // La calle es el corrector estable cuando el GPS no tiene curso fiable
-    // (lento o parado) o cuando, yendo rapido, no hay curso GPS disponible.
-    if (objetivo == null &&
-        calleValida &&
-        deltaCorto(imu, calle).abs() <= maxDesacuerdoCalleGrados) {
-      objetivo = calle;
-      maxGradosPorSegundo = _correccionCalleGradosPorSegundo;
+    if (deltaCorto(calle, descartada).abs() <= _gradosCalleNueva) {
+      // Sigue siendo la calle de antes del giro: no puede devolver el rumbo.
+      // Ni siquiera al expirar el bloqueo, porque el anclaje puede haberse
+      // quedado viejo mas tiempo del previsto. Solo un rumbo distinto la
+      // vuelve a habilitar.
+      return false;
     }
 
-    // Sin velocidad conocida (primer fix sin `speed`) aun se puede alinear la
-    // IMU con el curso GPS. A menos de 3 m/s NO se corrige con GPS: el curso es
-    // ruidoso y la IMU es la que gobierna el giro lento.
-    if (objetivo == null && velocidad == null) {
-      final gps = _ultimoRumboGps ?? _rumboPorVentana();
-      if (gps != null &&
-          deltaCorto(imu, gps).abs() <= maxDesacuerdoCorreccionGrados) {
-        objetivo = gps;
-      }
-    }
-    if (objetivo == null) return;
-
-    final error = deltaCorto(imu, objetivo);
-    if (error.abs() < _desacuerdoMinimoCorreccionGrados) return;
-
-    final k = 1 - math.exp(-dt / _constanteCorreccionSegundos);
-    final maxPaso = maxGradosPorSegundo * dt;
-    final paso = (error * k).clamp(-maxPaso, maxPaso).toDouble();
-    _rumboImu = normalizarGrados(imu + paso);
+    // Anclaje con otro rumbo: es la calle nueva y termina el bloqueo. Si el
+    // map-matching parpadea, la comprobacion de desacuerdo con el rumbo que ya
+    // se aplica en `leer` lo descarta igual.
+    _calleDescartada = null;
+    _bloqueoCalleHastaMs = null;
+    return true;
   }
 
   /// Maquina de estados "en giro" con los umbrales de la especificacion.
@@ -674,7 +756,6 @@ class HeadingProvider {
       _giroBajoDesdeMs ??= ahoraMs;
       if (ahoraMs - _giroBajoDesdeMs! >= giroSalidaSostenidoMs) {
         _enGiro = false;
-        _finGiroMs = ahoraMs;
         _giroBajoDesdeMs = null;
         _giroAltoDesdeMs = null;
       }
@@ -705,11 +786,56 @@ class HeadingProvider {
     _gpsCacheValida = false;
 
     if (rumboGps != null) {
-      _ultimoRumboGps = normalizarGrados(rumboGps);
-      // Primera referencia: la IMU arranca alineada con el GPS en marcha. Las
-      // correcciones posteriores son del filtro complementario lento que aplica
-      // [informarGiro] con cada muestra del giroscopio.
-      _rumboImu ??= _ultimoRumboGps;
+      final curso = normalizarGrados(rumboGps);
+      _ultimoRumboGps = curso;
+
+      final velocidad = velocidadMps ?? _velocidadMps;
+
+      // Histeresis por velocidad: en movimiento manda el GPS (>= 2,5 m/s) y
+      // solo se suelta al bajar de 2,0 m/s. `speed == null` conserva el modo
+      // actual en vez de asumir que el coche se ha parado.
+      if (velocidad != null) {
+        if (velocidad >= velocidadMandaGpsMps) {
+          _gpsManda = true;
+        } else if (velocidad < velocidadSueltaGpsMps) {
+          _gpsManda = false;
+        }
+      }
+
+      // Base de la IMU: si aun no tiene angulo, arranca con el ultimo curso
+      // valido. Es solo una semilla; en movimiento se re-siembra mas abajo.
+      _rumboImu ??= curso;
+
+      if (_gpsManda) {
+        final ema = _rumboGpsEma;
+        if (ema == null) {
+          _rumboGpsEma = curso;
+        } else {
+          final diferencia = deltaCorto(ema, curso);
+          _rumboGpsEma = normalizarGrados(
+            diferencia.abs() > _saltoEmaRumboGpsGrados
+                ? curso
+                : ema + diferencia * _alfaEmaRumboGps,
+          );
+        }
+
+        // La IMU se re-siembra con el curso fiable mientras haya movimiento,
+        // salvo en plena curva: el curso GPS va atrasado justo cuando el
+        // giroscopio ya sabe hacia donde gira. Re-sembrar aqui borraba el giro
+        // integrado y el map-matching se quedaba en la calle vieja, con la
+        // flecha clavada en el vertice. Al terminar el giro se vuelve a sembrar.
+        if (!_enGiro) _rumboImu = _rumboGpsEma;
+
+        final ultimoLog = _ultimoLogGpsMs;
+        if (ultimoLog == null || ahoraMs - ultimoLog >= 1000) {
+          _ultimoLogGpsMs = ahoraMs;
+          debugPrint(
+            '[NAV] Rumbo GPS EMA: curso=${curso.toStringAsFixed(1)} '
+            'ema=${_rumboGpsEma!.toStringAsFixed(1)} '
+            'v=${velocidad?.toStringAsFixed(1) ?? '?'}',
+          );
+        }
+      }
     }
 
     _agregarPuntoGps(
@@ -817,7 +943,14 @@ class HeadingProvider {
       }
     }
     _rumboCalle = calle;
+    if (calle != null) _ultimaCalleConocida = calle;
     _distanciaAnclaje = distanciaAnclajeMetros;
+
+    // La calle/ruta NO siembran `_rumboImu`: son referencias absolutas y
+    // sembrar la IMU con ellas realimentaba la calle que ya se estaba aplicando
+    // (la flecha confirmaba la calle equivocada en cada esquina). La IMU queda
+    // como integrador relativo puro; solo el curso GPS puede darle un angulo
+    // base, y `deltaYawReciente` es lo que se publica al matcher.
   }
 
   /// Rumbo de referencia para orientar la calle.
@@ -828,7 +961,7 @@ class HeadingProvider {
   double? _referenciaParaCalle() {
     final velocidad = _velocidadMps;
     final gps = _ultimoRumboGps ?? _rumboPorVentana();
-    if (velocidad == null || velocidad >= velocidadCorreccionGpsMps) {
+    if (velocidad == null || velocidad >= velocidadMandaGpsMps) {
       if (gps != null) return gps;
     }
     final imu = _rumboImu;
@@ -837,19 +970,20 @@ class HeadingProvider {
     return _ultimoValido;
   }
 
-  /// Resuelve la cascada y devuelve el rumbo a aplicar.
+  /// Resuelve el rumbo a aplicar segun el reparto estricto por velocidad.
   ///
   /// [ahoraMs] debe estar en el mismo reloj que [MuestraGiro.ahoraMs] (pared por
   /// defecto). Si no se pasa, se usa [reloj]. Se compara en valor absoluto a
   /// proposito: un reloj equivocado (p. ej. el monotono del servicio) invalida
   /// la IMU y cae al respaldo, en vez de dejarla "fresca" para siempre.
   ///
-  /// Prioridad:
-  ///  1. Giro real o curva: IMU integrada (aunque el GPS diga otra cosa).
-  ///  2. Menos de 3 m/s: IMU si esta fresca; si no, calle anclada.
-  ///  3. Recta y mas de 3 m/s: curso GPS. La IMU solo entra si el GPS acaba de
-  ///     girar y todavia no ha entregado un curso nuevo (discrepancia >15°).
-  ///  4. Sin curso GPS: calle, ruta OSRM, IMU y, por ultimo, rumbo retenido.
+  /// Reglas:
+  ///  1. Con velocidad >= 2,5 m/s manda el curso GPS suavizado con EMA. La IMU
+  ///     no orienta el mapa en movimiento: solo se re-siembra con el GPS.
+  ///  2. Por debajo de 2,0 m/s (histeresis) manda la IMU si esta fresca. Si no
+  ///     hay muestra reciente del giroscopio, cae a calle y ruta.
+  ///  3. Sin curso GPS en movimiento: calle anclada, ruta OSRM, IMU y, por
+  ///     ultimo, el rumbo retenido.
   LecturaRumbo leer({int? ahoraMs}) {
     final ahora = ahoraMs ?? reloj();
 
@@ -859,14 +993,16 @@ class HeadingProvider {
         ultimoGiro != null &&
         (ahora - ultimoGiro).abs() <= _maxEdadGiroMs;
 
-    // Ultimo rumbo GPS valido o, si no lo hay, la ventana adaptativa de
-    // posiciones. En ambos casos es course-over-ground, nunca IMU.
-    final gps = _ultimoRumboGps ?? _rumboPorVentana();
+    // Curso GPS: primero el EMA (el que se aplica), luego el ultimo curso crudo
+    // y, si no hay, la ventana adaptativa de posiciones. Los tres son
+    // course-over-ground, nunca IMU.
+    final gps = _rumboGpsEma ?? _ultimoRumboGps ?? _rumboPorVentana();
 
     final calle = _rumboCalle;
     final distancia = _distanciaAnclaje;
     final calleValida = calle != null &&
-        (distancia == null || distancia <= distanciaAnclajeMaximaMetros);
+        (distancia == null || distancia <= distanciaAnclajeMaximaMetros) &&
+        _calleUsable(ahora, calle);
     // La calle se descarta si contradice de golpe al rumbo que ya se aplica:
     // calle vieja despues de una esquina o geometria OSM invertida.
     final referencia = _ultimoValido;
@@ -878,54 +1014,20 @@ class HeadingProvider {
             desacuerdoCalle <= maxDesacuerdoCalleGrados);
 
     final ruta = _rumboRuta;
-    final velocidad = _velocidadMps;
-    final lento = velocidad != null &&
-        velocidad < velocidadCorreccionGpsMps;
-    final rapido = velocidad != null &&
-        velocidad >= velocidadCorreccionGpsMps;
 
-    final yaw = _yawRateEma?.abs() ?? 0.0;
-    final desacuerdoImuGps = (imuFresca && gps != null)
-        ? deltaCorto(imu, gps).abs()
-        : null;
-    final finGiro = _finGiroMs;
-    final recienGiro = finGiro != null &&
-        ahora >= finGiro &&
-        ahora - finGiro < _msPostGiroSinCorreccion;
-    // La IMU sustituye al GPS cuando el coche esta doblando de verdad o cuando
-    // acaba de doblar y el curso GPS aun no se ha actualizado. En recta el GPS
-    // manda y la IMU solo se va corrigiendo hacia el: una discrepancia sin giro
-    // reciente significa que la IMU derivo, no que el GPS vaya retrasado.
-    final usaImu = imuFresca &&
-        (lento ||
-            _enGiro ||
-            yaw > _giroUsoImuGradosPorSegundo ||
-            (recienGiro &&
-                desacuerdoImuGps != null &&
-                desacuerdoImuGps > _desacuerdoUsoImuGrados));
-
-    if (usaImu) {
-      return _publicar(imu, FuenteRumbo.imu, ahora);
-    }
-
-    if (rapido) {
+    // Movimiento: manda el GPS. Parado: manda la IMU. El modo lo fija el fix
+    // con histeresis 2,5/2,0; aqui solo se respeta.
+    if (_gpsManda) {
       if (gps != null) return _publicar(gps, FuenteRumbo.gps, ahora);
       if (calleConsistente) return _publicar(calle, FuenteRumbo.calle, ahora);
       if (ruta != null) return _publicar(ruta, FuenteRumbo.ruta, ahora);
-    } else if (velocidad == null) {
-      // Sin velocidad conocida no se asume 0: si hay curso GPS se usa; si no,
-      // la calle y la ruta siguen siendo referencias validas.
-      if (gps != null) return _publicar(gps, FuenteRumbo.gps, ahora);
-      if (calleConsistente) return _publicar(calle, FuenteRumbo.calle, ahora);
-      if (ruta != null) return _publicar(ruta, FuenteRumbo.ruta, ahora);
+      if (imuFresca) return _publicar(imu, FuenteRumbo.imu, ahora);
     } else {
-      // Lento y sin IMU fresca: la calle anclada es la referencia mas estable.
+      if (imuFresca) return _publicar(imu, FuenteRumbo.imu, ahora);
       if (calleConsistente) return _publicar(calle, FuenteRumbo.calle, ahora);
-      if (gps != null) return _publicar(gps, FuenteRumbo.gps, ahora);
       if (ruta != null) return _publicar(ruta, FuenteRumbo.ruta, ahora);
+      if (gps != null) return _publicar(gps, FuenteRumbo.gps, ahora);
     }
-
-    if (imuFresca) return _publicar(imu, FuenteRumbo.imu, ahora);
 
     final ultimo = _ultimoValido;
     return LecturaRumbo(ultimo, FuenteRumbo.retenido, enGiro: _enGiro);
@@ -955,7 +1057,12 @@ class HeadingProvider {
     _enGiro = false;
     _giroAltoDesdeMs = null;
     _giroBajoDesdeMs = null;
-    _finGiroMs = null;
+    _giroReal.clear();
+    _yawReciente.clear();
+    _ultimoGiroRealMs = null;
+    _bloqueoCalleHastaMs = null;
+    _calleDescartada = null;
+    _ultimaCalleConocida = null;
     _puntos.clear();
     _velocidadMps = null;
     _velocidadDelFixConocida = false;

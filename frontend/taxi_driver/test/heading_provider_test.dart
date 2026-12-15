@@ -157,37 +157,162 @@ void main() {
       expect(lectura.rumbo, closeTo(90, 1));
     });
 
-    test('la calle endereza la deriva sin dar un salto', () {
+    test('sin curso GPS la calle no siembra la IMU; el giro queda como delta', () {
+      final p = HeadingProvider();
+      // Coche lento y sin curso GPS. La calle ya NO siembra la IMU: es una
+      // referencia absoluta y usarla de semilla confirmaba la calle equivocada.
+      _fix(p, posicion: _norte(0), velocidadMps: 0.3, ahoraMs: 0);
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      expect(p.rumboImu, isNull);
+
+      // Antes del giro la calle sigue siendo el respaldo valido.
+      final antes = p.leer(ahoraMs: 500);
+      expect(antes.fuente, FuenteRumbo.calle);
+      expect(antes.rumbo, closeTo(45, 0.01));
+
+      // 30 grados por segundo durante 1 s, muestreado a 50 Hz.
+      for (var i = 0; i <= 50; i++) {
+        p.informarGiro(MuestraGiro(30, 1000 + i * 20));
+      }
+
+      // El giro se publica como cambio RELATIVO, no como yaw absoluto.
+      expect(p.deltaYawReciente, closeTo(30, 5));
+      expect(p.rumboImu, isNull);
+
+      // Tras el giro la calle vieja queda bloqueada y, sin curso GPS que de un
+      // angulo base, no hay yaw absoluto: se conserva el ultimo rumbo bueno. El
+      // matcher recibe el giro por `deltaYawReciente`.
+      final tras = p.leer(ahoraMs: 2000);
+      expect(tras.fuente, FuenteRumbo.retenido);
+      expect(tras.rumbo, closeTo(45, 0.01));
+    });
+
+    test('la calle no re-siembra una IMU ya sembrada', () {
+      final p = HeadingProvider();
+      _fix(p, posicion: _norte(0), velocidadMps: 0.3, ahoraMs: 0);
+      p.sembrar(45);
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      for (var i = 0; i <= 50; i++) {
+        p.informarGiro(MuestraGiro(30, 1000 + i * 20));
+      }
+      expect(p.rumboImu, closeTo(75, 3));
+
+      // La calle sigue llegando con el rumbo viejo: no puede devolver la IMU a
+      // 45 de golpe. Solo la corrige poco a poco cuando no hay giro.
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      final lectura = p.leer(ahoraMs: 2000);
+      expect(lectura.fuente, FuenteRumbo.imu);
+      expect(lectura.rumbo, closeTo(75, 3));
+    });
+
+    test('un giro real lento descarta la calle vieja', () {
+      final p = HeadingProvider();
+      _fix(p, posicion: _norte(0), velocidadMps: 0.3, ahoraMs: 0);
+      p.sembrar(45);
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      expect(p.rumboImu, closeTo(45, 0.01));
+
+      // Esquina lenta a 5 grados por segundo: no llega al umbral de 15 °/s del
+      // estado "en giro", pero son 30 grados reales de cambio de calle.
+      for (var i = 0; i <= 300; i++) {
+        p.informarGiro(MuestraGiro(5, 1000 + i * 20));
+      }
+      expect(p.enGiro, isFalse);
+      expect(p.rumboImu, closeTo(75, 3));
+
+      // El anclaje sigue devolviendo la calle anterior. La calle quedo
+      // descartada: no puede devolver el rumbo a 45 ni siquiera cuando expira
+      // el bloqueo de 4 s.
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      for (var i = 0; i <= 250; i++) {
+        p.informarGiro(MuestraGiro(0, 7100 + i * 20));
+      }
+      final lectura = p.leer(ahoraMs: 12100);
+      expect(lectura.fuente, FuenteRumbo.imu);
+      expect(lectura.rumbo, closeTo(75, 3));
+    });
+
+    test('la calle vieja no revierte aunque el bloqueo ya haya expirado', () {
+      final p = HeadingProvider();
+      _fix(p, posicion: _norte(0), velocidadMps: 0.3, ahoraMs: 0);
+      p.sembrar(45);
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+
+      // Giro rapido de 60 grados: entra en "en giro" y en el acumulador.
+      for (var i = 0; i <= 50; i++) {
+        p.informarGiro(MuestraGiro(60, 1000 + i * 20));
+      }
+      // Calma suficiente para salir del estado de giro.
+      for (var i = 0; i <= 40; i++) {
+        p.informarGiro(MuestraGiro(0, 2050 + i * 20));
+      }
+      final trasGiro = p.rumboImu!;
+      // 60 grados mas la cola de la EMA al soltar el giroscopio.
+      expect(trasGiro, greaterThan(103));
+      expect(trasGiro, lessThan(112));
+
+      // Diez segundos despues la calle sigue siendo la de antes del giro.
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      for (var i = 0; i <= 150; i++) {
+        p.informarGiro(MuestraGiro(0, 10000 + i * 20));
+      }
+      final lectura = p.leer(ahoraMs: 13000);
+      expect(lectura.fuente, FuenteRumbo.imu);
+      expect(lectura.rumbo, closeTo(trasGiro, 1));
+    });
+
+    test('tras el giro un anclaje con otro rumbo vuelve a orientar', () {
+      final p = HeadingProvider();
+      _fix(p, posicion: _norte(0), velocidadMps: 0.3, ahoraMs: 0);
+      p.actualizarGeometria(rumboCalle: 45, distanciaAnclajeMetros: 6);
+      for (var i = 0; i <= 50; i++) {
+        p.informarGiro(MuestraGiro(60, 1000 + i * 20));
+      }
+
+      // Pasado el bloqueo llega la calle nueva, que apunta como el giro. Ahora
+      // si puede usarse. Sin IMU fresca la calle es la unica fuente.
+      p.actualizarGeometria(rumboCalle: 105, distanciaAnclajeMetros: 6);
+      final lectura = p.leer(ahoraMs: 12000);
+      expect(lectura.fuente, FuenteRumbo.calle);
+      expect(lectura.rumbo, closeTo(105, 0.01));
+    });
+
+    test('la calle ya no corrige la IMU: a baja velocidad integra sola', () {
       final p = HeadingProvider();
       _fix(p, posicion: _norte(0), velocidadMps: 1, rumboGps: 90, ahoraMs: 0);
       p.informarGiro(const MuestraGiro(0, 1000));
       p.informarGiro(const MuestraGiro(0, 1020));
+      expect(p.rumboImu, closeTo(90, 0.01));
 
-      // La calle apunta 20 grados a la derecha: se aplica como correccion de
-      // 4 grados por segundo, no como un salto a 110.
+      // La calle apunta 20 grados a la derecha. El plan maestro elimino la
+      // correccion complementaria: a baja velocidad la IMU integra libre y la
+      // calle NO la arrastra.
       p.actualizarGeometria(rumboCalle: 110, distanciaAnclajeMetros: 8);
       for (var i = 1; i <= 50; i++) {
         p.informarGiro(MuestraGiro(0, 1020 + i * 20));
       }
 
-      expect(p.rumboImu, greaterThan(91));
-      expect(p.rumboImu, lessThan(96));
+      expect(p.rumboImu, closeTo(90, 0.5));
+      final lectura = p.leer(ahoraMs: 2020);
+      expect(lectura.fuente, FuenteRumbo.imu);
+      expect(lectura.rumbo, closeTo(90, 0.5));
     });
 
-    test('durante el giro la calle no frena la IMU', () {
+    test('en marcha manda el GPS aunque la IMU integre el giro', () {
       final p = HeadingProvider();
       _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 90, ahoraMs: 0);
 
       // Giro sostenido de 60 grados por segundo durante 1 s: la IMU pasa de 90
-      // a 150. La calle (aun en 90) no puede tirar de ella hasta terminar.
+      // a 150. Pero a 10 m/s manda el curso GPS, no la IMU.
       for (var i = 0; i <= 50; i++) {
         p.informarGiro(MuestraGiro(60, 1000 + i * 20));
       }
       p.actualizarGeometria(rumboCalle: 90, distanciaAnclajeMetros: 8);
 
+      expect(p.rumboImu, closeTo(150, 3));
       final lectura = p.leer(ahoraMs: 2000);
-      expect(lectura.fuente, FuenteRumbo.imu);
-      expect(lectura.rumbo, closeTo(150, 3));
+      expect(lectura.fuente, FuenteRumbo.gps);
+      expect(lectura.rumbo, closeTo(90, 1));
     });
 
     test('forzar cambia la fuente en el acto', () {
@@ -203,8 +328,11 @@ void main() {
   group('IMU + GPS', () {
     test('integra el giroscopio a alta frecuencia', () {
       final p = HeadingProvider();
-      _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 0, ahoraMs: 0);
+      // Por debajo de 2,0 m/s manda la IMU: es el caso del puente a baja
+      // velocidad. El giroscopio se muestrea a 50 Hz.
+      _fix(p, posicion: _norte(0), velocidadMps: 1, rumboGps: 0, ahoraMs: 0);
       expect(p.rumboImu, closeTo(0, 0.01));
+      expect(p.gpsManda, isFalse);
 
       // 90 grados por segundo durante 1 s, muestreado a 50 Hz.
       for (var i = 0; i <= 50; i++) {
@@ -217,70 +345,32 @@ void main() {
       expect(lectura.rumbo, closeTo(90, 2));
     });
 
-    test('el GPS solo corrige la deriva con peso bajo y por encima de 3 m/s', () {
+    test('el reparto por velocidad y su histeresis no parpadean', () {
       final p = HeadingProvider();
-      var t = 0;
-      _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 0, ahoraMs: t);
+      _fix(p, posicion: _norte(0), velocidadMps: 2.6, rumboGps: 90, ahoraMs: 0);
+      expect(p.gpsManda, isTrue);
 
-      // 30 grados integrados con el giroscopio.
-      for (var i = 0; i <= 50; i++) {
-        t = 1000 + i * 20;
-        p.informarGiro(MuestraGiro(30, t));
-      }
+      // 2,1 m/s esta por encima de la salida (2,0): el GPS sigue mandando.
+      _fix(p, posicion: _norte(2), velocidadMps: 2.1, rumboGps: 90, ahoraMs: 1000);
+      expect(p.gpsManda, isTrue);
 
-      // La EMA tarda unas muestras en apagar el giro: se deja asentar para
-      // medir solo la correccion del GPS.
-      for (var i = 0; i < 30; i++) {
-        t += 20;
-        p.informarGiro(MuestraGiro(0, t));
-      }
-      final deriva = p.rumboImu!;
-
-      // A 2 m/s el GPS no corrige: se conserva el giro integrado.
-      t += 100;
-      _fix(
-        p,
-        posicion: _norte(10),
-        velocidadMps: 2,
-        rumboGps: 0,
-        ahoraMs: t,
-      );
-      for (var i = 1; i <= 50; i++) {
-        t += 20;
-        p.informarGiro(MuestraGiro(0, t));
-      }
-      expect(p.rumboImu, closeTo(deriva, 0.2));
-
-      // A 10 m/s endereza la deriva, pero como mucho 8 grados por segundo: en
-      // un segundo se acerca unos 8 grados, no salta al rumbo del GPS.
-      t += 100;
-      _fix(
-        p,
-        posicion: _norte(20),
-        velocidadMps: 10,
-        rumboGps: 0,
-        ahoraMs: t,
-      );
-      for (var i = 1; i <= 50; i++) {
-        t += 20;
-        p.informarGiro(MuestraGiro(0, t));
-      }
-      expect(p.rumboImu, lessThan(deriva - 5));
-      expect(p.rumboImu, greaterThan(deriva - 10));
+      // 1,9 m/s ya suelta el GPS: manda la IMU.
+      _fix(p, posicion: _norte(4), velocidadMps: 1.9, rumboGps: 90, ahoraMs: 2000);
+      expect(p.gpsManda, isFalse);
     });
 
-    test('un error pequeno se corrige suave (filtro complementario)', () {
+    test('la EMA del curso GPS salta en giros grandes y suaviza los pequenos', () {
       final p = HeadingProvider();
       _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 0, ahoraMs: 0);
+      expect(p.rumboGpsEma, closeTo(0, 0.01));
 
-      // 20 grados de error: la correccion va topada a 8 grados por segundo, no
-      // es un salto instantaneo al rumbo del GPS.
-      _fix(p, posicion: _norte(10), velocidadMps: 10, rumboGps: 20, ahoraMs: 1000);
-      for (var i = 1; i <= 50; i++) {
-        p.informarGiro(MuestraGiro(0, 1000 + i * 20));
-      }
-      expect(p.rumboImu, closeTo(7.4, 0.8));
-      expect(p.rumboImu, lessThan(9));
+      // +10 grados: EMA normal (alfa 0,4) => 4.
+      _fix(p, posicion: _norte(10), velocidadMps: 10, rumboGps: 10, ahoraMs: 1000);
+      expect(p.rumboGpsEma, closeTo(4, 0.5));
+
+      // +86 grados: supera el umbral de 45 y salta directo al curso nuevo.
+      _fix(p, posicion: _norte(20), velocidadMps: 10, rumboGps: 90, ahoraMs: 2000);
+      expect(p.rumboGpsEma, closeTo(90, 0.5));
     });
 
     test('aprende el sesgo del giroscopio con el coche parado', () {
@@ -305,7 +395,9 @@ void main() {
 
     test('una muestra vieja del giroscopio no orienta el mapa', () {
       final p = HeadingProvider();
-      _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 0, ahoraMs: 0);
+      // Baja velocidad: la IMU es la que gobierna, que es donde importa que una
+      // muestra vieja no se siga usando como fresca.
+      _fix(p, posicion: _norte(0), velocidadMps: 1, rumboGps: 0, ahoraMs: 0);
       p.informarGiro(const MuestraGiro(90, 1000));
       p.informarGiro(const MuestraGiro(90, 1020));
       expect(p.leer(ahoraMs: 1040).fuente, FuenteRumbo.imu);
@@ -731,7 +823,8 @@ void main() {
       addTearDown(control.close);
 
       p.conectarGiroscopio(control.stream);
-      _fix(p, posicion: _norte(0), velocidadMps: 10, rumboGps: 0, ahoraMs: 0);
+      // Por debajo de 2,0 m/s manda la IMU: es el puente que esta prueba mide.
+      _fix(p, posicion: _norte(0), velocidadMps: 1, rumboGps: 0, ahoraMs: 0);
 
       for (var i = 0; i <= 50; i++) {
         control.add(MuestraGiro(90, 1000 + i * 20));

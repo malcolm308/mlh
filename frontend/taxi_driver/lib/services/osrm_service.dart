@@ -10,10 +10,20 @@ class OsrmRoute {
   final double distanceMeters;
   final double durationSeconds;
 
+  /// Pasos de OSRM (`steps=true`): nombre de calle, maniobra, distancia,
+  /// geometría y nodos. Son ADITIVOS: si el backend viejo no los manda, la
+  /// lista queda vacía y nada más cambia.
+  final List<Map<String, dynamic>> steps;
+
+  /// Nodos OSM de unión de la ruta completa, alineados con los steps.
+  final List<int> nodes;
+
   OsrmRoute({
     required this.points,
     required this.distanceMeters,
     required this.durationSeconds,
+    this.steps = const [],
+    this.nodes = const [],
   });
 
   double get distanceKm => distanceMeters / 1000;
@@ -99,6 +109,8 @@ class OsrmService {
             ((json['distance_meters'] ?? json['distance']) as num).toDouble(),
         durationSeconds:
             ((json['duration_seconds'] ?? json['duration']) as num).toDouble(),
+        steps: _pasos(json['steps']),
+        nodes: _nodos(json['nodes']),
       );
       _ultima = _RutaCache(
         origen: from,
@@ -150,6 +162,24 @@ class OsrmService {
   /// Olvida la ruta guardada. Se llama al empezar un viaje nuevo, para no
   /// pintar el trayecto del viaje anterior.
   static void olvidarCache() => _ultima = null;
+
+  static List<Map<String, dynamic>> _pasos(dynamic crudo) {
+    if (crudo is! List) return const [];
+    final salida = <Map<String, dynamic>>[];
+    for (final p in crudo) {
+      if (p is Map) salida.add(Map<String, dynamic>.from(p));
+    }
+    return List<Map<String, dynamic>>.unmodifiable(salida);
+  }
+
+  static List<int> _nodos(dynamic crudo) {
+    if (crudo is! List) return const [];
+    final salida = <int>[];
+    for (final n in crudo) {
+      if (n is num) salida.add(n.toInt());
+    }
+    return List<int>.unmodifiable(salida);
+  }
 }
 
 /// Una ruta guardada con los extremos y el momento en que se calculo.

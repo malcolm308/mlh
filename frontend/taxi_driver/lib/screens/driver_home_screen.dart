@@ -4720,142 +4720,207 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// Tarjeta de la FASE DE RECOGIDA: `accepted` (confirmar) o
   /// `driver_on_the_way` (ya va a buscar al cliente).
   ///
-  /// Muestra los datos del pasajero (nombre, recogida, tipo de vehiculo),
-  /// botones de contacto rapido (Llamar con `tel:`, WhatsApp con el servicio
-  /// ya existente) y el deslizable del paso:
+  /// Se monta en el mismo [CollapsibleTripPanel] que el resto de paneles del
+  /// viaje: arrastrando el asa queda el resumen (paso pendiente + cliente) y
+  /// el mapa se ve casi entero; desplegada aparece la ficha completa con
+  /// Llamar/WhatsApp, el deslizable del paso y el cancelar:
   ///  * `accepted` -> "Confirmar viaje" -> `driver_on_the_way`.
   ///  * `driver_on_the_way` -> "Llegué al punto de recogida" -> `driver_arrived`.
+  ///
+  /// El `tripId` lleva el sufijo `:recogida` para que este panel no herede el
+  /// estado guardado del panel de viaje en curso al cambiar de fase.
   Widget _buildRecogidaCard(TripOffer trip) {
+    return Positioned.fill(
+      child: CollapsibleTripPanel(
+        tripId: '${trip.tripId}:recogida',
+        collapsed: _buildRecogidaResumen(trip),
+        expanded: _buildRecogidaDetalle(trip),
+      ),
+    );
+  }
+
+  /// Resumen compacto del panel COLAPSADO de la fase de recogida.
+  ///
+  /// Muestra el paso que toca y, debajo, el cliente con la direccion de
+  /// recogida: es lo unico que el chofer necesita de un vistazo.
+  Widget _buildRecogidaResumen(TripOffer trip) {
+    const muted = Color(0xFF6B7280);
+    final confirmando = trip.status == 'accepted';
+    final nombre = trip.clientName?.trim();
+    final recogida = trip.requestAddress?.trim() ?? '';
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 42,
+          height: 42,
+          decoration: const BoxDecoration(
+            color: AppColors.acentoSuave,
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(
+            Icons.person_rounded,
+            color: AppColors.tinta,
+            size: 22,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                confirmando
+                    ? 'Confirmar viaje'
+                    : 'Llegué al punto de recogida',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppColors.tinta,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '${(nombre == null || nombre.isEmpty) ? "Cliente" : nombre}'
+                ' · ${recogida.isEmpty ? "dirección en el mapa" : recogida}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: muted, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Ficha completa del panel DESPLEGADO de la fase de recogida.
+  ///
+  /// Sin `_PanelCard`: el asa, el material y el fondo los pone
+  /// `CollapsibleTripPanel`.
+  Widget _buildRecogidaDetalle(TripOffer trip) {
     const muted = Color(0xFF6B7280);
     final confirmando = trip.status == 'accepted';
     final nombre = trip.clientName?.trim();
     final telefono = trip.clientPhone?.trim() ?? '';
     // La direccion de recogida la trae el backend (`request_address`).
     final recogida = trip.requestAddress?.trim() ?? '';
-    return Positioned(
-      left: 8,
-      right: 8,
-      bottom: 8,
-      child: _PanelCard(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                confirmando ? 'Confirma el viaje' : 'Vas a buscar al cliente',
+                style: const TextStyle(
+                  color: AppColors.tinta,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+            // Llamar: si no hay numero, el toque avisa igual.
+            _accionCliente(
+              icon: Icons.call_rounded,
+              tooltip: 'Llamar al cliente',
+              onTap: () => _llamarCliente(telefono),
+            ),
+            const SizedBox(width: 8),
+            _accionCliente(
+              icon: Icons.chat_rounded,
+              tooltip: 'WhatsApp al cliente',
+              onTap: _enviarWhatsApp,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    confirmando
-                        ? 'Confirma el viaje'
-                        : 'Vas a buscar al cliente',
+            Container(
+              width: 42,
+              height: 42,
+              decoration: const BoxDecoration(
+                color: AppColors.acentoSuave,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.person_rounded,
+                color: AppColors.tinta,
+                size: 22,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    (nombre == null || nombre.isEmpty) ? 'Cliente' : nombre,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: AppColors.tinta,
-                      fontSize: 18,
+                      fontSize: 16,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
-                ),
-                // Llamar: si no hay numero, el toque avisa igual.
-                _accionCliente(
-                  icon: Icons.call_rounded,
-                  tooltip: 'Llamar al cliente',
-                  onTap: () => _llamarCliente(telefono),
-                ),
-                const SizedBox(width: 8),
-                _accionCliente(
-                  icon: Icons.chat_rounded,
-                  tooltip: 'WhatsApp al cliente',
-                  onTap: _enviarWhatsApp,
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: const BoxDecoration(
-                    color: AppColors.acentoSuave,
-                    shape: BoxShape.circle,
+                  const SizedBox(height: 2),
+                  ScrollableAddress(
+                    'Recogida: ${recogida.isEmpty ? "dirección en el mapa" : recogida}',
+                    style: const TextStyle(color: muted, fontSize: 12),
                   ),
-                  child: const Icon(
-                    Icons.person_rounded,
-                    color: AppColors.tinta,
-                    size: 22,
+                  const SizedBox(height: 2),
+                  Text(
+                    'Solicita: ${_vehicleTypeLabel(trip.vehicleType)}'
+                    '${telefono.isEmpty ? "" : " · $telefono"}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: muted, fontSize: 12),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        (nombre == null || nombre.isEmpty) ? 'Cliente' : nombre,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: AppColors.tinta,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      ScrollableAddress(
-                        'Recogida: ${recogida.isEmpty ? "dirección en el mapa" : recogida}',
-                        style: const TextStyle(color: muted, fontSize: 12),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Solicita: ${_vehicleTypeLabel(trip.vehicleType)}'
-                        '${telefono.isEmpty ? "" : " · $telefono"}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: muted, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            // `accepted` confirma el viaje y arranca la marcha; el siguiente
-            // desliz marca la llegada real al punto de recogida.
-            SlideToConfirm(
-              label: confirmando
-                  ? 'Confirmar viaje'
-                  : 'Llegué al punto de recogida',
-              icon: confirmando
-                  ? Icons.check_circle_outline_rounded
-                  : Icons.location_on_rounded,
-              color: AppColors.acento,
-              foregroundColor: AppColors.tinta,
-              loading: _loading,
-              onConfirmed: _advanceTrip,
-            ),
-            const SizedBox(height: 6),
-            // Cancelar en `accepted`/`driver_on_the_way` NO consume las 3 del
-            // dia: aun no llego al punto (quien falto fue el cliente). Es un
-            // TextButton rojo, no otro deslizable, para que no se confunda
-            // con el de arriba.
-            TextButton.icon(
-              onPressed: _loading ? null : () => _cancelarRecogida(trip),
-              style: TextButton.styleFrom(
-                foregroundColor: Colors.red,
-                minimumSize: const Size.fromHeight(36),
-              ),
-              icon: const Icon(Icons.cancel_outlined, size: 16),
-              label: Text(
-                confirmando
-                    ? 'Cancelar viaje'
-                    : 'Cancelar viaje (cliente no aparece)',
-                style: const TextStyle(fontSize: 12),
+                ],
               ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 12),
+        // `accepted` confirma el viaje y arranca la marcha; el siguiente
+        // desliz marca la llegada real al punto de recogida.
+        SlideToConfirm(
+          label: confirmando ? 'Confirmar viaje' : 'Llegué al punto de recogida',
+          icon: confirmando
+              ? Icons.check_circle_outline_rounded
+              : Icons.location_on_rounded,
+          color: AppColors.acento,
+          foregroundColor: AppColors.tinta,
+          loading: _loading,
+          onConfirmed: _advanceTrip,
+        ),
+        const SizedBox(height: 6),
+        // Cancelar en `accepted`/`driver_on_the_way` NO consume las 3 del
+        // dia: aun no llego al punto (quien falto fue el cliente). Es un
+        // TextButton rojo, no otro deslizable, para que no se confunda
+        // con el de arriba.
+        TextButton.icon(
+          onPressed: _loading ? null : () => _cancelarRecogida(trip),
+          style: TextButton.styleFrom(
+            foregroundColor: Colors.red,
+            minimumSize: const Size.fromHeight(36),
+          ),
+          icon: const Icon(Icons.cancel_outlined, size: 16),
+          label: Text(
+            confirmando
+                ? 'Cancelar viaje'
+                : 'Cancelar viaje (cliente no aparece)',
+            style: const TextStyle(fontSize: 12),
+          ),
+        ),
+      ],
     );
   }
 
@@ -5818,15 +5883,12 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       );
       return;
     }
-    // Mismo formato que el cliente: enlace de 64 bits como principal y el de
-    // 32 bits para telefonos antiguos que rechazan el APK de 64 bits. Se
+    // El APK del chofer es universal (32 + 64 bits en un solo archivo): se
+    // comparte un unico enlace, sin mencionar variantes de arquitectura. Se
     // reparte la app del CHOFER, no la del pasajero.
     final mensaje =
-        '¡Descarga RapiTaxi aquí! 👉 '
-        '${ApiConfig.driverDownloadUrl}. '
-        "Si tu teléfono es un modelo antiguo (como Samsung A02) y te da error "
-        "de 'paquete no válido', usa este otro enlace: "
-        '${ApiConfig.driverDownloadUrl32}.\n\n'
+        '¡Descarga RapiTaxi Chofer aquí! 👉 '
+        '${ApiConfig.driverDownloadUrl}.\n\n'
         '¡Únete al equipo de RapiTaxi! Usa mi código $codigo al registrarte y '
         'empieza a ganar. Yo recibiré un bono cuando hagas tu primer viaje.';
     // ignore: deprecated_member_use

@@ -4,9 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
 import 'package:taxi_driver/services/filtro_gps.dart';
 
-/// El filtro predictivo sustituyo a la media movil de cuatro puntos. Estas
-/// pruebas fijan las dos cosas que se rompian: el retraso al girar/acelerar y
-/// la entrada de fixes con precision inservible o saltos imposibles.
+/// El filtro es un Kalman 1D por eje con modelo de posicion constante: la
+/// posicion se mueve UNICAMENTE con el GPS, sin prediccion por velocidad, y los
+/// fixes con precision inservible o saltos imposibles se descartan sin
+/// recuperacion. Estas pruebas fijan ese contrato.
 void main() {
   final t0 = DateTime(2026, 11, 23, 10, 0, 0);
 
@@ -50,6 +51,8 @@ void main() {
       );
 
       expect(r, a);
+      expect(f.ultimoDiagnostico?.descartado, isTrue);
+      expect(f.ultimoDiagnostico?.motivo, 'salto');
     });
 
     test('un fix con precision pesima no mueve el marcador', () {
@@ -66,11 +69,15 @@ void main() {
       );
 
       expect(r, a);
-      // La precision mala no se memoriza: el siguiente fix bueno vuelve a mover.
-      expect(f.precisionMetros, 5);
+      // La precision REAL del fix rechazado se propaga (no se hereda la buena
+      // de hace un segundo) y el filtro queda marcado como no confiable: el
+      // matcher necesita ver que el GPS viene mal.
+      expect(f.precisionMetros, 200);
+      expect(f.confiable, isFalse);
+      expect(f.sigmaMetros, greaterThanOrEqualTo(200));
     });
 
-    test('varios fixes con precision pesima no congelan el marcador', () {
+    test('el descarte por precision es estricto: no se recupera solo', () {
       final f = FiltroGps();
       const a = LatLng(23.1400, -82.3600);
       f.filtrar(a, ahora: t0, accuracyMetros: 5, velocidadKmh: 30);
@@ -85,9 +92,10 @@ void main() {
         );
       }
 
-      // Los dos primeros se descartan, pero el tercero ya hace avanzar el
-      // marcador: un canyon GPS de cuatro segundos no deja el coche clavado.
-      expect(dist(a, ultimo!), greaterThan(8.0));
+      // Todos los fixes con `accuracy > 20 m` se descartan. El marcador NO
+      // avanza con basura: se queda en la ultima posicion buena.
+      expect(ultimo, a);
+      expect(f.ultimoDiagnostico?.motivo, 'precision');
     });
 
     test('un salto descartado no bloquea los fixes siguientes', () {
@@ -103,8 +111,8 @@ void main() {
       );
       expect(salto, a);
 
-      // Antes el ancla seguia en `a`: este fix parecia otro salto de 500 m y
-      // se descartaba una y otra vez. Ahora el ancla ya se movio al fix malo.
+      // Un fix descartado NO mueve el ancla temporal: el siguiente fix bueno se
+      // mide contra la ultima posicion valida, no contra el salto.
       f.filtrar(
         este(a, 8),
         ahora: t0.add(const Duration(seconds: 2)),
@@ -121,29 +129,33 @@ void main() {
       expect(dist(a, r), greaterThan(5.0));
     });
 
-    test('en marcha sigue al fix nuevo sin el retraso de la media movil', () {
+    test('en marcha sigue al GPS con un retraso acotado y estable', () {
       final f = FiltroGps();
       var p = const LatLng(23.1400, -82.3600);
       f.filtrar(p, ahora: t0, accuracyMetros: 5, velocidadKmh: 36);
 
-      LatLng? ultimo;
-      for (var i = 1; i <= 6; i++) {
+      var anterior = p;
+      for (var i = 1; i <= 8; i++) {
         p = este(p, 10); // 10 m/s = 36 km/h, un fix por segundo
-        ultimo = f.filtrar(
+        final r = f.filtrar(
           p,
           ahora: t0.add(Duration(seconds: i)),
           accuracyMetros: 5,
           velocidadKmh: 36,
         );
 
-        // El punto dibujado no puede quedarse dos o tres fixes atras.
-        final error = dist(ultimo, p);
-        expect(error, lessThan(8.0), reason: 'fix $i atrasado $error m');
+        // El Kalman de posicion constante va por detras del fix crudo, pero no
+        // se queda congelado ni acumula retraso sin limite: con Q=4 y R=25 el
+        // regimen estable ronda los 20 m a 10 m/s.
+        final atraso = dist(p, r);
+        expect(atraso, lessThan(25.0), reason: 'fix $i atrasado $atraso m');
+        expect(dist(anterior, r), greaterThan(0.0), reason: 'fix $i no avanzo');
+        anterior = r;
       }
       expect(f.velocidadKmh, closeTo(36, 1));
     });
 
-    test('parado suaviza el baile del GPS', () {
+    test('parado suaviza el baile del GPS sin copiar el fix', () {
       final f = FiltroGps();
       const a = LatLng(23.1400, -82.3600);
       f.filtrar(a, ahora: t0, accuracyMetros: 5, velocidadKmh: 0);
@@ -156,17 +168,41 @@ void main() {
         velocidadKmh: 0,
       );
 
-      expect(dist(a, r), lessThan(3.0));
-      expect(dist(b, r), greaterThan(3.0));
+      // Se mueve hacia el fix, pero menos que el salto completo: eso es el
+      // suavizado del Kalman, no una copia del ruido.
+      expect(dist(a, r), greaterThan(0.0));
+      expect(dist(a, r), lessThan(dist(a, b)));
     });
 
-    test('reiniciar olvida la ventana y la velocidad', () {
+    test('el diagnostico publica la ganancia del Kalman', () {
+      final f = FiltroGps();
+      const a = LatLng(23.1400, -82.3600);
+      f.filtrar(a, ahora: t0, accuracyMetros: 5, velocidadKmh: 30);
+      f.filtrar(
+        este(a, 10),
+        ahora: t0.add(const Duration(seconds: 1)),
+        accuracyMetros: 5,
+        velocidadKmh: 30,
+      );
+
+      final d = f.ultimoDiagnostico;
+      expect(d, isNotNull);
+      expect(d!.descartado, isFalse);
+      expect(d.ganancia, greaterThan(0.0));
+      expect(d.ganancia, lessThan(1.0));
+      expect(d.accuracyMetros, 5);
+      expect(d.dtSegundos, closeTo(1.0, 0.001));
+      expect(d.distanciaMetros, closeTo(10.0, 0.5));
+    });
+
+    test('reiniciar olvida la posicion y la velocidad', () {
       final f = FiltroGps();
       const a = LatLng(23.1400, -82.3600);
       f.filtrar(a, ahora: t0, accuracyMetros: 5, velocidadKmh: 36);
       f.reiniciar();
 
       expect(f.velocidadKmh, isNull);
+      expect(f.ultimoDiagnostico, isNull);
       final b = este(a, 100);
       expect(f.filtrar(b, ahora: t0, accuracyMetros: 5), b);
     });

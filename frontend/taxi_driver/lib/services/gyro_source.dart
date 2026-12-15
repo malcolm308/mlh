@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:sensors_plus/sensors_plus.dart';
 
 import 'heading_provider.dart';
+import 'traza_fichero.dart';
 
 /// Puente entre `sensors_plus` y [HeadingProvider].
 ///
@@ -36,6 +37,10 @@ class GiroscopioDispositivo {
     var ay = 0.0;
     var az = 1.0;
     var gravedadLista = false;
+
+    // Ultimo log de la proyeccion, para escribir ~1 linea por segundo y no
+    // inundar la traza a 50 Hz.
+    int? ultimoLogProyeccionMs;
 
     void parar() {
       subAcelerometro?.cancel();
@@ -74,9 +79,32 @@ class GiroscopioDispositivo {
             ay: ay,
             az: az,
           );
-          control.add(
-            MuestraGiro(grados, DateTime.now().millisecondsSinceEpoch),
-          );
+
+          // Traza de la proyeccion sobre gravedad (~1 Hz). Es la prueba de que
+          // el giroscopio se esta descomponiendo en el eje vertical del mundo y
+          // no girando en coordenadas del telefono: se ven el giro crudo, el
+          // vector "arriba" suavizado y el yaw resultante.
+          final ahoraMs = e.timestamp.millisecondsSinceEpoch;
+          final ultimo = ultimoLogProyeccionMs;
+          if (ultimo == null || ahoraMs - ultimo >= 1000) {
+            ultimoLogProyeccionMs = ahoraMs;
+            TrazaFichero.instancia.escribir(
+              '[NAV] giro '
+              'gyro=(${e.x.toStringAsFixed(3)},'
+              '${e.y.toStringAsFixed(3)},'
+              '${e.z.toStringAsFixed(3)}) '
+              'up=(${ax.toStringAsFixed(3)},'
+              '${ay.toStringAsFixed(3)},'
+              '${az.toStringAsFixed(3)}) '
+              'yaw=${grados.toStringAsFixed(2)}',
+            );
+          }
+
+          // `e.timestamp` es el instante en que el sensor MIDIO la muestra, no
+          // el de la llamada. sensors_plus lo entrega en microsegundos de reloj
+          // de pared, asi que la integracion usa el dt real del sensor y no el
+          // retraso variable del canal de eventos.
+          control.add(MuestraGiro(grados, e.timestamp.millisecondsSinceEpoch));
         },
         onError: (_) {},
         cancelOnError: false,

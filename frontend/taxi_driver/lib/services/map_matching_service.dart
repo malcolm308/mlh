@@ -1,6 +1,9 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
+
+import 'trace_matcher.dart';
 
 /// Resultado de encajar una posición GPS sobre la ruta.
 class PuntoRuta {
@@ -16,85 +19,186 @@ class PuntoRuta {
 
   /// Posición que se DIBUJA y que sigue la cámara.
   ///
-  /// * Si [enRuta] es `true`, es el punto proyectado sobre la polilínea: cae
-  ///   siempre en una calle de la ruta, aunque el GPS haya rebotado contra un
-  ///   edificio.
-  /// * Si [enRuta] es `false`, es la posición real filtrada, SIN tocar. Antes se
-  ///   devolvía la proyección incluso a 300 m de la ruta y el marcador se
-  ///   quedaba pegado a la calle vieja hasta el siguiente recálculo.
+  /// Si [enRuta] es `true`, cae sobre la polilínea (ruta o calle); si no, es la
+  /// posición real filtrada, sin inventar una calle.
   final LatLng posicion;
 
-  /// Posición de entrada, ya filtrada y sin encajar.
-  ///
-  /// La usa el detector de desvíos: si le diéramos la ya encajada, la distancia
-  /// perpendicular sería siempre cero y dejaría de pedir recálculos.
+  /// Posición de entrada, ya filtrada y sin encajar. La usa el detector de
+  /// desvíos: si le diéramos la encajada, la distancia perpendicular sería
+  /// siempre cero.
   final LatLng posicionCruda;
 
-  /// Índice del tramo de la ruta usado.
+  /// Índice del tramo de la geometría usada.
   final int tramo;
 
   /// Posición dentro del tramo: 0 en el vértice inicial, 1 en el final.
   final double fraccion;
 
-  /// Distancia perpendicular desde el GPS hasta la ruta, en metros.
+  /// Distancia del GPS a la posición dibujada, en metros.
   final double distanciaMetros;
 
-  /// `true` cuando el GPS estaba dentro de
-  /// [MapMatchingService.distanciaMaximaMetros].
-  ///
-  /// Es informativo: no decide si se dibuja encajado. Eso lo hace [enRuta].
+  /// `true` cuando el GPS estaba dentro del umbral de entrada.
   final bool confiable;
 
-  /// `true` si el vehículo se considera sobre la ruta.
-  ///
-  /// Al desviarse se pone en `false` y [posicion] pasa a ser la posición real
-  /// filtrada. El marcador sigue al coche de inmediato, sin esperar a que el
-  /// backend devuelva una ruta nueva.
+  /// `true` si el vehículo se considera sobre la ruta/calle.
   final bool enRuta;
 }
 
-/// Map-matching de la POSICIÓN del vehículo sobre la ruta que se está siguiendo.
+/// Candidata evaluada al encajar el vehículo, para diagnóstico.
+class CandidataMatch {
+  const CandidataMatch({
+    required this.tramo,
+    required this.distanciaMetros,
+    required this.diferenciaRumboGrados,
+    required this.score,
+    required this.conectada,
+    this.motivo,
+    this.edgeId,
+    this.nombreCalle,
+    this.posterior,
+  });
+
+  /// Índice del tramo de la polilínea (o `0` en modo grafo).
+  final int tramo;
+  final double distanciaMetros;
+  final double? diferenciaRumboGrados;
+
+  /// Puntuación combinada: menor es mejor. En el motor Viterbi es `-emisión`.
+  final double score;
+  final bool conectada;
+  final String? motivo;
+
+  /// Identificador de la arista en el grafo local, si aplica.
+  final int? edgeId;
+
+  /// Nombre OSM de la calle, si el backend lo entregó.
+  final String? nombreCalle;
+
+  /// Probabilidad posterior (0–1) de esta arista tras forward-backward.
+  final double? posterior;
+
+  String get idCalle => nombreCalle ?? 'tramo $tramo';
+
+  @override
+  String toString() {
+    final dif = diferenciaRumboGrados == null
+        ? 'dRumbo=?'
+        : 'dRumbo=${diferenciaRumboGrados!.toStringAsFixed(0)}°';
+    final estado = motivo == null ? 'ok' : 'RECHAZADA: $motivo';
+    final post = posterior == null
+        ? ''
+        : ' p=${posterior!.toStringAsFixed(2)}';
+    return '$idCalle d=${distanciaMetros.toStringAsFixed(1)}m $dif '
+        'score=${score.toStringAsFixed(1)}$post '
+        '${conectada ? 'conectada' : 'NO conectada'} ($estado)';
+  }
+}
+
+/// Diagnóstico completo de un fix del matcher.
 ///
-/// El GPS urbano rebota en los edificios ("canyon effect") y el filtro puede
-/// recortar esquinas: el punto sale de la calle y el vehículo se ve atravesando
-/// manzanas. Este servicio proyecta ese punto sobre la polilínea de la ruta (la
-/// misma geometría que dibuja el mapa) MIENTRAS el coche va por ella.
+/// Es lo que se escribe en `TrazaFichero` como `[MATCH]`: sin esto no se puede
+/// saber por qué una esquina eligió la calle equivocada.
+class DiagnosticoMatch {
+  const DiagnosticoMatch({
+    required this.matcher,
+    required this.versionGeometria,
+    required this.longitudGeometria,
+    required this.avance,
+    required this.dActual,
+    required this.sigmaLat,
+    required this.sigmaLong,
+    required this.rumboGps,
+    required this.rumboImu,
+    required this.deltaYaw,
+    required this.rumboMovimiento,
+    required this.giroImu,
+    required this.precisionMala,
+    required this.candidatas,
+    required this.posterior,
+    required this.congelado,
+    required this.motivo,
+    required this.enRuta,
+    required this.edgeId,
+    required this.nombreCalle,
+  });
+
+  final String matcher;
+  final int versionGeometria;
+  final double longitudGeometria;
+  final double avance;
+  final double dActual;
+  final double sigmaLat;
+  final double sigmaLong;
+  final double? rumboGps;
+  final double? rumboImu;
+  final double? deltaYaw;
+  final double? rumboMovimiento;
+  final bool giroImu;
+  final bool precisionMala;
+  final List<CandidataMatch> candidatas;
+  final double posterior;
+  final bool congelado;
+  final String motivo;
+  final bool enRuta;
+  final int edgeId;
+  final String? nombreCalle;
+
+  /// Línea única para `TrazaFichero`.
+  String get linea {
+    final b = StringBuffer('[MATCH] matcher=$matcher ')
+      ..write('geom=$versionGeometria/${longitudGeometria.toStringAsFixed(0)}m ')
+      ..write('avance=${avance.toStringAsFixed(1)} ')
+      ..write('d=${dActual.toStringAsFixed(1)} ')
+      ..write('sigma=${sigmaLat.toStringAsFixed(1)}/'
+          '${sigmaLong.toStringAsFixed(1)} ')
+      ..write('rumboGps=${rumboGps?.toStringAsFixed(0) ?? '?'} ')
+      ..write('rumboImu=${rumboImu?.toStringAsFixed(0) ?? '?'} ')
+      ..write('dYaw=${deltaYaw?.toStringAsFixed(0) ?? '?'} ')
+      ..write('rumboMov=${rumboMovimiento?.toStringAsFixed(0) ?? '?'} ')
+      ..write('giroImu=${giroImu ? 'si' : 'no'} ')
+      ..write('precisionMala=${precisionMala ? 'si' : 'no'} ')
+      ..write('posterior=${posterior.toStringAsFixed(2)} ')
+      ..write('congelado=${congelado ? 'si' : 'no'} ')
+      ..write('edge=$edgeId calle=${nombreCalle ?? '?'} ')
+      ..write('enRuta=${enRuta ? 'si' : 'no'} motivo=$motivo');
+    for (final c in candidatas.take(5)) {
+      b.write(' | $c');
+    }
+    return b.toString();
+  }
+}
+
+/// Map-matching de la POSICIÓN del vehículo.
 ///
-/// Reglas:
-///  * se compara la ventana local con TODA la polilínea en cada fix. Buscar solo
-///    en local y mirar la ruta completa cuando la distancia local ya era grande
-///    dejaba el coche encajado en la calle abandonada: esa geometría seguía
-///    siendo la más cercana dentro de la ventana;
-///  * cambiar de calle exige dos fixes seguidos, salvo que los tramos sean
-///    adyacentes y el rumbo sea compatible: es un giro real, no una deriva;
-///  * **mientras se confirma un cambio de calle se dibuja la posición real, no
-///    la calle vieja**. Es la corrección clave del "coche sobre los edificios":
-///    la histeresis evita saltos, pero nunca debe proyectar el punto a 40 m del
-///    sitio donde está el vehículo;
-///  * con el coche parado se conserva el tramo anterior;
-///  * **al desviarse se suelta el encaje**: si la distancia supera
-///    [distanciaSalidaRutaMetros] (adaptada a la precisión del GPS), [posicion]
-///    pasa a ser la posición real filtrada y [PuntoRuta.enRuta] queda en
-///    `false`. El marcador nunca se queda clavado en la ruta vieja;
-///  * no se fuerza el vértice de la esquina: el giro se acepta cuando el punto
-///    proyectado cae de verdad en el tramo nuevo.
+/// Tres modos, misma API pública:
+///
+///  * **ruta**: hay polilínea de viaje. El Viterbi decide la arista lógica
+///    sobre los steps/ruta, pero el avance visual se calcula con el fix actual
+///    y una ventana de progreso en metros (`[s−10, s+v·dt·1.5+25]`). El
+///    marcador NUNCA retrocede por una confirmación tardía.
+///  * **grafo**: chofer libre con malla local (`nodos`, `aristas`, `oneway`).
+///    Solo se cambia de arista si la posterior supera 0.8, la traza no es
+///    ambigua y el coche ya salió del cruce. Mientras se confirma, la
+///    geometría de dibujo se alarga con la arista candidata para cruzar el nodo
+///    sin frenarse.
+///  * **calle**: respaldo cuando el backend aún no expone el grafo. Proyecta
+///    sobre la polilínea de una sola calle, igual que antes, pero con avance
+///    monótono y sin heurísticas de "tramo+1".
+///
+/// La IMU entra solo como giro relativo en el diagnostico (`dYaw`/`giroImu`).
+/// El rumbo que decide es el curso GPS o, en su defecto, el rumbo del
+/// movimiento entre fixes: nunca un yaw absoluto de la IMU ni el bearing de la
+/// calle que ya se esta aplicando (eso confirmaba la calle equivocada).
 class MapMatchingService {
+  // ---------------- umbrales de entrada/salida ----------------
+
   /// Distancia máxima para ENTRAR en la ruta, en metros.
-  ///
-  /// Antes era 45 m: con el GPS rebotando en los edificios el coche se dibujaba
-  /// en la calle de la ruta aunque estuviera a 40 m de ella, es decir, dentro de
-  /// una manzana. 20 m son suficientes para absorber el ruido urbano sin
-  /// inventar una calle donde no se está.
   static const double distanciaEntradaRutaMetros = 20.0;
 
   /// Tope de la distancia de entrada cuando el GPS declara mucha imprecisión.
   static const double distanciaEntradaMaximaMetros = 35.0;
 
   /// Distancia a partir de la cual se SALE de la ruta, en metros.
-  ///
-  /// Antes era 65 m (hasta 95 m con poca precisión): el marcador seguía pegado
-  /// a la polilínea vieja medio metro por encima de los tejados. Se mantiene la
-  /// histéresis (salida > entrada), pero en una escala de manzana, no de cuadra.
   static const double distanciaSalidaRutaMetros = 30.0;
 
   /// Tope de la distancia de salida cuando el GPS declara mucha imprecisión.
@@ -103,114 +207,370 @@ class MapMatchingService {
   /// Distancia máxima para considerar el encaje "confiable".
   static const double distanciaMaximaMetros = distanciaEntradaRutaMetros;
 
-  /// Ventaja que debe tener la búsqueda global sobre la local para imponerse.
-  ///
-  /// Evita saltos a una calle paralela por una diferencia de dos metros de ruido.
-  static const double margenBusquedaGlobalMetros = 3.0;
+  /// Diferencia de rumbo (grados) que se tolera en una intersección.
+  static const double rumboMaximoGrados = 60.0;
 
-  /// Tramos que se miran hacia delante en la ventana local.
-  static const int ventanaTramos = 60;
+  /// `sigma` (metros) a partir del cual el fix se considera impreciso.
+  static const double precisionMalaMetros = 25.0;
 
-  /// Tramos que se miran hacia atrás (por si el GPS va retrasado).
-  static const int tramosAtras = 10;
-
-  /// Fixes seguidos que hacen falta para aceptar un cambio de tramo.
-  ///
-  /// Eran 3 (3 s a 1 Hz). Mientras se confirma el cambio se dibuja la posición
-  /// REAL, no la calle vieja, así que dos muestras bastan para no arrastrar el
-  /// coche por la geometría abandonada.
-  static const int fixesParaCambiarTramo = 2;
-
-  /// Tolerancia de rumbo para aceptar un cambio de tramo, en grados.
-  static const double toleranciaRumboGrados = 45.0;
+  /// Velocidad (m/s) mínima para creer el curso GPS.
+  static const double velocidadRumboGpsMetrosPorSegundo = 2.5;
 
   /// Por debajo de 0,8 m/s (2,9 km/h) se considera que el coche esta parado.
-  ///
-  /// Antes eran 1,4 m/s (5 km/h). Un coche que dobla a 4-8 km/h no esta parado:
-  /// tratarlo como tal conservaba el tramo viejo y el marcador se quedaba
-  /// clavado en el vertice mientras el GPS ya estaba en la calle nueva.
   static const double velocidadMinimaMetrosPorSegundo = 0.8;
 
+  // ---------------- ventana y confusión ----------------
+
+  /// Fixes de la ventana deslizante.
+  static const int fixesVentana = 8;
+
+  /// Retardo fijo de la decisión lógica, en fixes (~3 s a 1 Hz).
+  static const int retardoFixes = 3;
+
+  /// Posterior mínima para comprometer un cambio de arista.
+  static const double posteriorConfirmacion = 0.8;
+
+  /// Distancia al cruce que hay que superar antes de confirmar el cambio.
+  static const double salidaCruceMetros = 15.0;
+
+  /// Separación mínima entre nodos para no considerar que dos aristas son el
+  /// mismo cruce (1.5× la separación típica de nodos OSM).
+  static const double separacionNodosMetros = 10.0;
+
+  /// Distancia máxima para componer una cadena de dibujo entre dos aristas.
+  static const double unionMaximaMetros = 30.0;
+
+  /// Radio por debajo del cual no se cambia de arista aunque el fix esté cerca.
+  static const double radioAmbiguoMetros = 8.0;
+
+  // ---------------- estado ----------------
+
   List<LatLng> _ruta = const [];
+  List<double> _acumulado = const [];
+
+  RedTraza? _red;
+  ModoMatching _modo = ModoMatching.ninguno;
+
+  final DecisorTraza _decisor = DecisorTraza();
+
+  int _version = 0;
+
+  double _s = 0.0;
   int _tramo = 0;
   double _fraccion = 0.0;
-  int? _candidato;
-  int _fixesCandidato = 0;
+  bool _sSembrado = false;
+
   LatLng? _ultimoAjuste;
-
-  /// Última posición de entrada. Se usa como referencia al cambiar de ruta:
-  /// tras un recálculo por desvío la ruta nueva empieza cerca del coche, así
-  /// que encajar el último punto conocido evita saltar al origen.
   LatLng? _ultimaEntrada;
+  int? _ultimoFixMs;
 
-  /// `true` si el vehículo está sobre la ruta ahora mismo.
   bool _enRuta = false;
 
-  /// `true` si alguna vez se ha encajado en esta ruta. Distingue el arranque
-  /// (aún no hay historial) de una vuelta a la ruta tras un desvío.
-  bool _algunaVezEnRuta = false;
+  List<CandidataMatch> _ultimoDiagnostico = const [];
+  DiagnosticoMatch? _ultimoDiagnosticoMatch;
+  String _ultimoMotivo = '';
+  int _secuenciaDiagnostico = 0;
 
-  /// `true` si el vehículo se considera sobre la ruta.
-  bool get enRuta => _enRuta;
+  /// Identificador de la ultima publicacion de diagnostico.
+  ///
+  /// Permite al servicio escribir `[MATCH]` exactamente una vez por encaje,
+  /// aunque el mismo fix pase por `_calcularPosicionAnclada` y por
+  /// `_recalcularObjetivo`, o aunque una respuesta de Supabase fuerce otro
+  /// calculo con la misma posicion.
+  int get idUltimoDiagnostico => _secuenciaDiagnostico;
 
-  /// `true` si hay una ruta con al menos dos puntos.
+  AristaTraza? _aristaActual;
+  AristaTraza? _aristaPendiente;
+  bool _congelado = false;
+  int _fixesFueraRuta = 0;
+  int _fixesReenganche = 0;
+
+  List<FixTraza> _ventana = <FixTraza>[];
+  double? _rumboMovimiento;
+  double? _deltaYaw;
+  double? _rumboGps;
+  double? _rumboImu;
+  bool _giroImu = false;
+  double _sigmaLat = 20;
+  double _sigmaLong = 20;
+
+  /// Geometría vigente, de solo lectura.
+  List<LatLng> get geometria => _ruta;
+
+  /// `true` si hay una polilínea con al menos dos puntos.
   bool get tieneRuta => _ruta.length >= 2;
 
-  /// Último punto dibujado que caía sobre la polilínea, si lo hubo.
-  ///
-  /// Se usa para conservar el vehículo en la calle cuando un fix malo parece
-  /// meterlo en un edificio: vale más congelarlo un instante en la vía que
-  /// dibujarlo atravesando la manzana.
+  /// `true` si el vehículo se considera sobre la ruta/calle.
+  bool get enRuta => _enRuta;
+
+  /// Top de candidatas del último fix.
+  List<CandidataMatch> get ultimoDiagnostico => _ultimoDiagnostico;
+
+  /// Diagnóstico completo del último fix.
+  DiagnosticoMatch? get ultimoDiagnosticoMatch => _ultimoDiagnosticoMatch;
+
+  /// Motivo de la última elección o rechazo.
+  String get ultimoMotivo => _ultimoMotivo;
+
+  /// Modo activo.
+  ModoMatching get modo => _modo;
+
+  /// Longitud total de la polilínea, en metros.
+  double get longitudMetros => _acumulado.isEmpty ? 0.0 : _acumulado.last;
+
+  /// Último punto dibujado que caía sobre la polilínea.
   LatLng? get ultimoAjuste => _ultimoAjuste;
 
-  /// Sustituye la ruta de referencia.
-  ///
-  /// La pantalla publica la ruta en cada fix, así que se compara completa: si un
-  /// recálculo cambia el trazado pero conserva origen y destino, la geometría
-  /// nueva DEBE reemplazarse. Antes solo se miraban los extremos y se seguía
-  /// encajando contra la calle vieja.
-  void actualizarRuta(List<LatLng> ruta) {
-    if (ruta.length < 2) {
-      _ruta = const [];
-      _tramo = 0;
-      _fraccion = 0.0;
-      _candidato = null;
-      _fixesCandidato = 0;
-      _ultimoAjuste = null;
-      _ultimaEntrada = null;
-      _enRuta = false;
-      _algunaVezEnRuta = false;
-      return;
-    }
-    if (_mismaRuta(_ruta, ruta)) return;
-
-    // Con una ruta nueva se recoloca el índice usando la última posición real
-    // conocida, no el primer punto de la polilínea: si no, tras un recálculo por
-    // desvío el marcador saltaría al origen de la ruta.
-    final referencia = _ultimaEntrada ?? _ultimoAjuste ?? ruta.first;
-    _ruta = List<LatLng>.unmodifiable(ruta);
-    final (i, t, _) = _mejorTramo(referencia, 0, _ruta.length - 2);
-    _tramo = i;
-    _fraccion = t;
-    _candidato = null;
-    _fixesCandidato = 0;
-    _enRuta = false;
+  /// Avance (metros desde el origen) del punto [tramo] + [fraccion].
+  double avanceDe(int tramo, double fraccion) {
+    if (_ruta.length < 2) return 0.0;
+    final i = tramo.clamp(0, _ruta.length - 2);
+    final t = fraccion.clamp(0.0, 1.0);
+    final base = _acumulado[i];
+    return base + (_acumulado[i + 1] - base) * t;
   }
 
-  /// Encaja [crudo] sobre la ruta vigente.
+  /// Tramo y fracción que corresponden a [s] metros desde el origen.
+  (int, double) tramoEnAvance(double s) {
+    final ultimo = _ruta.length - 2;
+    if (ultimo < 0) return (0, 0.0);
+    final v = s.clamp(0.0, _acumulado.last);
+    var lo = 0;
+    var hi = ultimo;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (_acumulado[mid + 1] < v) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    final base = _acumulado[lo];
+    final largo = _acumulado[lo + 1] - base;
+    final t = largo <= 1e-6 ? 0.0 : ((v - base) / largo).clamp(0.0, 1.0);
+    return (lo, t);
+  }
+
+  /// Punto de la polilínea a [s] metros del origen.
+  LatLng puntoEnAvance(double s) {
+    if (_ruta.length < 2) {
+      return _ruta.isEmpty ? const LatLng(0, 0) : _ruta.first;
+    }
+    final (i, t) = tramoEnAvance(s);
+    return _puntoEnTramo(i, t);
+  }
+
+  /// Rumbo del segmento que contiene [s], en grados (0 = norte).
+  double rumboEnAvance(double s) {
+    if (_ruta.length < 2) return 0.0;
+    final (i, _) = tramoEnAvance(s);
+    return rumboTramo(i);
+  }
+
+  /// Rumbo del tramo [tramo], en grados (0 = norte).
+  double rumboTramo(int tramo) {
+    if (_ruta.length < 2) return 0.0;
+    final i = tramo.clamp(0, _ruta.length - 2);
+    return rumboEntre(_ruta[i], _ruta[i + 1]);
+  }
+
+  /// Distancia lateral con signo de [p] respecto al tramo [tramo]+[fraccion].
+  double lateralDe(LatLng p, int tramo, double fraccion) {
+    if (_ruta.length < 2) return 0.0;
+    final i = tramo.clamp(0, _ruta.length - 2);
+    final a = _ruta[i];
+    final b = _ruta[i + 1];
+    const m = 111320.0;
+    final cosLat = math.cos((a.latitude + b.latitude) / 2 * math.pi / 180);
+    var dx = (b.longitude - a.longitude) * m * cosLat;
+    var dy = (b.latitude - a.latitude) * m;
+    final largo = math.sqrt(dx * dx + dy * dy);
+    if (largo < 1e-6) return 0.0;
+    dx /= largo;
+    dy /= largo;
+    final rx = (p.longitude - a.longitude) * m * cosLat;
+    final ry = (p.latitude - a.latitude) * m;
+    // Producto cruz en (este, norte): positivo = derecha del avance.
+    return dy * rx - dx * ry;
+  }
+
+  /// Proyección global de [p]: `(avance, lateral)` o `null` sin polilínea.
+  (double, double)? proyectarAvance(LatLng p) {
+    if (_ruta.length < 2) return null;
+    final (i, t, _) = _mejorTramo(p, 0, _ruta.length - 2);
+    return (avanceDe(i, t), lateralDe(p, i, t));
+  }
+
+  // ---------------- configuración de la red ----------------
+
+  /// Sustituye la ruta de referencia (modo ruta).
+  void actualizarRuta(List<LatLng> ruta) {
+    if (ruta.length < 2) {
+      if (_modo == ModoMatching.ruta) limpiar();
+      return;
+    }
+    if (_modo == ModoMatching.ruta && _mismaRuta(_ruta, ruta)) return;
+
+    final referencia = _ultimaEntrada ?? _ultimoAjuste ?? ruta.first;
+    _ruta = List<LatLng>.unmodifiable(ruta);
+    _reconstruirAcumulado();
+    _red = RedTraza.desdeRuta(_ruta);
+    _modo = ModoMatching.ruta;
+    _version++;
+    _ventana = <FixTraza>[];
+    _aristaActual = null;
+    _aristaPendiente = null;
+    _congelado = false;
+    _fixesFueraRuta = 0;
+    _fixesReenganche = 0;
+    _enRuta = false;
+    _sSembrado = false;
+
+    final (i, t, _) = _mejorTramo(referencia, 0, _ruta.length - 2);
+    _s = avanceDe(i, t);
+    _tramo = i;
+    _fraccion = t;
+    _sSembrado = true;
+
+    _ultimoDiagnostico = const [];
+    _ultimoDiagnosticoMatch = null;
+    _ultimoMotivo = 'geometria de ruta actualizada';
+  }
+
+  /// Activa el grafo vial local (modo libre).
   ///
-  /// [crudo] debe ser la posición YA filtrada por `FiltroGps`: el map-matching
+  /// Devuelve `false` si el JSON no trae malla suficiente; en ese caso el
+  /// llamador debe seguir usando `actualizarRuta` con la calle anclada.
+  bool actualizarGrafo(Map<String, dynamic>? json) {
+    final red = RedTraza.desdeJson(json);
+    if (red == null) {
+      if (_modo == ModoMatching.grafo) _modo = ModoMatching.ninguno;
+      return false;
+    }
+
+    final clavePrevia = _aristaActual?.clave;
+    _red = red;
+    _modo = ModoMatching.grafo;
+    _version++;
+    _ventana = <FixTraza>[];
+    _aristaPendiente = null;
+    _congelado = false;
+    _fixesFueraRuta = 0;
+    _fixesReenganche = 0;
+    _enRuta = false;
+
+    AristaTraza? conservada;
+    if (clavePrevia != null) {
+      for (final a in red.aristas) {
+        if (a.clave == clavePrevia) {
+          conservada = a;
+          break;
+        }
+      }
+    }
+    _aristaActual = conservada;
+    if (conservada != null) {
+      _ruta = List<LatLng>.unmodifiable(conservada.geometria);
+      _reconstruirAcumulado();
+      _s = 0;
+      _sSembrado = false;
+    } else {
+      _ruta = const [];
+      _acumulado = const [];
+      _s = 0;
+      _sSembrado = false;
+    }
+    _ultimoDiagnostico = const [];
+    _ultimoDiagnosticoMatch = null;
+    _ultimoMotivo = 'grafo local actualizado (${red.aristas.length} aristas)';
+    return true;
+  }
+
+  /// Vuelve al modo de una sola calle (sin grafo) con [ruta] como geometría.
+  void usarCalle(List<LatLng> ruta) {
+    _red = null;
+    _modo = ModoMatching.ninguno;
+    _aristaActual = null;
+    _aristaPendiente = null;
+    actualizarRuta(ruta);
+    _modo = ruta.length >= 2 ? ModoMatching.calle : ModoMatching.ninguno;
+    _red = null;
+  }
+
+  /// Olvida toda la geometría y el estado.
+  void limpiar() {
+    _ruta = const [];
+    _acumulado = const [];
+    _red = null;
+    _modo = ModoMatching.ninguno;
+    _version++;
+    _ventana = <FixTraza>[];
+    _s = 0;
+    _tramo = 0;
+    _fraccion = 0;
+    _sSembrado = false;
+    _ultimoAjuste = null;
+    _ultimaEntrada = null;
+    _ultimoFixMs = null;
+    _enRuta = false;
+    _ultimoDiagnostico = const [];
+    _ultimoDiagnosticoMatch = null;
+    _ultimoMotivo = '';
+    _aristaActual = null;
+    _aristaPendiente = null;
+    _congelado = false;
+    _fixesFueraRuta = 0;
+    _fixesReenganche = 0;
+  }
+
+  // ---------------- encaje por fix ----------------
+
+  /// Encaja [crudo] sobre la red vigente.
+  ///
+  /// [crudo] debe ser la posición YA filtrada por `FiltroGps`: el matcher
   /// corrige la calle, no el ruido del sensor.
   PuntoRuta ajustar(
     LatLng crudo, {
     double? rumbo,
+    double? rumboImu,
+    bool giroImu = false,
     double? precisionMetros,
+    double? sigmaLatMetros,
+    double? sigmaLongMetros,
+    double? deltaYawGrados,
     double? velocidadKmh,
+    int? ahoraMs,
   }) {
+    final entradaPrevia = _ultimaEntrada;
     _ultimaEntrada = crudo;
+    _rumboGps = rumbo;
+    _rumboImu = rumboImu;
+    _giroImu = giroImu;
+    _deltaYaw = deltaYawGrados;
 
-    if (_ruta.length < 2) {
-      return PuntoRuta(
+    final ahora = ahoraMs ?? DateTime.now().millisecondsSinceEpoch;
+    final dtS = _ultimoFixMs == null
+        ? 0.0
+        : ((ahora - _ultimoFixMs!) / 1000.0).clamp(0.0, 4.0);
+    _ultimoFixMs = ahora;
+
+    final velocidadMps = math.max(0.0, (velocidadKmh ?? 0.0) / 3.6);
+    final sigmaBase = math.max(
+      8.0,
+      precisionMetros ?? _sigmaLat.clamp(8.0, 120.0),
+    );
+    _sigmaLat = math.max(8.0, sigmaLatMetros ?? sigmaBase);
+    _sigmaLong = math.max(8.0, sigmaLongMetros ?? sigmaBase);
+
+    _rumboMovimiento = _rumboDelMovimiento(entradaPrevia, crudo);
+
+    // El modo grafo no necesita una polilinea precargada: la primera arista la
+    // elige el decisor sobre la malla y a partir de ahi se dibuja su geometria.
+    // Exigir `_ruta.length >= 2` aqui dejaba el matcher libre sin candidatas y
+    // devolvia siempre la posicion cruda (`sin geometria de matching`).
+    if (_modo == ModoMatching.ninguno ||
+        (_modo != ModoMatching.grafo && _ruta.length < 2)) {
+      final vacio = PuntoRuta(
         posicion: crudo,
         posicionCruda: crudo,
         tramo: 0,
@@ -219,144 +579,50 @@ class MapMatchingService {
         confiable: false,
         enRuta: false,
       );
-    }
-
-    final ultimo = _ruta.length - 2;
-    final entrada = _umbralEntrada(precisionMetros);
-    final salida = _umbralSalida(precisionMetros);
-
-    // Se comparan SIEMPRE la ventana local y la ruta completa. El código anterior
-    // solo miraba la ruta entera cuando la mejor distancia local ya superaba el
-    // umbral de salida; si el coche se desviaba pero la calle vieja seguía cerca
-    // (calles paralelas, rodeos cortos), la ventana ganaba y el marcador se
-    // quedaba en la geometría equivocada. La ventana sigue teniendo prioridad
-    // para no saltar a una paralela por dos metros de ruido GPS.
-    final desde = math.max(0, _tramo - tramosAtras);
-    final hasta = math.min(ultimo, _tramo + ventanaTramos);
-    final local = _mejorTramo(crudo, desde, hasta);
-    final global = _mejorTramo(crudo, 0, ultimo);
-    final mejor = local.$3 <= global.$3 + margenBusquedaGlobalMetros
-        ? local
-        : global;
-
-    var (i, t, d) = mejor;
-
-    // Fuera de ruta: se devuelve la posición real filtrada, sin inventar una
-    // calle. El marcador sigue al vehículo aunque la polilínea vieja siga
-    // dibujada, sin esperar al recálculo.
-    if (d > (_enRuta ? salida : entrada)) {
-      _enRuta = false;
-      _candidato = null;
-      _fixesCandidato = 0;
-      // Se conserva [_ultimoAjuste]: es el último punto que sí caía sobre la
-      // vía. Con anclaje a calle sirve para congelar el vehículo ahí mientras
-      // llega el siguiente fix, en vez de dibujarlo dentro de un edificio.
-      return PuntoRuta(
-        posicion: crudo,
-        posicionCruda: crudo,
-        tramo: _tramo,
-        fraccion: _fraccion,
-        distanciaMetros: d,
-        confiable: false,
+      _publicarDiagnostico(
+        crudo: crudo,
+        dActual: double.infinity,
+        posterior: 0,
+        motivo: 'sin geometria de matching',
+        candidatas: const [],
         enRuta: false,
       );
+      return vacio;
     }
 
-    final parado =
-        (velocidadKmh ?? 0.0) < velocidadMinimaMetrosPorSegundo * 3.6;
+    _ventana.add(FixTraza(
+      posicion: crudo,
+      sigma: math.max(_sigmaLat, _sigmaLong),
+      ms: ahora,
+      rumbo: _rumboRobusto(rumbo, _rumboMovimiento, velocidadMps, sigmaBase),
+      velocidadMps: velocidadMps,
+    ));
+    while (_ventana.length > fixesVentana) {
+      _ventana.removeAt(0);
+    }
 
-    // Un giro real: el tramo nuevo es adyacente y el rumbo del vehículo encaja
-    // con el de la calle nueva. Se acepta en el acto, sin forzar el vértice:
-    // la proyección normal ya deja el punto en el tramo nuevo, cerca de la
-    // esquina, y el coche no aparece en la esquina antes de llegar.
-    final giroEnEsquina =
-        i != _tramo &&
-        (i == _tramo + 1 || i == _tramo - 1) &&
-        _rumboCompatible(i, rumbo);
-
-    // Al arrancar (nunca se ha encajado) o yendo en ruta, un cambio de calle
-    // exige un par de fixes para no saltar a una paralela por un fix malo. Al
-    // VOLVER de un desvío se engancha en el acto: ya se sabe que la calle
-    // anterior no era.
-    final exigeHisteresis =
-        i != _tramo &&
-        !parado &&
-        !giroEnEsquina &&
-        (_enRuta || !_algunaVezEnRuta);
-    if (exigeHisteresis) {
-      if (_candidato == i) {
-        _fixesCandidato++;
-      } else {
-        _candidato = i;
-        _fixesCandidato = 1;
-      }
-
-      if (_fixesCandidato < fixesParaCambiarTramo) {
-        // Antes aquí se proyectaba sobre la calle VIEJA aunque el GPS estuviera
-        // 60 m lejos, esperando a que se confirmase el cambio. Eso era
-        // literalmente dibujar el coche encima de los edificios. La histeresis
-        // solo retrasa el salto entre calle y calle; nunca debe mover el punto:
-        // mientras se decide, se muestra la posición real filtrada.
-        _enRuta = false;
-        // Igual que arriba: se conserva el último punto sobre la calle para no
-        // meter el coche en la manzana mientras se confirma el cambio de vía.
-        return PuntoRuta(
-          posicion: crudo,
-          posicionCruda: crudo,
-          tramo: _tramo,
-          fraccion: _fraccion,
-          distanciaMetros: d,
-          confiable: false,
-          enRuta: false,
+    switch (_modo) {
+      case ModoMatching.ruta:
+        return _ajustarRuta(
+          crudo,
+          dtS: dtS,
+          velocidadMps: velocidadMps,
+          sigma: sigmaBase,
         );
-      }
+      case ModoMatching.grafo:
+        return _ajustarGrafo(
+          crudo,
+          dtS: dtS,
+          velocidadMps: velocidadMps,
+          sigma: sigmaBase,
+        );
+      case ModoMatching.calle:
+      case ModoMatching.ninguno:
+        return _ajustarCalle(crudo, dtS: dtS, velocidadMps: velocidadMps, sigma: sigmaBase);
     }
-
-    _tramo = i;
-    _candidato = null;
-    _fixesCandidato = 0;
-
-    if (parado) {
-      // Parado en un semáforo el GPS baila: se conserva el tramo, pero se
-      // dibuja sobre la calle.
-      final (tParado, dParado) = _proyectarEnTramo(crudo, _tramo);
-      _fraccion = tParado;
-      final ajustado = _puntoEnTramo(_tramo, tParado);
-      _ultimoAjuste = ajustado;
-      _enRuta = true;
-      _algunaVezEnRuta = true;
-      return PuntoRuta(
-        posicion: ajustado,
-        posicionCruda: crudo,
-        tramo: _tramo,
-        fraccion: tParado,
-        distanciaMetros: dParado,
-        confiable: dParado <= distanciaMaximaMetros,
-        enRuta: true,
-      );
-    }
-
-    _fraccion = t;
-    final ajustado = _puntoEnTramo(_tramo, t);
-    _ultimoAjuste = ajustado;
-    _enRuta = true;
-    _algunaVezEnRuta = true;
-    return PuntoRuta(
-      posicion: ajustado,
-      posicionCruda: crudo,
-      tramo: _tramo,
-      fraccion: t,
-      distanciaMetros: d,
-      confiable: d <= distanciaMaximaMetros,
-      enRuta: true,
-    );
   }
 
   /// Avanza [metros] por la ruta desde el punto encajado [punto].
-  ///
-  /// Solo tiene sentido EN ruta. Fuera de ella devuelve la posición real sin
-  /// tocar: extrapolar por la polilínea vieja es justo lo que hacía que el
-  /// marcador siguiera moviéndose por la ruta abandonada.
   LatLng avanzar(PuntoRuta punto, double metros) {
     if (!punto.enRuta || _ruta.length < 2 || metros <= 0) return punto.posicion;
 
@@ -365,7 +631,7 @@ class MapMatchingService {
     var restante = metros;
 
     while (restante > 0 && tramo < _ruta.length - 1) {
-      final largo = _distancia(_ruta[tramo], _ruta[tramo + 1]);
+      final largo = distanciaMetros(_ruta[tramo], _ruta[tramo + 1]);
       if (largo < 1e-6) {
         tramo++;
         fraccion = 0.0;
@@ -386,22 +652,539 @@ class MapMatchingService {
     return _puntoEnTramo(tramo, fraccion);
   }
 
-  /// Umbral de entrada, ampliado si el GPS declara poca precisión.
+  // ---------------- modos ----------------
+
+  PuntoRuta _ajustarRuta(
+    LatLng crudo, {
+    required double dtS,
+    required double velocidadMps,
+    required double sigma,
+  }) {
+    final resultados = _decisor.ejecutar(
+      _red!,
+      _ventana,
+      centroAvance: _s,
+      ventanaAvance: math.max(200.0, velocidadMps * 12),
+      claveActual: _aristaActual?.clave,
+    );
+    final decision = _decisionRetardada(resultados);
+
+    final entrada = _umbralEntrada(sigma);
+    final salida = _umbralSalida(sigma);
+
+    final sAnterior = _s;
+    final sNuevo = _avanceEnVentana(
+      crudo,
+      dtS: dtS,
+      velocidadMps: velocidadMps,
+      sMin: _s - 10.0,
+      sMax: _s + velocidadMps * dtS * 1.5 + 25.0,
+    );
+    _s = math.max(_s, sNuevo);
+
+    // La arista logica cambia solo con posterior alta y sin ambiguedad. El
+    // avance visual ya se movio arriba: esto no retrasa el marcador.
+    final aristaDecision = decision.arista;
+    if (aristaDecision != null) {
+      if (_aristaActual == null) {
+        _aristaActual = aristaDecision;
+      } else if (aristaDecision.clave != _aristaActual!.clave) {
+        final salio = _salioDelCruce(crudo, _aristaActual!, aristaDecision);
+        final confirma = decision.posterior >= posteriorConfirmacion &&
+            !decision.ambiguo &&
+            salio;
+        _congelado = !confirma;
+        if (confirma) {
+          _aristaActual = aristaDecision;
+        }
+      } else {
+        _congelado = false;
+      }
+    }
+
+    final (tramo, fraccion) = tramoEnAvance(_s);
+    _tramo = tramo;
+    _fraccion = fraccion;
+
+    final punto = puntoEnAvance(_s);
+    final dReal = distanciaMetros(crudo, punto);
+    final dGlobal = distanciaMetros(crudo, puntoEnAvance(_proyectarGlobal(crudo)));
+
+    _actualizarEnRuta(dReal, dGlobal, entrada, salida);
+
+    final motivo = _motivoRuta(decision, sAnterior, dtS);
+    _publicarDiagnostico(
+      crudo: crudo,
+      dActual: dReal,
+      posterior: decision.posterior,
+      motivo: motivo,
+      candidatas: _candidatasDe(decision, paraRuta: true),
+      enRuta: _enRuta,
+    );
+
+    if (!_enRuta) {
+      _ultimoAjuste = null;
+      return PuntoRuta(
+        posicion: crudo,
+        posicionCruda: crudo,
+        tramo: _tramo,
+        fraccion: _fraccion,
+        distanciaMetros: dReal,
+        confiable: false,
+        enRuta: false,
+      );
+    }
+
+    _ultimoAjuste = punto;
+    return PuntoRuta(
+      posicion: punto,
+      posicionCruda: crudo,
+      tramo: _tramo,
+      fraccion: _fraccion,
+      distanciaMetros: dReal,
+      confiable: dReal <= entrada,
+      enRuta: true,
+    );
+  }
+
+  PuntoRuta _ajustarGrafo(
+    LatLng crudo, {
+    required double dtS,
+    required double velocidadMps,
+    required double sigma,
+  }) {
+    final red = _red!;
+    final resultados = _decisor.ejecutar(
+      red,
+      _ventana,
+      claveActual: _aristaActual?.clave,
+    );
+    final decision = _decisionRetardada(resultados);
+
+    final entrada = _umbralEntrada(sigma);
+    final salida = _umbralSalida(sigma);
+
+    final elegida = decision.arista;
+    var motivo = 'sin candidata';
+    if (elegida != null) {
+      if (_aristaActual == null) {
+        _aristaActual = elegida;
+        _aristaPendiente = null;
+        _congelado = false;
+        _ruta = List<LatLng>.unmodifiable(elegida.geometria);
+        _reconstruirAcumulado();
+        _sSembrado = false;
+        motivo = 'arista inicial del grafo';
+      } else if (elegida.clave != _aristaActual!.clave) {
+        final salio = _salioDelCruce(crudo, _aristaActual!, elegida);
+        final confirma = decision.posterior >= posteriorConfirmacion &&
+            !decision.ambiguo &&
+            salio;
+        if (confirma) {
+          _aristaActual = elegida;
+          _aristaPendiente = null;
+          _congelado = false;
+          _ruta = List<LatLng>.unmodifiable(elegida.geometria);
+          _reconstruirAcumulado();
+          _sSembrado = false;
+          motivo = 'cambio de calle confirmado (${elegida.nombre ?? 'sin nombre'})';
+        } else {
+          _congelado = true;
+          motivo = decision.ambiguo
+              ? 'cruce ambiguo: se mantiene la arista previa'
+              : 'esperando posterior/salida del cruce';
+          // Se cruza el nodo dibujando la cadena actual+candidata, para que el
+          // marcador no se congele en el vertice mientras se confirma.
+          if (_debeComponerCadena(crudo)) {
+            final pendiente = elegida;
+            if (_aristaPendiente?.clave != pendiente.clave) {
+              _aristaPendiente = pendiente;
+              final cadena = _cadena(_aristaActual!, pendiente);
+              if (cadena.length >= 2) {
+                _ruta = List<LatLng>.unmodifiable(cadena);
+                _reconstruirAcumulado();
+                // El avance se conserva por proyeccion del punto ya dibujado.
+                _sSembrado = false;
+              }
+            }
+          }
+        }
+      } else {
+        _congelado = false;
+        _aristaPendiente = null;
+        motivo = 'se conserva la arista';
+      }
+    }
+
+    // Avance visual sobre la geometria de dibujo (arista actual o cadena).
+    final sProyectado = _proyectarGlobal(crudo);
+    if (!_sSembrado) {
+      _s = sProyectado;
+      _sSembrado = true;
+    } else {
+      final maximo = _s + velocidadMps * dtS * 1.5 + 25.0;
+      _s = math.max(_s, math.min(sProyectado, maximo));
+    }
+    final (tramo, fraccion) = tramoEnAvance(_s);
+    _tramo = tramo;
+    _fraccion = fraccion;
+
+    final punto = puntoEnAvance(_s);
+    final dReal = distanciaMetros(crudo, punto);
+    _actualizarEnRuta(dReal, sProyectado, entrada, salida);
+
+    _publicarDiagnostico(
+      crudo: crudo,
+      dActual: dReal,
+      posterior: decision.posterior,
+      motivo: motivo,
+      candidatas: _candidatasDe(decision, paraRuta: false),
+      enRuta: _enRuta,
+    );
+
+    if (!_enRuta) {
+      _ultimoAjuste = null;
+      return PuntoRuta(
+        posicion: crudo,
+        posicionCruda: crudo,
+        tramo: _tramo,
+        fraccion: _fraccion,
+        distanciaMetros: dReal,
+        confiable: false,
+        enRuta: false,
+      );
+    }
+
+    _ultimoAjuste = punto;
+    return PuntoRuta(
+      posicion: punto,
+      posicionCruda: crudo,
+      tramo: _tramo,
+      fraccion: _fraccion,
+      distanciaMetros: dReal,
+      confiable: dReal <= entrada,
+      enRuta: true,
+    );
+  }
+
+  /// Modo de respaldo: una sola polilínea (calle anclada de `/geo/calle-cercana`
+  /// sin grafo). Sin heurísticas de "tramo+1": solo proyección y avance
+  /// monótono dentro de la ventana de progreso.
+  PuntoRuta _ajustarCalle(
+    LatLng crudo, {
+    required double dtS,
+    required double velocidadMps,
+    required double sigma,
+  }) {
+    final entrada = _umbralEntrada(sigma);
+    final salida = _umbralSalida(sigma);
+
+    final sGlobal = _proyectarGlobal(crudo);
+    final sNuevo = _avanceEnVentana(
+      crudo,
+      dtS: dtS,
+      velocidadMps: velocidadMps,
+      sMin: _s - 10.0,
+      sMax: _s + velocidadMps * dtS * 1.5 + 25.0,
+    );
+    _s = math.max(_s, sNuevo);
+    final (tramo, fraccion) = tramoEnAvance(_s);
+    _tramo = tramo;
+    _fraccion = fraccion;
+
+    final punto = puntoEnAvance(_s);
+    final dReal = distanciaMetros(crudo, punto);
+    _actualizarEnRuta(dReal, distanciaMetros(crudo, puntoEnAvance(sGlobal)),
+        entrada, salida);
+
+    _publicarDiagnostico(
+      crudo: crudo,
+      dActual: dReal,
+      posterior: _enRuta ? 1.0 : 0.0,
+      motivo: _enRuta ? 'calle anclada' : 'fuera de la calle anclada',
+      candidatas: const [],
+      enRuta: _enRuta,
+    );
+
+    if (!_enRuta) {
+      _ultimoAjuste = null;
+      return PuntoRuta(
+        posicion: crudo,
+        posicionCruda: crudo,
+        tramo: _tramo,
+        fraccion: _fraccion,
+        distanciaMetros: dReal,
+        confiable: false,
+        enRuta: false,
+      );
+    }
+
+    _ultimoAjuste = punto;
+    return PuntoRuta(
+      posicion: punto,
+      posicionCruda: crudo,
+      tramo: _tramo,
+      fraccion: _fraccion,
+      distanciaMetros: dReal,
+      confiable: dReal <= entrada,
+      enRuta: true,
+    );
+  }
+
+  // ---------------- avance y salida ----------------
+
+  /// Progreso del fix actual dentro de la ventana de metros.
   ///
-  /// El tope bajó de 75 m a 35 m: una precisión de 60 m NO autoriza a dibujar el
-  /// coche en la calle de la ruta cuando está a 72 m de ella.
-  static double _umbralEntrada(double? precisionMetros) {
-    final p = precisionMetros;
-    if (p == null || p <= 0) return distanciaEntradaRutaMetros;
-    return (p * 1.5).clamp(
+  /// Un fix retrasado no hace retroceder el marcador. Si la diferencia es
+  /// coherente durante [3] fixes (un giro en U real), se reengancha la base.
+  double _avanceEnVentana(
+    LatLng crudo, {
+    required double dtS,
+    required double velocidadMps,
+    required double sMin,
+    required double sMax,
+  }) {
+    final sGlobal = _proyectarGlobal(crudo);
+    if (!_sSembrado) {
+      _sSembrado = true;
+      _fixesReenganche = 0;
+      return sGlobal;
+    }
+
+    var mejorS = sMin;
+    var mejorD = double.infinity;
+    final desde = math.max(0, sMin);
+    final hasta = math.min(_acumulado.last, sMax);
+    for (var i = 0; i < _ruta.length - 1; i++) {
+      final inicio = _acumulado[i];
+      final fin = _acumulado[i + 1];
+      if (fin < desde || inicio > hasta) continue;
+      final (t, d) = proyectarEnSegmento(crudo, _ruta[i], _ruta[i + 1]);
+      if (d < mejorD) {
+        mejorD = d;
+        mejorS = inicio + (fin - inicio) * t;
+      }
+    }
+    if (!mejorD.isFinite) mejorS = sMax.clamp(sMin, _acumulado.last);
+
+    // Reenganche explicito: el GPS se ha ido muy atras de forma sostenida.
+    if (sGlobal < _s - 30.0) {
+      _fixesReenganche++;
+    } else {
+      _fixesReenganche = 0;
+    }
+    if (_fixesReenganche >= 3) {
+      _fixesReenganche = 0;
+      _motivoReenganche = true;
+      return sGlobal;
+    }
+    _motivoReenganche = false;
+    return mejorS;
+  }
+
+  bool _motivoReenganche = false;
+
+  void _actualizarEnRuta(
+    double dReal,
+    double dGlobal,
+    double entrada,
+    double salida,
+  ) {
+    final limite = math.max(entrada, math.min(salida, _sigmaLat * 2.5));
+    if (dReal <= limite) {
+      _fixesFueraRuta = 0;
+      _enRuta = true;
+      return;
+    }
+    // Un fix aislado no suelta el encaje; dos seguidos o un error enorme sí.
+    if (dReal > limite * 2.0 || _fixesFueraRuta >= 1) {
+      _fixesFueraRuta++;
+      _enRuta = false;
+    } else {
+      _fixesFueraRuta++;
+      _enRuta = true;
+    }
+    if (dGlobal <= limite) _enRuta = true;
+  }
+
+  bool _debeComponerCadena(LatLng crudo) {
+    final actual = _aristaActual;
+    if (actual == null) return false;
+    final dFin = distanciaMetros(crudo, actual.fin);
+    final (_, d) = _proyectarEnArista(crudo, actual);
+    return dFin <= 35.0 || d > _umbralEntrada(_sigmaLat);
+  }
+
+  bool _salioDelCruce(LatLng crudo, AristaTraza anterior, AristaTraza nueva) {
+    final separacion = math.max(
+      salidaCruceMetros,
+      separacionNodosMetros * 1.5,
+    );
+    final dCruce = distanciaMetros(crudo, anterior.fin);
+    final (t, _) = _proyectarEnArista(crudo, nueva);
+    final avanceNuevo = t * nueva.largo;
+    return dCruce >= separacion || avanceNuevo >= separacion;
+  }
+
+  (double, double) _proyectarEnArista(LatLng p, AristaTraza arista) {
+    var mejorT = 0.0;
+    var mejorD = double.infinity;
+    var recorrido = 0.0;
+    for (var i = 0; i < arista.geometria.length - 1; i++) {
+      final a = arista.geometria[i];
+      final b = arista.geometria[i + 1];
+      final (t, d) = proyectarEnSegmento(p, a, b);
+      if (d < mejorD) {
+        mejorD = d;
+        mejorT = arista.largo <= 1e-6
+            ? 0.0
+            : ((recorrido + distanciaMetros(a, b) * t) / arista.largo)
+                .clamp(0.0, 1.0);
+      }
+      recorrido += distanciaMetros(a, b);
+    }
+    return (mejorT, mejorD);
+  }
+
+  List<LatLng> _cadena(AristaTraza actual, AristaTraza siguiente) {
+    final geom = <LatLng>[...actual.geometria];
+    if (distanciaMetros(geom.last, siguiente.inicio) <= unionMaximaMetros) {
+      geom.addAll(siguiente.geometria.skip(1));
+    } else {
+      geom.addAll(siguiente.geometria);
+    }
+    return geom;
+  }
+
+  MatchTraza _decisionRetardada(List<MatchTraza> resultados) {
+    if (resultados.isEmpty) {
+      return const MatchTraza(
+        arista: null,
+        t: 0,
+        distancia: double.infinity,
+        posterior: 0,
+        ambiguo: false,
+        candidatas: <CandidataTraza>[],
+      );
+    }
+    final retardo = math.min(retardoFixes, math.max(0, resultados.length - 1));
+    return resultados[math.max(0, resultados.length - 1 - retardo)];
+  }
+
+  String _motivoRuta(MatchTraza decision, double sAnterior, double dtS) {
+    if (_motivoReenganche) return 'reenganche tras 3 fixes coherentes';
+    if (decision.arista == null) return 'sin candidata';
+    if (_congelado) {
+      return decision.ambiguo
+          ? 'interseccion ambigua: se mantiene la arista previa'
+          : 'cambio pendiente de posterior/salida del cruce';
+    }
+    if (_enRuta && sAnterior > 0 && (_s - sAnterior).abs() < 0.05 && dtS <= 0) {
+      return 'primer fix';
+    }
+    if (_enRuta) return 'ok';
+    return 'fuera de la ruta';
+  }
+
+  List<CandidataMatch> _candidatasDe(MatchTraza decision, {required bool paraRuta}) {
+    final salida = <CandidataMatch>[];
+    for (final c in decision.candidatas) {
+      salida.add(CandidataMatch(
+        tramo: paraRuta ? c.arista.id : 0,
+        distanciaMetros: c.distancia,
+        diferenciaRumboGrados: c.diferenciaRumbo,
+        score: -c.emision,
+        conectada: c.conectada,
+        motivo: c.motivo,
+        edgeId: c.arista.id,
+        nombreCalle: c.arista.nombre,
+        posterior: c.posterior,
+      ));
+    }
+    return List<CandidataMatch>.unmodifiable(salida);
+  }
+
+  void _publicarDiagnostico({
+    required LatLng crudo,
+    required double dActual,
+    required double posterior,
+    required String motivo,
+    required List<CandidataMatch> candidatas,
+    required bool enRuta,
+  }) {
+    _ultimoDiagnostico = candidatas;
+    _ultimoMotivo = motivo;
+    _secuenciaDiagnostico++;
+    final arista = _aristaActual;
+    final diag = DiagnosticoMatch(
+      matcher: switch (_modo) {
+        ModoMatching.ruta => 'ruta',
+        ModoMatching.grafo => 'grafo',
+        ModoMatching.calle => 'calle',
+        ModoMatching.ninguno => 'ninguno',
+      },
+      versionGeometria: _version,
+      longitudGeometria: longitudMetros,
+      avance: _s,
+      dActual: dActual,
+      sigmaLat: _sigmaLat,
+      sigmaLong: _sigmaLong,
+      rumboGps: _rumboGps,
+      rumboImu: _rumboImu,
+      deltaYaw: _deltaYaw,
+      rumboMovimiento: _rumboMovimiento,
+      giroImu: _giroImu,
+      precisionMala: math.max(_sigmaLat, _sigmaLong) > precisionMalaMetros,
+      candidatas: candidatas,
+      posterior: posterior,
+      congelado: _congelado,
+      motivo: motivo,
+      enRuta: enRuta,
+      edgeId: arista?.id ?? -1,
+      nombreCalle: arista?.nombre,
+    );
+    _ultimoDiagnosticoMatch = diag;
+    if (kDebugMode) debugPrint(diag.linea);
+  }
+
+  // ---------------- rumbo ----------------
+
+  /// Rumbo fiable del vehículo, en grados, o `null` si no lo hay.
+  ///
+  /// Se usa el curso GPS (si la precisión lo permite) y, si no, el rumbo del
+  /// movimiento entre los dos últimos fixes. La IMU NO entra aquí como yaw
+  /// absoluto: solo aporta `deltaYaw` relativo al diagnóstico, para no
+  /// realimentar la calle que ya se está aplicando.
+  static double? _rumboRobusto(
+    double? rumboGps,
+    double? rumboMovimiento,
+    double velocidadMps,
+    double sigma,
+  ) {
+    if (velocidadMps < velocidadMinimaMetrosPorSegundo) return null;
+    if (rumboGps != null && sigma <= 25.0) return normalizarGrados(rumboGps);
+    if (rumboMovimiento != null) return normalizarGrados(rumboMovimiento);
+    return null;
+  }
+
+  /// Rumbo del vector de movimiento entre dos posiciones, en grados.
+  static double? _rumboDelMovimiento(LatLng? previa, LatLng actual) {
+    if (previa == null) return null;
+    if (distanciaMetros(previa, actual) < 3.0) return null;
+    return rumboEntre(previa, actual);
+  }
+
+  // ---------------- umbrales y geometría ----------------
+
+  static double _umbralEntrada(double sigma) {
+    return (sigma * 1.5).clamp(
       distanciaEntradaRutaMetros,
       distanciaEntradaMaximaMetros,
     );
   }
 
-  /// Umbral de salida. Siempre por encima del de entrada (histéresis).
-  static double _umbralSalida(double? precisionMetros) {
-    return (_umbralEntrada(precisionMetros) + 10.0).clamp(
+  static double _umbralSalida(double sigma) {
+    return (_umbralEntrada(sigma) + 10.0).clamp(
       distanciaSalidaRutaMetros,
       distanciaSalidaMaximaMetros,
     );
@@ -415,25 +1198,25 @@ class MapMatchingService {
     return true;
   }
 
-  /// `true` si el rumbo del tramo no contradice el rumbo del vehículo.
-  bool _rumboCompatible(int tramo, double? rumbo) {
-    if (rumbo == null) return true;
-    final a = _ruta[tramo];
-    final b = _ruta[tramo + 1];
-    final dLat = (b.latitude - a.latitude) * 111000.0;
-    final dLng =
-        (b.longitude - a.longitude) *
-        111000.0 *
-        math.cos(a.latitude * math.pi / 180.0);
-    if (dLat.abs() < 1e-6 && dLng.abs() < 1e-6) return true;
-    final rumboTramo = math.atan2(dLng, dLat) * 180.0 / math.pi;
-    final diferencia = ((rumbo - rumboTramo + 540) % 360) - 180;
-    return diferencia.abs() <= toleranciaRumboGrados;
+  double _proyectarGlobal(LatLng p) {
+    if (_ruta.length < 2) return 0.0;
+    final (i, t, _) = _mejorTramo(p, 0, _ruta.length - 2);
+    return avanceDe(i, t);
   }
 
-  (double, double) _proyectarEnTramo(LatLng p, int tramo) {
-    final i = tramo.clamp(0, _ruta.length - 2);
-    return _proyectar(p, _ruta[i], _ruta[i + 1]);
+  (int, double, double) _mejorTramo(LatLng p, int desde, int hasta) {
+    var mejorI = desde.clamp(0, _ruta.length - 2);
+    var mejorT = 0.0;
+    var mejorD = double.infinity;
+    for (var i = desde; i <= hasta; i++) {
+      final (t, d) = proyectarEnSegmento(p, _ruta[i], _ruta[i + 1]);
+      if (d < mejorD) {
+        mejorD = d;
+        mejorI = i;
+        mejorT = t;
+      }
+    }
+    return (mejorI, mejorT, mejorD);
   }
 
   LatLng _puntoEnTramo(int tramo, double t) {
@@ -447,51 +1230,18 @@ class MapMatchingService {
     );
   }
 
-  /// Proyecta [p] sobre el tramo [a]-[b]. Devuelve `(fracción, metros)`.
-  (double, double) _proyectar(LatLng p, LatLng a, LatLng b) {
-    const m = 111000.0;
-    final cosLat = math.cos(((a.latitude + b.latitude) / 2) * math.pi / 180);
-    final ax = a.longitude * m * cosLat;
-    final ay = a.latitude * m;
-    final bx = b.longitude * m * cosLat;
-    final by = b.latitude * m;
-    final px = p.longitude * m * cosLat;
-    final py = p.latitude * m;
-    final dx = bx - ax;
-    final dy = by - ay;
-    final len2 = dx * dx + dy * dy;
-    if (len2 < 1e-9) {
-      return (0.0, _distancia(p, a));
+  void _reconstruirAcumulado() {
+    if (_ruta.length < 2) {
+      _acumulado = const [];
+      return;
     }
-    var t = ((px - ax) * dx + (py - ay) * dy) / len2;
-    t = t.clamp(0.0, 1.0);
-    final qx = ax + t * dx;
-    final qy = ay + t * dy;
-    return (t, math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy)));
-  }
-
-  (int, double, double) _mejorTramo(LatLng p, int desde, int hasta) {
-    var mejorI = desde.clamp(0, _ruta.length - 2);
-    var mejorT = 0.0;
-    var mejorD = double.infinity;
-    for (var i = desde; i <= hasta; i++) {
-      final proj = _proyectar(p, _ruta[i], _ruta[i + 1]);
-      if (proj.$2 < mejorD) {
-        mejorD = proj.$2;
-        mejorI = i;
-        mejorT = proj.$1;
-      }
+    final acc = List<double>.filled(_ruta.length, 0.0);
+    for (var i = 1; i < _ruta.length; i++) {
+      acc[i] = acc[i - 1] + distanciaMetros(_ruta[i - 1], _ruta[i]);
     }
-    return (mejorI, mejorT, mejorD);
-  }
-
-  static double _distancia(LatLng a, LatLng b) {
-    const metrosPorGrado = 111320.0;
-    final dLat = (a.latitude - b.latitude) * metrosPorGrado;
-    final dLng =
-        (a.longitude - b.longitude) *
-        metrosPorGrado *
-        math.cos(a.latitude * math.pi / 180.0);
-    return math.sqrt(dLat * dLat + dLng * dLng);
+    _acumulado = acc;
   }
 }
+
+/// Modo activo del matcher.
+enum ModoMatching { ninguno, ruta, grafo, calle }
