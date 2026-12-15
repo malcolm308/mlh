@@ -57,6 +57,19 @@ No hace falta configurar Mongo ni Postgres en este servicio.
 viven en `routers/admin_web.py` y reutilizan la lógica ya existente del
 backend.
 
+### Roles
+
+| Rol | Ve | Puede |
+| --- | --- | --- |
+| `super_admin` | Todas las pestañas, incluida **Gestión de Admins** | Todo, incluida la configuración y el alta/baja de operadores |
+| `user_operator` | Resumen, Viajes críticos, Vehículos, Chóferes, Clientes, Mapa | Aprobar registros y atender viajes críticos |
+| `wallet_operator` | Resumen, Viajes críticos, Billetera, Ingresos | Recargas y descuentos, y atender viajes críticos |
+
+Los **viajes críticos son tarea de todos los administradores**: no existe un
+rol dedicado a ellos. El antiguo `trip_operator` se retiró del formulario de
+alta y las cuentas que aún lo tengan en la base se migran a `user_operator` la
+primera vez que entran (en `/admin/perfil` y en cada petición con rol exigido).
+
 ### Billetera de clientes
 
 La pestaña **Billetera** tiene un selector *Chóferes / Clientes*. En la parte
@@ -71,7 +84,9 @@ instante en la app. Los movimientos se guardan en `wallet_movements` con
 
 Debajo de la ficha individual, la billetera de chóferes y la de clientes tienen
 un bloque **Recargar a varios**: `st.multiselect` sobre los resultados de la
-búsqueda actual, un monto único y la opción *Aplicar a todos*. El backend
+búsqueda actual, un monto único y la opción *Aplicar a todos*. La casilla
+**Solo sin saldo (0 CUP)** reduce la selección a quienes tienen el Fondo en 0 o
+negativo, para recargar de golpe a los que todavía no han abonado. El backend
 (`POST /billetera/recarga-grupal` y `POST /billetera/clientes/recarga-grupal`)
 acredita a cada persona por separado y devuelve `aplicados` y `fallidos`, así
 que un id que ya no exista no cancela el resto de la selección. El resultado se
@@ -122,7 +137,7 @@ servicio de pago:
 
 | Evento | Quién lo publica | Quién lo ve |
 | --- | --- | --- |
-| Viaje sin chófer | `POST /admin/trips/check-orphaned` (cron), justo después de Telegram | `trip_operator` y `super_admin` |
+| Viaje sin chófer | `POST /admin/trips/check-orphaned` (cron), justo después de Telegram | todos los administradores (`todos` y `super_admin`) |
 | Nuevo chófer registrado | `POST /documentos/registro`, después de guardar las fotos | `user_operator` y `super_admin` |
 
 Cadena completa:

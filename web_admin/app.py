@@ -61,15 +61,21 @@ TODAS_LAS_TABS = [t[0] for t in TABS_BASE]
 
 TABS_POR_ROL = {
     "super_admin": TODAS_LAS_TABS,
-    "trip_operator": [
-        "Resumen", "Viajes críticos", "Mapa en vivo", "Viajes",
-        "Ingresos / Analytics",
-    ],
+    # Los viajes criticos son tarea comun: ambos operadores ven esa pestana.
+    # El antiguo rol `trip_operator` se retiro.
     "user_operator": [
-        "Resumen", "Vehículos", "Chóferes", "Clientes", "Mapa en vivo",
+        "Resumen", "Viajes críticos", "Vehículos", "Chóferes", "Clientes",
+        "Mapa en vivo",
     ],
-    "wallet_operator": ["Resumen", "Billetera", "Ingresos / Analytics"],
+    "wallet_operator": [
+        "Resumen", "Viajes críticos", "Billetera", "Ingresos / Analytics",
+    ],
 }
+
+# Roles que ya no se asignan; sus permisos pasaron a los operadores actuales.
+# Se normalizan aqui para que una cuenta vieja entre con sus pestanas desde el
+# primer render (el backend ademas lo corrige en la base).
+ROLES_RETIRADOS = {"trip_operator": "user_operator"}
 
 # Nombre visible -> slug estable para `?tab=...`. Los emojis no van en la URL:
 # se verian escapados y el enlace dejaria de ser legible/compartible.
@@ -675,6 +681,9 @@ def _panel(api: ApiClient) -> None:
         _cargar_rol(api)
 
     rol = (st.session_state.get("admin_rol") or "").strip()
+    # Un rol retirado se trata como el que hereda sus permisos (el backend lo
+    # corrige en la base al vuelo); asi la cuenta no se queda sin pestanas.
+    rol = ROLES_RETIRADOS.get(rol, rol)
     permitidas = TABS_POR_ROL.get(rol, [])
 
     if not permitidas:
@@ -682,7 +691,7 @@ def _panel(api: ApiClient) -> None:
         st.error(
             "Tu cuenta de administrador no tiene un rol operativo asignado. "
             "Pide al **super_admin** (malcolmlamar308@gmail.com) que te asigne "
-            "uno: trip_operator, user_operator o wallet_operator."
+            "uno: user_operator o wallet_operator."
             if rol else
             "No se pudo identificar el rol de tu cuenta. Inicia sesión de nuevo.")
         return

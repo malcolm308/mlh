@@ -55,7 +55,7 @@ class FakeColeccion:
             raise RuntimeError("Mongo caido")
         salida = []
         for doc in self.docs:
-            if "roles" in filtro and filtro["roles"] not in doc.get("roles", []):
+            if not self._pasa_roles(doc, filtro):
                 continue
             condicion = filtro.get("_id")
             if isinstance(condicion, dict) and "$gt" in condicion:
@@ -63,6 +63,17 @@ class FakeColeccion:
                     continue
             salida.append(doc)
         return FakeCursor(salida)
+
+    @staticmethod
+    def _pasa_roles(doc, filtro):
+        """Acepta el filtro por rol exacto y el `$in [rol, "todos"]` real."""
+        condicion = filtro.get("roles")
+        if condicion is None:
+            return True
+        roles = doc.get("roles", [])
+        if isinstance(condicion, dict) and "$in" in condicion:
+            return any(r in roles for r in condicion["$in"])
+        return condicion in roles
 
 
 class BaseEventos(unittest.TestCase):
@@ -83,10 +94,11 @@ class BaseEventos(unittest.TestCase):
             roles=["wallet_operator"])
         self.inicio = eventos_admin.listar("")["ultimo"]
 
+        # Los viajes criticos ya no tienen rol propio: se publican para todos.
         self.trip = eventos_admin.publicar(
             "viaje_huerfano", "Viaje sin chofer",
             "Calle A → Calle B · 500.00 CUP",
-            datos={"trip_id": "T1"}, roles=["trip_operator"])
+            datos={"trip_id": "T1"}, roles=["todos"])
         self.user = eventos_admin.publicar(
             "registro_chofer", "Nuevo chófer registrado",
             "Ana Pérez · Kia Rio (B123)",
@@ -109,7 +121,7 @@ class TestPuntero(BaseEventos):
     def test_devuelve_solo_los_posteriores(self):
         eventos_admin.publicar(
             "viaje_huerfano", "Otro viaje sin chofer", "Calle C → Calle D",
-            roles=["trip_operator"])
+            roles=["todos"])
         salida = eventos_admin.listar(self.trip["id"], rol="super_admin")
         self.assertEqual([e["tipo"] for e in salida["eventos"]],
                          ["registro_chofer", "viaje_huerfano"])
@@ -134,15 +146,16 @@ class TestPuntero(BaseEventos):
 
 class TestRoles(BaseEventos):
 
-    def test_trip_operator_solo_ve_viajes(self):
-        salida = eventos_admin.listar(self.inicio, rol="trip_operator")
+    def test_operador_de_cartera_ve_los_viajes_criticos(self):
+        """La audiencia `todos` llega a cualquier operador, no solo al de viajes."""
+        salida = eventos_admin.listar(self.inicio, rol="wallet_operator")
         self.assertEqual([e["tipo"] for e in salida["eventos"]],
                          ["viaje_huerfano"])
 
-    def test_user_operator_solo_ve_registros(self):
+    def test_user_operator_ve_sus_registros_y_los_avisos_comunes(self):
         salida = eventos_admin.listar(self.inicio, rol="user_operator")
         self.assertEqual([e["tipo"] for e in salida["eventos"]],
-                         ["registro_chofer"])
+                         ["viaje_huerfano", "registro_chofer"])
 
     def test_super_admin_ve_todo(self):
         salida = eventos_admin.listar(self.inicio, rol="super_admin")
@@ -154,7 +167,7 @@ class TestRoles(BaseEventos):
         eventos_admin.publicar(
             "registro_chofer", "Otro chófer", "Luis · Lada (X1)",
             roles=["user_operator"])
-        salida = eventos_admin.listar("", rol="trip_operator")
+        salida = eventos_admin.listar("", rol="wallet_operator")
         self.assertEqual(salida["eventos"], [])
         self.assertIsNotNone(salida["ultimo"])
 
@@ -165,7 +178,7 @@ class TestSinMongo(BaseEventos):
         self.fake.falla = True
         evento = eventos_admin.publicar(
             "viaje_huerfano", "Sin Mongo", "Calle X → Calle Y",
-            roles=["trip_operator"])
+            roles=["todos"])
         self.assertIsNotNone(evento)
         self.assertTrue(evento["id"])
         salida = eventos_admin.listar(evento["id"], rol="super_admin")
@@ -174,9 +187,9 @@ class TestSinMongo(BaseEventos):
     def test_listar_usa_la_memoria_si_mongo_falla(self):
         self.fake.falla = True
         uno = eventos_admin.publicar(
-            "prueba", "Aviso uno", "texto", roles=["trip_operator"])
+            "prueba", "Aviso uno", "texto", roles=["todos"])
         dos = eventos_admin.publicar(
-            "prueba", "Aviso dos", "texto", roles=["trip_operator"])
+            "prueba", "Aviso dos", "texto", roles=["todos"])
         salida = eventos_admin.listar(uno["id"], rol="super_admin")
         self.assertEqual([e["id"] for e in salida["eventos"]], [dos["id"]])
 

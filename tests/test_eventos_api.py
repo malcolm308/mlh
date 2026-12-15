@@ -6,7 +6,8 @@ Pruebas HTTP de los endpoints de avisos del panel web.
 cosas que fallaron o podrían fallar en silencio:
 
 * el puntero `desde` (sin él, abrir el panel no debe disparar avisos viejos);
-* el filtro por rol (un operador de registros no ve viajes y viceversa);
+* el filtro por rol (los viajes críticos los ve cualquier operador; un
+  operador de registros no ve los avisos exclusivos de cartera);
 * CORS con `Authorization`, porque el panel vive en otro origen que la API.
 
 Se monta solo el router en una app de prueba y se sustituye la dependencia de
@@ -61,7 +62,7 @@ class BaseApi(unittest.TestCase):
         return {"id": "A1", "email": "admin@ejemplo.com", "rol": self.rol}
 
     def _publicar(self, tipo="viaje_huerfano", titulo="Viaje sin chofer",
-                  mensaje="Calle A → Calle B", roles=("trip_operator",)):
+                  mensaje="Calle A → Calle B", roles=("todos",)):
         return eventos_admin.publicar(
             tipo, titulo, mensaje, datos={"trip_id": "T1"}, roles=list(roles))
 
@@ -101,17 +102,22 @@ class TestPuntero(BaseApi):
 
 class TestRoles(BaseApi):
 
-    def test_user_operator_no_ve_viajes(self):
-        self.rol = "user_operator"
-        self._publicar(roles=("trip_operator",))
-        datos = self.cliente.get("/admin/eventos", params={"desde": "x"}).json()
-        self.assertEqual(datos["eventos"], [])
-
-    def test_trip_operator_ve_sus_viajes(self):
-        self.rol = "trip_operator"
-        self._publicar(mensaje="Calle vieja → Calle vieja")
+    def test_operador_de_cartera_ve_los_viajes_criticos(self):
+        self.rol = "wallet_operator"
+        self._publicar(roles=("todos",))
         puntero = self.cliente.get("/admin/eventos").json()["ultimo"]
         evento = self._publicar(mensaje="Calle nueva → Calle nueva")
+        datos = self.cliente.get(
+            "/admin/eventos", params={"desde": puntero}).json()
+        self.assertEqual([e["id"] for e in datos["eventos"]], [evento["id"]])
+
+    def test_user_operator_ve_los_avisos_comunes_y_los_suyos(self):
+        self.rol = "user_operator"
+        self._publicar(roles=("todos",))
+        puntero = self.cliente.get("/admin/eventos").json()["ultimo"]
+        evento = self._publicar(
+            tipo="registro_chofer", titulo="Nuevo chófer",
+            mensaje="Ana · Kia", roles=("user_operator",))
         datos = self.cliente.get(
             "/admin/eventos", params={"desde": puntero}).json()
         self.assertEqual([e["id"] for e in datos["eventos"]], [evento["id"]])
@@ -119,7 +125,7 @@ class TestRoles(BaseApi):
     def test_super_admin_ve_todo(self):
         self._publicar(roles=("wallet_operator",))
         puntero = self.cliente.get("/admin/eventos").json()["ultimo"]
-        self._publicar(roles=("trip_operator",))
+        self._publicar(roles=("todos",))
         self._publicar(tipo="registro_chofer", titulo="Nuevo chófer",
                        mensaje="Ana · Kia", roles=("user_operator",))
         datos = self.cliente.get(

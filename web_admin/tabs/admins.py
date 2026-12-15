@@ -13,14 +13,14 @@ import ui
 from api_client import ApiError, ErrorDeRed, explicar_error
 
 ROLES_OPERADOR = (
-    ("trip_operator", "🚨 Operador de viajes"),
     ("user_operator", "🧾 Operador de registros"),
     ("wallet_operator", "💰 Operador de cartera"),
 )
 
 ETIQUETAS_ROL = {
     "super_admin": "👑 Super admin",
-    "trip_operator": "🚨 Op. viajes",
+    # Rol retirado: solo se pinta si una cuenta vieja aun no se ha migrado.
+    "trip_operator": "🧾 Op. registros (migrado)",
     "user_operator": "🧾 Op. registros",
     "wallet_operator": "💰 Op. cartera",
 }
@@ -42,8 +42,9 @@ def render(api, admin_email: str = "") -> None:
 
     # El nombre de la sección ya lo pinta el topbar del panel.
     st.caption(
-        "Los operadores solo pueden ver sus pestañas. La contraseña la "
-        "genera el backend y se muestra una sola vez.")
+        "Los operadores solo pueden ver sus pestañas. Los viajes críticos los "
+        "maneja cualquier administrador. La contraseña la genera el backend y "
+        "se muestra una sola vez.")
 
     # ---------- Tabla de administradores ----------
     try:

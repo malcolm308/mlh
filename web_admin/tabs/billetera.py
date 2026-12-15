@@ -184,11 +184,29 @@ def _recarga_grupal_choferes(api, choferes: list, busqueda: str) -> None:
     )
     _mostrar_resultado_grupal("billetera:grupal:resultado", "chóferes")
 
+    sufijo = busqueda.strip().lower()
+    # Fuera del formulario a proposito: al marcarlo, Streamlit rerenderiza y la
+    # lista del multiselect se reduce antes de elegir, en vez de esperar al
+    # envio del formulario.
+    solo_sin_saldo = st.checkbox(
+        "Solo chóferes sin saldo (0 CUP)",
+        key="billetera_grupal_sin_saldo:%s" % sufijo,
+        help="Deja en la selección solo a quienes tienen el Fondo en 0 o "
+             "negativo. Útil para recargar a los que aún no han abonado.")
+    candidatos = choferes
+    if solo_sin_saldo:
+        candidatos = [c for c in choferes
+                      if float(c.get("saldo") or 0) <= 0]
+        if not candidatos:
+            st.info("Ningún chófer de esta búsqueda tiene saldo 0 CUP.")
+            return
+        st.caption("%d de %d resultados sin saldo." % (
+            len(candidatos), len(choferes)))
+
     opciones = {
         "%d. %s" % (i, _etiqueta_chofer(c)): c["driver_id"]
-        for i, c in enumerate(choferes, start=1)
+        for i, c in enumerate(candidatos, start=1)
     }
-    sufijo = busqueda.strip().lower()
     clave_ids = "billetera_grupal_ids:%s" % sufijo
     # Si la lista de resultados cambió (otro chofer se registró o se filtró
     # distinto), una selección vieja puede apuntar a una etiqueta que ya no
@@ -203,7 +221,7 @@ def _recarga_grupal_choferes(api, choferes: list, busqueda: str) -> None:
             "Chóferes a recargar", list(opciones), key=clave_ids)
         todos = st.checkbox(
             "Aplicar a todos los resultados de la búsqueda (%d)"
-            % len(choferes),
+            % len(candidatos),
             key="billetera_grupal_todos:%s" % sufijo)
         monto = st.number_input(
             "Monto por chófer (CUP)", min_value=0.01, step=50.0,
@@ -382,11 +400,26 @@ def _recarga_grupal_clientes(api, clientes: list, busqueda: str) -> None:
     )
     _mostrar_resultado_grupal("billetera:grupal:clientes", "clientes")
 
+    sufijo = busqueda.strip().lower()
+    solo_sin_saldo = st.checkbox(
+        "Solo clientes sin saldo (0 CUP)",
+        key="billetera_grupal_cli_sin_saldo:%s" % sufijo,
+        help="Deja en la selección solo a quienes tienen el Fondo en 0 o "
+             "negativo. Útil para abonar a los que aún no han recargado.")
+    candidatos = clientes
+    if solo_sin_saldo:
+        candidatos = [c for c in clientes
+                      if float(c.get("saldo") or 0) <= 0]
+        if not candidatos:
+            st.info("Ningún cliente de esta búsqueda tiene saldo 0 CUP.")
+            return
+        st.caption("%d de %d resultados sin saldo." % (
+            len(candidatos), len(clientes)))
+
     opciones = {
         "%d. %s" % (i, _etiqueta_cliente(c)): c["client_id"]
-        for i, c in enumerate(clientes, start=1)
+        for i, c in enumerate(candidatos, start=1)
     }
-    sufijo = busqueda.strip().lower()
     clave_ids = "billetera_grupal_cli_ids:%s" % sufijo
     previos = st.session_state.get(clave_ids) or []
     validos = [x for x in previos if x in opciones]
@@ -398,7 +431,7 @@ def _recarga_grupal_clientes(api, clientes: list, busqueda: str) -> None:
             "Clientes a abonar", list(opciones), key=clave_ids)
         todos = st.checkbox(
             "Aplicar a todos los resultados de la búsqueda (%d)"
-            % len(clientes),
+            % len(candidatos),
             key="billetera_grupal_cli_todos:%s" % sufijo)
         monto = st.number_input(
             "Monto por cliente (CUP)", min_value=0.01, step=50.0,

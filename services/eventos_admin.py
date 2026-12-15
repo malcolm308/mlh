@@ -106,16 +106,28 @@ def _serializar(doc: dict) -> dict:
     }
 
 
+# Marca de audiencia comun. Un evento con este rol lo ve cualquier operador
+# (y el super_admin, que ya ve todo). Se usa en tareas que ya no tienen un rol
+# dedicado, como los viajes criticos.
+ROL_TODOS = "todos"
+
+
 def _coincide(doc: dict, rol: str) -> bool:
     if not rol or rol == "super_admin":
         return True
-    return rol in (doc.get("roles") or [])
+    roles = doc.get("roles") or []
+    return ROL_TODOS in roles or rol in roles
+
+
+def _filtro_por_rol(rol: str) -> dict[str, Any]:
+    """Filtro de Mongo para el rol: el suyo o los eventos de audiencia comun."""
+    if not rol or rol == "super_admin":
+        return {}
+    return {"roles": {"$in": [rol, ROL_TODOS]}}
 
 
 def _mas_nuevo(rol: str) -> Optional[dict]:
-    filtro: dict[str, Any] = {}
-    if rol and rol != "super_admin":
-        filtro["roles"] = rol
+    filtro = _filtro_por_rol(rol)
     try:
         if coleccion is not None:
             cursor = coleccion.find(filtro).sort("_id", -1).limit(1)
@@ -143,8 +155,7 @@ def publicar(
     """Publica un evento para el panel. Nunca lanza: es best-effort.
 
     `roles` limita quien lo ve: `super_admin` ve todo; el resto solo los
-    eventos donde aparezca su rol (trip_operator para viajes, user_operator
-    para registros de chofer).
+    eventos donde aparezca su rol o la marca `todos` (audiencia comun).
     """
     doc = {
         "tipo": str(tipo or "")[:40],
@@ -201,9 +212,8 @@ def listar(
             "ttl_dias": TTL_DIAS,
         }
 
-    filtro: dict[str, Any] = {"_id": {"$gt": desde_oid}}
-    if rol and rol != "super_admin":
-        filtro["roles"] = rol
+    filtro = _filtro_por_rol(rol)
+    filtro["_id"] = {"$gt": desde_oid}
 
     docs: list[dict] = []
     if coleccion is not None:

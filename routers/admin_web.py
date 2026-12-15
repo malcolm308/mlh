@@ -406,7 +406,10 @@ async def revisar_viajes_huerfanos(_: dict = Depends(require_api_key)):
                 "precio": viaje.get("precio_estimado"),
                 "tipo_vehiculo": viaje.get("vehicle_type"),
             },
-            roles=["trip_operator"],
+            # Los viajes criticos son tarea de TODOS los administradores: el
+            # aviso no se limita a un rol. `todos` lo ve cualquier operador y
+            # el super_admin (que ya ve todo).
+            roles=["todos"],
         )
 
     return {
@@ -825,8 +828,8 @@ async def leer_eventos(
 
     Sin `desde` devuelve solo el puntero actual: abrir el panel (o pulsar F5)
     no debe disparar avisos de eventos viejos. `super_admin` ve todos; los
-    demas roles solo los que les correspondan (viajes para `trip_operator`,
-    registros para `user_operator`).
+    operadores ven los eventos de su rol y los marcados como `todos` (los
+    viajes criticos, que atiende cualquier administrador).
     """
     return eventos_admin.listar(
         desde=desde,

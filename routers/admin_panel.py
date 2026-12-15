@@ -27,9 +27,9 @@ import psycopg2
 import psycopg2.extras
 from bson import ObjectId
 
-from routers.admin_roles import (ROLES_VALIDOS, REQUIERE_OPERADOR_REGISTROS,
+from routers.admin_roles import (REQUIERE_OPERADOR_REGISTROS,
                                  REQUIERE_OPERADOR_VIAJES, ROL_SUPER,
-                                 REQUIERE_SUPER, SUPER_EMAIL)
+                                 REQUIERE_SUPER, SUPER_EMAIL, rol_efectivo)
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel
 
@@ -260,7 +260,10 @@ def _validar_admin_nuevo(datos: AdminNuevoIn, creado_por_email: str = "",
     # "solo existe un super_admin" seria una promesa de papel. EXCEPCION
     # controlada: el propio super (SUPER_EMAIL) puede crear OTRO super_admin,
     # p. ej. para cambiar su propio correo de acceso.
-    ROLES_CREATIVOS = ("trip_operator", "user_operator", "wallet_operator")
+    #
+    # Los viajes criticos ya no tienen rol propio: los maneja cualquier
+    # operador, asi que solo quedan dos areas (registros y cartera).
+    ROLES_CREATIVOS = ("user_operator", "wallet_operator")
     creado_por_super = (creado_por_email or "").strip().lower() == SUPER_EMAIL \
         or (creado_por_rol or "").strip().lower() == ROL_SUPER
     rol_super_solicitado = rol == ROL_SUPER
@@ -365,7 +368,9 @@ async def listar_administradores(admin: dict = Depends(REQUIERE_SUPER)):
                 "nombre": a.get("nombre", ""),
                 "email": a.get("email", ""),
                 "telefono": a.get("telefono", ""),
-                "rol": a.get("rol", "admin"),
+                # Un `trip_operator` viejo se pinta ya como el rol que hereda
+                # sus permisos; el login lo corrige en la base.
+                "rol": rol_efectivo(a.get("rol", "admin")),
                 "created_at": a["created_at"].isoformat()
                 if isinstance(a.get("created_at"), datetime) else None,
             }
@@ -513,8 +518,9 @@ def require_admin_super():  # mantenido aqui por el import legacy del panel
 async def perfil_admin(admin: dict = Depends(require_admin)):
     """Perfil del administrador que entra: email y rol para el panel.
 
-    Backfill del super: si la cuenta es la del super vigente sabado oleh
-    campo rol, se asigna en el momento, sin script de migracion.
+    Backfill del super: si la cuenta es la del super vigente y no tiene el
+    campo rol, se asigna en el momento, sin script de migracion. Los roles
+    retirados (`trip_operator`) se traducen y se guardan ya corregidos.
     """
     if admin["email"].strip().lower() == SUPER_EMAIL and \
             (admin.get("rol") or "").strip().lower() != ROL_SUPER:
@@ -522,7 +528,13 @@ async def perfil_admin(admin: dict = Depends(require_admin)):
             {"email": admin["email"]},
             {"$set": {"rol": ROL_SUPER, "updated_at": datetime.utcnow()}})
         admin["rol"] = ROL_SUPER
-    return {"email": admin["email"], "rol": admin.get("rol") or "",
+    rol = rol_efectivo(admin.get("rol"))
+    if rol != (admin.get("rol") or "").strip().lower():
+        # Cuenta con un rol que ya no existe: se deja migrada en la base.
+        admin_coleccion.update_one(
+            {"email": admin["email"]},
+            {"$set": {"rol": rol, "updated_at": datetime.utcnow()}})
+    return {"email": admin["email"], "rol": rol,
             "nombre": (admin_coleccion.find_one({"email": admin["email"]},
                                                 {"nombre": 1}) or {}).get("nombre")}
 
