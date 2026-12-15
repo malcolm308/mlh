@@ -185,7 +185,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('Subtotal'), findsOneWidget);
-    expect(find.text('Descuento Referido'), findsOneWidget);
+    expect(find.text('Descuento por referido'), findsOneWidget);
     expect(find.text('Saldo Promocional'), findsOneWidget);
     expect(find.text('A pagar por Transferencia'), findsOneWidget);
 

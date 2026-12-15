@@ -39,16 +39,18 @@ class ApiConfig {
   /// que siguen yendo a Render. En produccion se deja vacio.
   static const String otaBaseUrl = String.fromEnvironment('OTA_BASE_URL');
 
-  /// Enlace corto de descarga que se comparte por WhatsApp. El backend lo
-  /// redirige (302) al APK `arm64-v8a` de `/static`, el que usa casi todo
-  /// telefono: pesa ~34 MB frente a los ~60 MB del APK universal. Al ser del
-  /// propio backend no depende de acortadores externos que fallaban o metian
-  /// paginas intermedias con publicidad.
-  static const String appDownloadUrl = '$baseUrl/c64';
+  /// Enlace que se comparte por WhatsApp para instalar la app del pasajero.
+  ///
+  /// La app se distribuye **solo por Google Play**: apunta directo a la ficha
+  /// oficial, sin acortadores ni paginas intermedias. Play elige el APK/ABB
+  /// correcto para cada telefono y gestiona las actualizaciones.
+  static const String appDownloadUrl =
+      'https://play.google.com/store/apps/details'
+      '?id=com.taxirapid.taxi_client&pcampaignid=web_share';
 
-  /// Enlace corto del APK `armeabi-v7a` (32 bits) para telefonos antiguos que
-  /// rechazan el de 64 bits con "paquete no valido" (por ejemplo un Samsung A02).
-  static const String appDownloadUrl32 = '$baseUrl/c32';
+  /// Se conserva por compatibilidad con el mensaje antiguo: ya no hay un
+  /// enlace aparte de 32 bits, Play sirve la variante adecuada a cada equipo.
+  static const String appDownloadUrl32 = appDownloadUrl;
 
   /// Build destinado a Google Play (`--dart-define=PLAY_STORE_BUILD=true`).
   ///
