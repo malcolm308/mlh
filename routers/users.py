@@ -16,7 +16,7 @@ from db.Administración.auth import verify_token as verify_admin_token
 from db.Cliente.connection import cliente_db
 from services.codigos_referido import asegurar_codigo
 from routers.admin_roles import REQUIERE_OPERADOR_REGISTROS, REQUIERE_SUPER
-from routers.Solicitud_de_viajes_v4 import _telefono_visible
+from services.telefono import formato_telefono
 
 logger = logging.getLogger(__name__)
 
@@ -139,10 +139,11 @@ def _cliente_publico(d: dict) -> dict:
         "nombre": " ".join(x for x in (d.get("Nombre"),
                                       d.get("Apellidos")) if x).strip(),
         "email": d.get("email"),
-        # Telefono con prefijo internacional (`+53 59295207`), igual que en los
-        # historiales: en la base conviven formatos distintos y sin normalizar
-        # la tabla del panel mostraba numeros sueltos sin el +53.
-        "telefono": _telefono_visible(
+        # Telefono con prefijo internacional (`+53 59295207`), respetando el
+        # prefijo que traiga cada registro; sin prefijo y 8 digitos es local
+        # cubano. En la base conviven formatos distintos y sin normalizar la
+        # tabla del panel mostraba numeros sueltos sin el +53.
+        "telefono": formato_telefono(
             d.get("numero_de_telefono") or d.get("phone")),
         "enable": _activo(d.get("Enable")),
         "eliminado": bool(d.get("eliminado")),

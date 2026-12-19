@@ -35,6 +35,7 @@ from routers.promociones import calcular_descuento_cliente, coeficiente_por_dist
 from routers.campana_promocional import (  # noqa
     bono_promocional, saldo_promocional_vigente)
 from routers.garaje import tipo_vehiculo_activo_de, vehiculo_activo_de
+from services.telefono import formato_telefono
 from decimal import Decimal, ROUND_HALF_UP
 from bson import ObjectId
 from pymongo import MongoClient
@@ -3923,45 +3924,10 @@ def _buscar_por_telefono(coleccion, telefono):
 def _telefono_visible(valor) -> Optional[str]:
     """Telefono con prefijo internacional para los historiales.
 
-    Los telefonos vienen de Mongo sin formato homogeneo. Se dejan siempre en
-    la forma '+53 59295207' (o '+1 3051234567') para que el identificador de
-    los historiales sea el telefono y nunca el correo.
+    La logica vive en `services.telefono.formato_telefono` (la comparten los
+    historiales, la billetera y la tabla de clientes del panel).
     """
-    if valor is None:
-        return None
-    texto = str(valor).strip()
-    if not texto:
-        return None
-    limpio = "".join(c for c in texto if c.isdigit() or c == "+")
-    if limpio.startswith("00"):
-        limpio = "+" + limpio[2:]
-    elif limpio.startswith("0") and len(limpio) > 8:
-        # Marcacion nacional con 0 delante (053 59295207): no es un prefijo.
-        limpio = limpio.lstrip("0")
-    if not limpio:
-        return None
-    if not limpio.startswith("+"):
-        # Cuba: 8 digitos locales o 53 + 8 digitos sin el '+'.
-        if len(limpio) == 8:
-            limpio = "+53" + limpio
-        elif limpio.startswith("53") and len(limpio) > 8:
-            limpio = "+" + limpio
-        else:
-            limpio = "+" + limpio
-    digitos = limpio[1:]
-    if len(digitos) > 8:
-        # Los numeros cubanos tienen 8 digitos locales (+53 59295207) y los de
-        # EE. UU. 10 (+1 3051234567); se separan por pais para no partir mal el
-        # numero con un prefijo inventado.
-        if digitos.startswith("53") and len(digitos) == 10:
-            return "+53 %s" % digitos[2:]
-        if digitos.startswith("1") and len(digitos) == 11:
-            return "+1 %s" % digitos[1:]
-        # Otro prefijo de pais (1 a 3 digitos) frente a un local de 8.
-        prefijo = digitos[:len(digitos) - 8] if len(digitos) - 8 <= 3 else "53"
-        resto = digitos[len(prefijo):]
-        return "+%s %s" % (prefijo, resto)
-    return limpio
+    return formato_telefono(valor)
 
 
 def _driver_vehicle_type(doc: dict) -> Optional[str]:

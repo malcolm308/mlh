@@ -22,6 +22,122 @@ TELEFONOS_DE_RELLENO = {"00000000", "11111111", "12345678", "99999999"}
 # Cuba: 8 digitos. Con el pais delante son 10, y con el 0 inicial 11.
 LARGO_NACIONAL = 8
 
+# Prefijos telefonicos internacionales (codigos de pais E.164). Se usan solo
+# para mostrar un numero que llega sin separador entre pais y local, por
+# ejemplo "+5359295207" o "+34612345678"; nunca se inventa un pais que no este
+# registrado en el numero.
+PREFIJOS_PAIS = frozenset({
+    "1", "7",
+    "20", "27",
+    "30", "31", "32", "33", "34", "36", "39",
+    "40", "41", "43", "44", "45", "46", "47", "48", "49",
+    "51", "52", "53", "54", "55", "56", "57", "58",
+    "60", "61", "62", "63", "64", "65", "66",
+    "81", "82", "84", "86",
+    "90", "91", "92", "93", "94", "95", "98",
+    "211", "212", "213", "216", "218",
+    "220", "221", "222", "223", "224", "225", "226", "227", "228", "229",
+    "230", "231", "232", "233", "234", "235", "236", "237", "238", "239",
+    "240", "241", "242", "243", "244", "245", "246", "247", "248", "249",
+    "250", "251", "252", "253", "254", "255", "256", "257", "258",
+    "260", "261", "262", "263", "264", "265", "266", "267", "268", "269",
+    "290", "291", "297", "298", "299",
+    "350", "351", "352", "353", "354", "355", "356", "357", "358", "359",
+    "370", "371", "372", "373", "374", "375", "376", "377", "378",
+    "380", "381", "382", "383", "385", "386", "387", "389",
+    "420", "421", "423",
+    "500", "501", "502", "503", "504", "505", "506", "507", "508", "509",
+    "590", "591", "592", "593", "594", "595", "596", "597", "598", "599",
+    "670", "672", "673", "674", "675", "676", "677", "678", "679",
+    "680", "681", "682", "683", "685", "686", "687", "688", "689",
+    "690", "691", "692", "696",
+    "850", "852", "853", "855", "856",
+    "880", "886",
+    "960", "961", "962", "963", "964", "965", "966", "967", "968",
+    "970", "971", "972", "973", "974", "975", "976", "977",
+    "992", "993", "994", "995", "996", "998",
+})
+
+
+def _solo_digitos(texto: Any) -> str:
+    return "".join(ch for ch in str(texto or "") if ch.isdigit())
+
+
+def _separar_prefijo(digitos: str) -> tuple[str, str]:
+    """Parte un numero internacional sin separador en (prefijo, resto)."""
+    for largo in (3, 2, 1):
+        if len(digitos) > largo and digitos[:largo] in PREFIJOS_PAIS:
+            return digitos[:largo], digitos[largo:]
+    return "", digitos
+
+
+def formato_telefono(raw: Any) -> Optional[str]:
+    """Telefono para mostrar respetando el prefijo internacional registrado.
+
+    La base guarda el numero como lo escribio cada persona (`59295207`,
+    `+5359295207`, `+34 612 345 678`, `+1 305-123-4567`...). El prefijo que
+    traiga el registro se conserva tal cual; solo se pone un espacio entre el
+    prefijo y el resto de los digitos para leerlo comodo:
+
+        "59295207"        -> "+53 59295207"   (local cubano sin prefijo)
+        "+5359295207"     -> "+53 59295207"
+        "+34 612 345 678" -> "+34 612345678"
+        "+52 55 1234 5678" -> "+52 5512345678"
+        "+1 305-123-4567" -> "+1 3051234567"
+
+    Nunca se cambia un prefijo registrado por +53: el +53 solo se agrega a los
+    numeros de 8 digitos que vienen sin prefijo (locales cubanos).
+    """
+    if raw is None:
+        return None
+    texto = str(raw).strip()
+    if not texto:
+        return None
+
+    es_internacional = texto.startswith("+") or texto.startswith("00")
+    if texto.startswith("+"):
+        cuerpo = texto[1:].strip()
+    elif texto.startswith("00"):
+        cuerpo = texto[2:].strip()
+    else:
+        cuerpo = texto
+
+    if es_internacional:
+        # Si el registro separa el prefijo ("+53 59295207", "+1 (305)..."),
+        # ese primer grupo es el prefijo tal cual lo escribio la persona.
+        coincidencia = re.match(r"^(\d{1,3})(\D+)", cuerpo)
+        if coincidencia:
+            resto = _solo_digitos(cuerpo[coincidencia.end():])
+            if resto:
+                return "+%s %s" % (coincidencia.group(1), resto)
+        digitos = _solo_digitos(cuerpo)
+        if not digitos:
+            return None
+        if len(digitos) <= 8:
+            return "+" + digitos
+        prefijo, resto = _separar_prefijo(digitos)
+        if not prefijo:
+            return "+" + digitos
+        return "+%s %s" % (prefijo, resto)
+
+    digitos = _solo_digitos(cuerpo)
+    if not digitos:
+        return None
+    if digitos.startswith("0") and len(digitos) > LARGO_NACIONAL:
+        # Marcacion nacional con 0 delante (053 59295207): no es un prefijo.
+        digitos = digitos.lstrip("0")
+    if len(digitos) == LARGO_NACIONAL:
+        # Local cubano sin prefijo: el +53 es el unico que se agrega.
+        return "+53 %s" % digitos
+    if len(digitos) > LARGO_NACIONAL:
+        if digitos.startswith("53") and len(digitos) == LARGO_NACIONAL + 2:
+            return "+53 %s" % digitos[2:]
+        prefijo, resto = _separar_prefijo(digitos)
+        if prefijo:
+            return "+%s %s" % (prefijo, resto)
+        return "+" + digitos
+    return digitos
+
 
 def normalizar_telefono(raw: Any) -> str:
     """Deja solo los digitos y quita el prefijo de Cuba.

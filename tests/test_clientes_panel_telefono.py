@@ -14,6 +14,7 @@ import unittest
 from bson import ObjectId
 
 from routers import users
+from services.telefono import formato_telefono
 
 
 class _FakeCursor:
@@ -75,22 +76,37 @@ class TestTelefonoVisible(unittest.TestCase):
 
     def test_formatos_que_llegan_de_la_base(self):
         casos = {
+            # Sin prefijo y 8 digitos: local cubano.
             "59295207": "+53 59295207",
+            "05359295207": "+53 59295207",
+            "+53 5929 5207": "+53 59295207",
+            # Prefijos que traiga cada registro se respetan tal cual.
             "+5359295207": "+53 59295207",
             "5359295207": "+53 59295207",
-            "+53 5929 5207": "+53 59295207",
+            "0053 59295207": "+53 59295207",
             "+53 59295207": "+53 59295207",
-            "05359295207": "+53 59295207",
             "(53) 592-952.07": "+53 59295207",
             "+1 3051234567": "+1 3051234567",
+            "+1 (305) 123-4567": "+1 3051234567",
+            "+1 305-123-4567": "+1 3051234567",
+            "13051234567": "+1 3051234567",
+            "+34 612 345 678": "+34 612345678",
+            "+34612345678": "+34 612345678",
+            "34612345678": "+34 612345678",
+            "+52 55 1234 5678": "+52 5512345678",
+            "+525512345678": "+52 5512345678",
+            "+44 7700 900123": "+44 7700900123",
+            "+447700900123": "+44 7700900123",
+            "+211 921 234 567": "+211 921234567",
+            "+880 1712 345678": "+880 1712345678",
         }
         for crudo, esperado in casos.items():
             with self.subTest(crudo=crudo):
-                self.assertEqual(users._telefono_visible(crudo), esperado)
+                self.assertEqual(formato_telefono(crudo), esperado)
 
     def test_vacio_o_none(self):
-        self.assertIsNone(users._telefono_visible(None))
-        self.assertIsNone(users._telefono_visible("   "))
+        self.assertIsNone(formato_telefono(None))
+        self.assertIsNone(formato_telefono("   "))
 
 
 class TestClientePublico(unittest.TestCase):
@@ -112,6 +128,20 @@ class TestClientePublico(unittest.TestCase):
             "phone": "5359295208",
         })
         self.assertEqual(fila["telefono"], "+53 59295208")
+
+    def test_respeta_el_prefijo_registrado_de_cada_cliente(self):
+        fila = users._cliente_publico({
+            "_id": ObjectId(),
+            "Nombre": "John",
+            "numero_de_telefono": "+1 305-123-4567",
+        })
+        self.assertEqual(fila["telefono"], "+1 3051234567")
+        fila = users._cliente_publico({
+            "_id": ObjectId(),
+            "Nombre": "María",
+            "numero_de_telefono": "+34 612 345 678",
+        })
+        self.assertEqual(fila["telefono"], "+34 612345678")
 
     def test_sin_telefono_queda_none(self):
         fila = users._cliente_publico({"_id": ObjectId(), "Nombre": "Eva"})
