@@ -3935,6 +3935,9 @@ def _telefono_visible(valor) -> Optional[str]:
     limpio = "".join(c for c in texto if c.isdigit() or c == "+")
     if limpio.startswith("00"):
         limpio = "+" + limpio[2:]
+    elif limpio.startswith("0") and len(limpio) > 8:
+        # Marcacion nacional con 0 delante (053 59295207): no es un prefijo.
+        limpio = limpio.lstrip("0")
     if not limpio:
         return None
     if not limpio.startswith("+"):
@@ -3947,7 +3950,14 @@ def _telefono_visible(valor) -> Optional[str]:
             limpio = "+" + limpio
     digitos = limpio[1:]
     if len(digitos) > 8:
-        # Prefijo de pais de 1 a 3 digitos: se separa para leerlo comodo.
+        # Los numeros cubanos tienen 8 digitos locales (+53 59295207) y los de
+        # EE. UU. 10 (+1 3051234567); se separan por pais para no partir mal el
+        # numero con un prefijo inventado.
+        if digitos.startswith("53") and len(digitos) == 10:
+            return "+53 %s" % digitos[2:]
+        if digitos.startswith("1") and len(digitos) == 11:
+            return "+1 %s" % digitos[1:]
+        # Otro prefijo de pais (1 a 3 digitos) frente a un local de 8.
         prefijo = digitos[:len(digitos) - 8] if len(digitos) - 8 <= 3 else "53"
         resto = digitos[len(prefijo):]
         return "+%s %s" % (prefijo, resto)

@@ -16,6 +16,7 @@ from db.Administración.auth import verify_token as verify_admin_token
 from db.Cliente.connection import cliente_db
 from services.codigos_referido import asegurar_codigo
 from routers.admin_roles import REQUIERE_OPERADOR_REGISTROS, REQUIERE_SUPER
+from routers.Solicitud_de_viajes_v4 import _telefono_visible
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,11 @@ def _cliente_publico(d: dict) -> dict:
         "nombre": " ".join(x for x in (d.get("Nombre"),
                                       d.get("Apellidos")) if x).strip(),
         "email": d.get("email"),
-        "telefono": d.get("numero_de_telefono") or d.get("phone"),
+        # Telefono con prefijo internacional (`+53 59295207`), igual que en los
+        # historiales: en la base conviven formatos distintos y sin normalizar
+        # la tabla del panel mostraba numeros sueltos sin el +53.
+        "telefono": _telefono_visible(
+            d.get("numero_de_telefono") or d.get("phone")),
         "enable": _activo(d.get("Enable")),
         "eliminado": bool(d.get("eliminado")),
         "viajes": int(d.get("viajes_completados") or 0),
@@ -181,6 +186,14 @@ async def buscar_clientes(
             {"Nombre": patron},
             {"Apellidos": patron},
         ]
+        digitos = re.sub(r"\D", "", texto)
+        if len(digitos) >= 7:
+            # El panel muestra el telefono con prefijo (`+53 59295207`) pero en
+            # la base puede estar sin el. Se busca tambien por los ultimos 8
+            # digitos, como en el resto del backend.
+            cola = {"$regex": re.escape(digitos[-8:]) + "$"}
+            filtro["$or"].append({"numero_de_telefono": cola})
+            filtro["$or"].append({"phone": cola})
 
     total = users_coleccion.count_documents(filtro)
     docs = (users_coleccion.find(filtro, {"password": 0, "password_hash": 0})

@@ -46,6 +46,7 @@ from routers.documentos import CAMPOS as CAMPOS_DOCUMENTOS_BASE
 from db.Cliente.connection import cliente_db
 from routers.Solicitud_de_viajes_v4 import (
     _asegurar_columnas_cancelacion,
+    _telefono_visible,
     apply_daily_bonus,
     complete_trip,
     daily_trip_metrics,
@@ -1145,8 +1146,8 @@ def _top_pasajeros(inicio: date, fin: date, limite: int) -> list:
                                                  {"password": 0})
                 if doc:
                     nombre = _nombre_persona(doc)
-                    telefono = (doc.get("numero_de_telefono")
-                                or doc.get("phone"))
+                    telefono = _telefono_visible(
+                        doc.get("numero_de_telefono") or doc.get("phone"))
         except Exception:
             logger.warning("analytics: no se pudo leer el cliente %s", cid,
                            exc_info=True)
