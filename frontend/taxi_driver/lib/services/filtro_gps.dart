@@ -74,11 +74,13 @@ class FiltroGps {
 
   /// Ruido del proceso del Kalman, en m² por segundo.
   ///
-  /// Modela cuanto puede haberse movido el coche desde el ultimo fix. 4 m²/s
-  /// da una ganancia en regimen de ~0,3 con 5 m de precision a 1 Hz: el fix
-  /// nuevo corrige de inmediato y el marcador no arrastra el retraso de una
-  /// media movil.
-  static const double _ruidoProcesoM2PorSegundo = 4.0;
+  /// Antes era 4 m²/s: a 1 Hz la ganancia de regimen quedaba en ~0,12–0,29,
+  /// o sea un atraso de 2–5 s (20 m a 36 km/h). El filtro alimentaba la posicion
+  /// que ve el marcador, asi que ese retraso se veia en la calle. Con 800 la
+  /// ganancia queda en ~0,67–0,97 segun precision: el ruido se suaviza lo justo
+  /// y la latencia anadida baja a ~0,1–0,5 s. La reconciliacion fina la hace
+  /// `CinematicaVisual`, que reparte el resto en ~0,5–1 s.
+  static const double _ruidoProcesoM2PorSegundo = 800.0;
 
   LatLng? _posicion;
   DateTime? _instante;

@@ -2128,14 +2128,21 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     if (!mounted || req != _routeReq) return;
     setState(() {
       // Sin ruta recalculada, la de OSRM es la buena y se aplica entera.
+      // Si OSRM falla de forma transitoria (red), se conserva la ultima ruta
+      // valida: dejar `_route` vacia hacia que el marcador perdiera la
+      // geometria y saltara entre modos.
       if (inTripPhase) {
-        _route = toDropoff?.points ?? const [];
-        _tripKm = toDropoff?.distanceKm;
-        _tripMin = toDropoff?.durationMinutes;
+        if (toDropoff != null) {
+          _route = toDropoff.points;
+          _tripKm = toDropoff.distanceKm;
+          _tripMin = toDropoff.durationMinutes;
+        }
       } else {
-        _routeToPickup = toPickup?.points ?? const [];
-        _toPickupKm = toPickup?.distanceKm;
-        _toPickupMin = toPickup?.durationMinutes;
+        if (toPickup != null) {
+          _routeToPickup = toPickup.points;
+          _toPickupKm = toPickup.distanceKm;
+          _toPickupMin = toPickup.durationMinutes;
+        }
       }
     });
     // Sin geometria de calles no se dibuja nada: una recta entre extremos
@@ -3256,19 +3263,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         return;
       }
 
-      final pts = await widget.api.getTripRoute(trip.tripId);
-      if (!mounted) return;
-      // Esta es la ruta que el backend tiene GUARDADA para el viaje: la original
-      // de la recogida al destino, no la que el conductor lleva deambulando. Es
-      // un segundo escritor de `_route` distinto de `_refreshRoutes`, y con el
-      // sondeo cada 4 s pisaba la ruta recalculada a los cuatro segundos de
-      // aplicarse: el sintoma de "recalcula y vuelve la original" en la fase de
-      // destino.
-      if (!_rutaEsRecalculada) {
-        setState(() {
-          _route = pts.map((p) => p.point).toList();
-        });
-      }
+      // `GET /trips/{id}/route` devuelve las posiciones RECORRIDAS por Traccar
+      // (terminan en el coche), no la ruta planificada que necesita el
+      // matching: usarla como `_route` hacia que el marcador se clavara en su
+      // ultimo vertice hasta el siguiente refresco. La ruta la mantiene
+      // `_refreshRoutes` (OSRM/recalculada); aqui solo se refresca.
       await _refreshRoutes();
     } catch (_) {
       // Silencioso: la ruta sigue disponible en el próximo tick.

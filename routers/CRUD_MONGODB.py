@@ -177,6 +177,9 @@ class ClienteResponse(BaseModel):
     monto_bono_chofer_campana: Optional[float] = None
     # Titulo/mensaje editable de la campana (viene vacio sin campana vigente).
     titulo_promo: Optional[str] = None
+    # Verificacion del telefono por el bot de Telegram (app de prueba).
+    telefono_verificado: Optional[bool] = False
+    telefono_verificado_at: Optional[Union[str, datetime]] = None
 
     class Config:
         populate_by_name = True
@@ -538,6 +541,7 @@ async def create_cliente(cliente: CLIENTE):
     cliente_dict["referido_por"] = None
     cliente_dict["descuentos_disponibles"] = 0
     cliente_dict["viajes_completados"] = 0
+    cliente_dict["telefono_verificado"] = False
 
     if codigo_invitacion:
         try:

@@ -14,6 +14,8 @@ from tiempo_cuba import CUBA_TZ
 from routers import billetera
 from routers import CRUD_MONGODB
 from routers import Solicitud_de_viajes_v4
+from routers import verificacion_cliente
+from routers import seguimiento
 from routers import admin_panel
 from routers import admin_web
 from routers import promociones
@@ -302,6 +304,8 @@ app.include_router(garaje.router)
 app.include_router(cuenta_chofer.router)
 app.include_router(CRUD_MONGODB.router)
 app.include_router(Solicitud_de_viajes_v4.router)
+app.include_router(verificacion_cliente.router)
+app.include_router(seguimiento.router)
 app.include_router(billetera.router)
 app.include_router(documentos.router)
 app.include_router(pois.router)

@@ -75,6 +75,10 @@ function Compilar-App {
         if (-not [string]::IsNullOrWhiteSpace($env:MAP_STYLE_URL)) {
             $argumentosBuild += ('--dart-define=MAP_STYLE_URL=' + $env:MAP_STYLE_URL)
         }
+        if ($Carpeta -eq 'taxi_client') {
+            # Verificación de teléfono y compartir viaje: solo APK de prueba.
+            $argumentosBuild += '--dart-define=CLIENTE_PRUEBA=true'
+        }
         Invoke-Flutter $argumentosBuild
     }
     finally {

@@ -142,6 +142,9 @@ class NavigationModeService {
   /// Instante (ms) del último log de paso por frame.
   int _ultimoLogCinemMs = 0;
 
+  /// Ultima arista logica registrada, para trazar su confirmacion.
+  int? _ultimaAristaLog;
+
   /// Se apaga en pruebas para que un fix sintético no dispare HTTP real.
   @visibleForTesting
   static bool pedirAnclajeAutomatico = true;
@@ -729,11 +732,13 @@ class NavigationModeService {
   /// pantalla ya publicara la posicion encajada al pasajero.
   void informarRuta(List<LatLng> ruta, {List<LatLng>? rutaParaMatching}) {
     _ruta = List<LatLng>.unmodifiable(ruta);
+    final geometriaAntes = _mapMatching.geometria;
     _mapMatching.actualizarRuta(rutaParaMatching ?? ruta);
-    // La geometria cambio: el encaje guardado pertenece a la ruta vieja. Se
-    // fuerza recalcularlo con el proximo fix (o con el actual, en el proximo
-    // frame). El filtro cinemático recoloca su avance proyectando el punto
-    // actual sobre la polilínea nueva, así no salta al origen del recálculo.
+    final cambioGeometria = !identical(geometriaAntes, _mapMatching.geometria);
+    if (!cambioGeometria) return;
+    // Solo cuando la geometria cambio de verdad: si el mismo route poll se
+    // repite cada 4 s, resetear `_fixAjustado/_fixCinematica` metia un fix
+    // duplicado en la ventana Viterbi y una medicion repetida cada ciclo.
     _fixAjustado = null;
     _fixCinematica = null;
     _cinematica.fijarGeometria(_mapMatching.geometria);
@@ -744,6 +749,10 @@ class NavigationModeService {
   /// Se usa SOLO mientras no hay ruta de viaje. Con ruta, el encaje manda la
   /// geometría del viaje y este valor queda guardado para cuando se acabe.
   void informarAnclajeCalle(AnclajeCalle? anclaje) {
+    // Una respuesta asincrona de un anclaje pedido en modo libre no debe
+    // aplicarse cuando ya hay viaje con ruta: pisaria la geometria de la ruta
+    // con la calle de un anclaje viejo.
+    if (_hayViajeActivo && _mapMatching.tieneRuta) return;
     _anclajeCalle = anclaje;
     if (anclaje == null) {
       _mapMatchingCalle.limpiar();
@@ -757,6 +766,7 @@ class NavigationModeService {
     }
 
     final grafo = anclaje.grafo;
+    var cambioConfig = false;
     if (grafo != null) {
       // Modo libre con malla local: el matcher decide por nodos y `oneway` en
       // vez de encajar a una sola calle. Se reconstruye solo cuando la firma
@@ -771,7 +781,7 @@ class NavigationModeService {
         }
         _geomAnclaje = List<LatLng>.unmodifiable(anclaje.geom);
         _ajusteAnclaje = null;
-        _fixAjustado = null;
+        cambioConfig = true;
       }
     } else if (_geomAnclaje == null ||
         !_mismaGeom(_geomAnclaje!, anclaje.geom) ||
@@ -782,28 +792,16 @@ class NavigationModeService {
       _geomAnclaje = List<LatLng>.unmodifiable(anclaje.geom);
       _firmaGrafoActual = null;
       _ajusteAnclaje = null;
-      _fixAjustado = null;
+      cambioConfig = true;
     }
-    // NO se toma `anclaje.punto` como posición absoluta. Antes el marcador se
-    // congelaba en ese punto hasta que llegaba la respuesta siguiente (5 s o
-    // más) y entonces daba un salto. Ahora se proyecta la posición filtrada
-    // actual sobre la geometría de la calle, así el coche sigue avanzando por
-    // la vía entre respuestas.
-    _posicionAnclada = _calcularPosicionAnclada();
-    _fixAjustado = null;
-    // Una respuesta nueva de Supabase puede mover el objetivo aunque no llegue
-    // ningún fix: se reanima el marcador también en ese caso, pero la
-    // reconciliación es suave (no salta al punto nuevo).
-    final fix = _fix;
-    final ajuste = _ajusteAnclaje;
-    if (fix != null && ajuste != null) {
-      _matchingActual = _mapMatchingCalle;
-      _ajusteActual = ajuste;
-      _aplicarCinematica(ajuste, dtFix: 0);
-      _fixCinematica = fix;
-    }
+    if (!cambioConfig) return;
+    // No se re-ajusta el matcher ni se aplica cinematica aqui con la posicion
+    // vieja: `_alRecibirFix` ya alimento el fix actual a `_mapMatchingCalle` y
+    // repetirlo metia FixTraza duplicadas en la ventana Viterbi. El proximo
+    // fix (<= 1 s) usa la configuracion nueva; mientras tanto `CinematicaVisual`
+    // cruza el nodo con velocidad+rumbo en vez de clavarse.
+    _posicionAnclada = _posicionFiltrada;
     _registrarMatch(_mapMatchingCalle);
-    if (_posicionAnclada != null) _iniciarTicker();
     notificar();
   }
 
@@ -1068,6 +1066,10 @@ class NavigationModeService {
     // ganancia y motivo de descarte.
     final kalman = _filtroGps.ultimoDiagnostico;
     if (kalman != null) {
+      final k = kalman.ganancia;
+      final latenciaFiltroMs = (k > 0 && k < 1 && kalman.dtSegundos > 0)
+          ? (kalman.dtSegundos * (1 - k) / k * 1000).round()
+          : 0;
       TrazaFichero.instancia.escribir(
         '[NAV] kalman '
         'crudo=${kalman.crudo.latitude.toStringAsFixed(6)},'
@@ -1078,6 +1080,7 @@ class NavigationModeService {
         'dt=${kalman.dtSegundos.toStringAsFixed(2)} '
         'd=${kalman.distanciaMetros.toStringAsFixed(1)} '
         'k=${kalman.ganancia.toStringAsFixed(2)} '
+        'latenciaFiltroMs=$latenciaFiltroMs '
         'descartado=${kalman.descartado} motivo=${kalman.motivo}',
       );
     }
@@ -1462,7 +1465,7 @@ class NavigationModeService {
   void _aplicarCinematica(PuntoRuta ajuste, {required double dtFix}) {
     final matching = _matchingActual ?? _mapMatching;
     final enRuta = ajuste.enRuta && matching.tieneRuta;
-    final geometria = enRuta ? matching.geometria : const <LatLng>[];
+    final geometria = matching.tieneRuta ? matching.geometria : const <LatLng>[];
     final avance = enRuta
         ? matching.avanceDe(ajuste.tramo, ajuste.fraccion)
         : null;
@@ -1474,6 +1477,7 @@ class NavigationModeService {
           )
         : 0.0;
 
+    final visualAntes = _cinematica.posicion;
     final lectura = _heading.leer();
     final diagnostico = _cinematica.aplicarMedicion(
       medida: enRuta ? ajuste.posicion : posicionAnclada,
@@ -1485,7 +1489,32 @@ class NavigationModeService {
       geometria: geometria,
     );
     if (diagnostico != null) {
-      TrazaFichero.instancia.escribir('[NAV] ${diagnostico.toString()}');
+      final visualDespues = _cinematica.posicion;
+      final pasoVisual = (visualAntes != null && visualDespues != null)
+          ? LocationService.distanceBetween(visualAntes, visualDespues)
+          : 0.0;
+      final diagMatch = matching.ultimoDiagnosticoMatch;
+      TrazaFichero.instancia.escribir(
+        '[NAV] ${diagnostico.toString()} '
+        'tMs=$_ahoraMs '
+        'pasoVisualM=${pasoVisual.toStringAsFixed(2)} '
+        'distFinGeom=${_cinematica.distanciaFinGeomM.isFinite ? _cinematica.distanciaFinGeomM.toStringAsFixed(1) : '?'} '
+        'modoPose=${_cinematica.modoPose} '
+        'extraNodoM=${_cinematica.extraM.toStringAsFixed(1)} '
+        'congeladoLogica=${diagMatch?.congelado == true} '
+        'arista=${diagMatch?.edgeId ?? -1} '
+        'calle=${diagMatch?.nombreCalle ?? '?'}',
+      );
+      final aristaActual = diagMatch?.edgeId;
+      if (aristaActual != null && aristaActual != _ultimaAristaLog) {
+        _ultimaAristaLog = aristaActual;
+        TrazaFichero.instancia.escribir(
+          '[NAV] aristaConfirmada tMs=$_ahoraMs edge=$aristaActual '
+          'calle=${diagMatch?.nombreCalle ?? '?'} '
+          'posterior=${diagMatch?.posterior.toStringAsFixed(2) ?? '?'} '
+          'matcher=${diagMatch?.matcher ?? '?'}',
+        );
+      }
     }
   }
 
@@ -1505,6 +1534,8 @@ class NavigationModeService {
       'pasoMedio=${_cinematica.pasoMedioFrameM.toStringAsFixed(2)} '
       'pasoMin=${_cinematica.pasoMinimoFrameM.toStringAsFixed(3)} '
       'congelado=${_cinematica.congelado} '
+      'modoPose=${_cinematica.modoPose} '
+      'distFinGeom=${_cinematica.distanciaFinGeomM.isFinite ? _cinematica.distanciaFinGeomM.toStringAsFixed(1) : '?'} '
       'geom=${_cinematica.enGeometria}',
     );
   }

@@ -103,11 +103,18 @@ class CinematicaVisual {
   double? _rumbo;
 
   bool _enGeometria = false;
+  bool _usaAvanceGeometria = true;
   List<LatLng> _geom = const <LatLng>[];
   List<double> _acum = const <double>[];
   double _s = 0;
   double _lateral = 0;
   double _lateralObjetivo = 0;
+
+  /// Cruce de nodo: metros avanzados por vector velocidad+rumbo despues de
+  /// llegar al final de la geometria vigente mientras el matcher confirma la
+  /// siguiente calle. La pose NUNCA se clampa en el vertice.
+  double _extraM = 0;
+  bool _cruzaNodo = false;
 
   /// Metros pendientes de corrección en el sentido de avance (positivo) o
   /// hacia atrás (solo sin geometría y tras incoherencia persistente).
@@ -142,6 +149,25 @@ class CinematicaVisual {
   double get avanceM => _s;
   double get lateralM => _lateral;
 
+  /// `true` si la pose salio del final de la geometria vieja y cruza el nodo
+  /// con el vector velocidad+rumbo hasta que llegue la geometria nueva.
+  bool get cruzandoNodo => _cruzaNodo;
+
+  /// Metros recorridos en modo cruce desde el final de la geometria vigente.
+  double get extraM => _extraM;
+
+  /// Metros que faltan hasta el final de la geometria vigente (solo diagnostico).
+  double get distanciaFinGeomM =>
+      _enGeometria && _acum.isNotEmpty ? (_acum.last - _s).clamp(0.0, 1e9) : double.infinity;
+
+  /// `geometria`, `cruce` o `vector` (para los logs de auditoria).
+  String get modoPose {
+    if (!_enGeometria || _acum.isEmpty) return 'vector';
+    if (_cruzaNodo) return 'cruce';
+    if (!_usaAvanceGeometria) return 'vector';
+    return 'geometria';
+  }
+
   /// Distancia media recorrida por frame en la última ventana de 1 s.
   double get pasoMedioFrameM => _pasoMedioUltimo;
 
@@ -170,6 +196,9 @@ class CinematicaVisual {
     _innovLat = 0;
     _retrasoS = 0;
     _fixesAtras = 0;
+    _extraM = 0;
+    _cruzaNodo = false;
+    _usaAvanceGeometria = true;
     _reiniciarVentana();
     _pasoMedioUltimo = 0;
     _pasoMinimoUltimo = 0;
@@ -188,6 +217,9 @@ class CinematicaVisual {
     _lateralObjetivo = 0;
     _correccionLong = 0;
     _correccionLat = 0;
+    _extraM = 0;
+    _cruzaNodo = false;
+    _usaAvanceGeometria = true;
     _tiempoDesdeFixS = 0;
   }
 
@@ -199,14 +231,20 @@ class CinematicaVisual {
   void fijarGeometria(List<LatLng> geom) {
     if (geom.length < 2) {
       _enGeometria = false;
+      _usaAvanceGeometria = true;
       _geom = const <LatLng>[];
       _acum = const <double>[];
+      _extraM = 0;
+      _cruzaNodo = false;
       return;
     }
     if (identical(_geom, geom)) return;
     _geom = geom;
     _acum = _acumulada(geom);
     _enGeometria = true;
+    _usaAvanceGeometria = true;
+    _extraM = 0;
+    _cruzaNodo = false;
     final p = _posicion;
     if (p != null && _acum.isNotEmpty) {
       final proj = _proyectar(p);
@@ -240,6 +278,20 @@ class CinematicaVisual {
     List<LatLng>? geometria,
   }) {
     if (geometria != null) fijarGeometria(geometria);
+    final usabaAvance = _usaAvanceGeometria;
+    _usaAvanceGeometria =
+        _enGeometria && avance != null && _acum.isNotEmpty;
+    if (_usaAvanceGeometria && !usabaAvance && _posicion != null) {
+      // Veníamos avanzando en modo vector (enRuta=false transitorio) y la
+      // misma geometría sigue siendo la vigente: recolocar el avance sobre
+      // ella en vez de saltar al punto viejo.
+      final proj = _proyectar(_posicion!);
+      _s = proj.$1.clamp(0.0, _acum.last);
+      _lateral = proj.$2;
+      _lateralObjetivo = proj.$2.clamp(-lateralMaximoM, lateralMaximoM);
+      _extraM = 0;
+      _cruzaNodo = false;
+    }
 
     final intervalo = dtFix > 0.05
         ? dtFix.clamp(0.05, 10.0)
@@ -278,36 +330,48 @@ class CinematicaVisual {
 
     final usaGeometria = _enGeometria && avance != null && _acum.isNotEmpty;
     if (usaGeometria) {
-      final sGps = avance.clamp(0.0, _acum.last);
-      final innov = sGps - _s;
-      _innovLong = innov;
-      _innovLat = lateral - _lateralObjetivo;
-
-      // Un fix de hace uno o dos segundos está detrás de la predicción. Ese
-      // retraso esperado NO se corrige hacia atrás: el marcador ya compensa la
-      // latencia avanzando. Solo se frena si el pronóstico se pasa de largo.
-      final ventanaRetraso = math.min(2.5, math.max(1.0, intervalo) * 2.0);
-      final esperado = -_v * ventanaRetraso;
-      final margen = math.max(3.0, _v * 0.4);
-      if (innov >= 0) {
-        _correccionLong = math.min(innov, correccionMaximaM);
-        _fixesAtras = 0;
-      } else if (innov >= esperado - margen) {
+      if (_cruzaNodo) {
+        // Ya pasamos el final de la geometria vieja: el avance lo lleva el
+        // vector velocidad+rumbo de `avanzar()`. No se frena la velocidad por
+        // una innovacion calculada contra el ultimo punto viejo.
+        _innovLong = 0;
+        _innovLat = lateral - _lateralObjetivo;
         _correccionLong = 0;
         _fixesAtras = 0;
       } else {
-        // Pronóstico por delante de lo que explica el retraso: se frena, no se
-        // retrocede. El progreso sobre la ruta es monótono por contrato.
-        _correccionLong = 0;
-        final exceso = innov - (esperado - margen);
-        _v = math.max(0.0, _v + exceso / math.max(intervalo, 0.5));
-        _fixesAtras++;
+        final sGps = avance.clamp(0.0, _acum.last);
+        final innov = sGps - _s;
+        _innovLong = innov;
+        _innovLat = lateral - _lateralObjetivo;
+
+        // Un fix de hace uno o dos segundos está detrás de la predicción. Ese
+        // retraso esperado NO se corrige hacia atrás: el marcador ya compensa la
+        // latencia avanzando. Solo se frena si el pronóstico se pasa de largo.
+        final ventanaRetraso = math.min(2.5, math.max(1.0, intervalo) * 2.0);
+        final esperado = -_v * ventanaRetraso;
+        final margen = math.max(3.0, _v * 0.4);
+        if (innov >= 0) {
+          _correccionLong = math.min(innov, correccionMaximaM);
+          _fixesAtras = 0;
+        } else if (innov >= esperado - margen) {
+          _correccionLong = 0;
+          _fixesAtras = 0;
+        } else {
+          // Pronóstico por delante de lo que explica el retraso: se frena, no se
+          // retrocede. El progreso sobre la ruta es monótono por contrato.
+          _correccionLong = 0;
+          final exceso = innov - (esperado - margen);
+          _v = math.max(0.0, _v + exceso / math.max(intervalo, 0.5));
+          _fixesAtras++;
+        }
       }
 
       _lateralObjetivo = lateral.clamp(-lateralMaximoM, lateralMaximoM);
       _retrasoS = _emaRetraso(
         _retrasoS,
-        innov < 0 ? (-innov / math.max(_v, 0.5)).clamp(0.0, 3.0) : 0.0,
+        _innovLong < 0
+            ? (-_innovLong / math.max(_v, 0.5)).clamp(0.0, 3.0)
+            : 0.0,
       );
     } else {
       final (dx, dy) = _deltaMetros(anterior, medida);
@@ -377,12 +441,51 @@ class CinematicaVisual {
     if (_v < 0.02) _v = 0;
     if (rumbo != null && _v > velocidadParadaMps) _rumbo = _normalizar(rumbo);
 
-    if (_enGeometria && _acum.isNotEmpty) {
+    if (_enGeometria &&
+        _usaAvanceGeometria &&
+        _acum.isNotEmpty &&
+        _acum.last > 0.01) {
       final paso = _pasoLongitudinal(pasoDt, _v * pasoDt);
-      _s = (_s + paso).clamp(0.0, _acum.last);
-      final kLat = 1 - math.exp(-pasoDt / tauLateralS);
-      _lateral += (_lateralObjetivo - _lateral) * kLat;
-      _posicion = _puntoConLateral(_s, _lateral);
+      if (_cruzaNodo) {
+        // Cruzando el nodo: la pose sigue con el vector velocidad+rumbo (IMU
+        // proyectado o GPS) mientras el matcher confirma la nueva arista.
+        if (paso != 0) {
+          final rumboCruce = _rumbo ?? _rumboSegmento(_geom.length - 2);
+          final (ux, uy) = _direccion(rumboCruce);
+          _posicion = _desplazarM(_posicion!, ux * paso, uy * paso);
+          _extraM += paso;
+        }
+      } else {
+        final restante = _acum.last - _s;
+        final kLat = 1 - math.exp(-pasoDt / tauLateralS);
+        _lateral += (_lateralObjetivo - _lateral) * kLat;
+        if (paso <= restante) {
+          _s = (_s + paso).clamp(0.0, _acum.last);
+          _posicion = _puntoConLateral(_s, _lateral);
+        } else {
+          // Llegamos al final de la geometria vigente (vertice/nodo): nada de
+          // quedarse clavado. El excedente se recorre con el rumbo actual y se
+          // marca `cruce` hasta que llegue la arista nueva.
+          _s = _acum.last;
+          final excedente = paso - restante;
+          _cruzaNodo = true;
+          _extraM = excedente;
+          if (excedente > 0) {
+            final rumboCruce = _rumbo ?? _rumboSegmento(_geom.length - 2);
+            final (ux, uy) = _direccion(rumboCruce);
+            _posicion = _desplazarM(
+              _puntoConLateral(_s, _lateral),
+              ux * excedente,
+              uy * excedente,
+            );
+          } else {
+            _posicion = _puntoConLateral(_s, _lateral);
+          }
+        }
+      }
+    } else if (_enGeometria && _usaAvanceGeometria && _acum.isNotEmpty) {
+      // Geometria degenerada (dos vertices en el mismo punto): no hay direccion
+      // posible; se deja quieto para que el diagnostico marque `congelado`.
     } else {
       final (ux, uy) = _direccion(_rumbo);
       final pasoLong = _pasoLongitudinal(pasoDt, _v * pasoDt);
@@ -404,6 +507,7 @@ class CinematicaVisual {
     // que seguir pidiendo frames: si no, en modo libre se detenía a medio
     // centrar y el marcador se quedaba pegado a un lado de la calle.
     final lateralPendiente = _enGeometria &&
+        !_cruzaNodo &&
         (_lateralObjetivo - _lateral).abs() > 0.05 &&
         _acum.isNotEmpty;
     return _v >= velocidadParadaMps ||

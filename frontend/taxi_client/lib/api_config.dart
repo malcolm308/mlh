@@ -62,6 +62,14 @@ class ApiConfig {
   static const bool playStoreBuild =
       bool.fromEnvironment('PLAY_STORE_BUILD', defaultValue: false);
 
+  /// Funciones sólo para el APK de prueba del cliente: verificación del
+  /// teléfono con el bot de Telegram y compartir la ubicación del viaje.
+  /// Se activa con `--dart-define=CLIENTE_PRUEBA=true` en
+  /// `scripts/compilar_apks_dev.ps1`; el build de Google Play no lo define y
+  /// queda en false.
+  static const bool clientePrueba =
+      bool.fromEnvironment('CLIENTE_PRUEBA', defaultValue: false);
+
   /// URL completa del estilo del mapa. Vacio = usa Martin.
   ///
   /// Permite probar un estilo servido por el backend

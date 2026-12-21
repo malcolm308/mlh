@@ -64,6 +64,10 @@ class ClientProfile {
   /// el perfil y crea uno si la cuenta es anterior al sistema de referidos.
   final String? codigoReferido;
 
+  /// `true` si el telefono se confirmo por el bot de Telegram. Las cuentas
+  /// anteriores no tienen el campo: se tratan como no verificadas.
+  final bool telefonoVerificado;
+
   const ClientProfile({
     required this.id,
     required this.fullName,
@@ -76,6 +80,7 @@ class ClientProfile {
     this.montoBonoChoferCampana = 0,
     this.tituloPromo,
     this.codigoReferido,
+    this.telefonoVerificado = false,
   });
 
   factory ClientProfile.fromJson(Map<String, dynamic> j) => ClientProfile(
@@ -93,6 +98,7 @@ class ClientProfile {
             _numeroOpcional(j['monto_bono_chofer_campana']),
         tituloPromo: _textoOpcional(j['titulo_promo']),
         codigoReferido: _textoOpcional(j['codigo_referido']),
+        telefonoVerificado: j['telefono_verificado'] == true,
       );
 }
 

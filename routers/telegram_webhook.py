@@ -46,6 +46,7 @@ from services.telefono import (LARGO_NACIONAL, TELEFONOS_DE_RELLENO,
                                buscar_por_telefono, es_telefono_valido,
                                normalizar_telefono, variantes)
 from services.tipo_vehiculo import resolver_tipo_vehiculo
+from services import verificacion_cliente as verif
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,10 @@ def _clave_chat(chat_id: int) -> str:
 
 def _clave_flujo(chat_id: int) -> str:
     return "telegram:flujo:%s" % chat_id
+
+
+def _clave_verif(chat_id: int) -> str:
+    return "telegram:verif_cliente:%s" % chat_id
 
 
 def _auditar(chat_id: int, accion: str, detalle: str = "", ok: bool = True) -> None:
@@ -434,6 +439,89 @@ async def _mi_chofer(chat_id: int) -> Optional[Dict[str, Any]]:
             "nombre": _nombre_de(documento)}
     _escribir_json(_clave_chat(chat_id), info, TTL_CHOFER)
     return info
+
+
+async def _iniciar_verificacion_cliente(bot: Telegram, chat_id: int,
+                                        sesion: str) -> None:
+    """`/start verif_<sesion>`: pide el contacto para verificar al pasajero."""
+    doc = verif.registrar_chat(sesion, chat_id)
+    if not doc:
+        await bot.enviar(
+            chat_id,
+            "❌ El enlace de verificación venció. Vuelve a la app de RapiTaxi "
+            "y solicita otro código.",
+            quitar_teclado=True)
+        return
+    _auditar(chat_id, "verif_cliente_inicio",
+             "client_id=%s" % doc.get("client_id"))
+    _escribir_json(_clave_verif(chat_id),
+                   {"sesion": sesion, "client_id": doc.get("client_id")},
+                   verif.TTL_SESION_S)
+    await bot.enviar(
+        chat_id,
+        "🔐 Verificación de RapiTaxi\n\n"
+        "Para confirmar que este número es tuyo, pulsa el botón de abajo y "
+        "comparte tu teléfono.",
+        teclado={
+            "keyboard": [[{"text": "📱 Compartir mi número de teléfono",
+                           "request_contact": True}]],
+            "resize_keyboard": True,
+            "one_time_keyboard": True,
+        })
+
+
+async def _procesar_contacto_verificacion(bot: Telegram, chat_id: int,
+                                          contacto: Dict[str, Any],
+                                          usuario_id: Optional[int]) -> None:
+    """Contacto compartido en una sesion de verificacion de cliente."""
+    teclado = {
+        "keyboard": [[{"text": "📱 Compartir mi número de teléfono",
+                       "request_contact": True}]],
+        "resize_keyboard": True,
+        "one_time_keyboard": True,
+    }
+    if contacto.get("user_id") != usuario_id:
+        await bot.enviar(chat_id, "❌ Debes compartir TU PROPIO número.",
+                         teclado=teclado)
+        return
+    resultado = verif.generar_codigo_para_chat(
+        chat_id, contacto.get("phone_number") or "")
+    if not resultado.get("ok"):
+        motivo = resultado.get("motivo")
+        if motivo == "telefono_no_coincide":
+            await bot.enviar(
+                chat_id,
+                "❌ Ese número no coincide con el que registraste en RapiTaxi. "
+                "Comparte el mismo número con el que creaste la cuenta.",
+                teclado=teclado)
+        elif motivo == "sin_sesion":
+            _borrar(_clave_verif(chat_id))
+            await bot.enviar(
+                chat_id,
+                "❌ La sesión de verificación venció. Vuelve a la app de "
+                "RapiTaxi y solicita otro código.",
+                quitar_teclado=True)
+        elif motivo == "telefono_invalido":
+            await bot.enviar(
+                chat_id,
+                "❌ Ese número no parece válido. Inténtalo de nuevo.",
+                teclado=teclado)
+        else:
+            await bot.enviar(
+                chat_id,
+                "❌ No se pudo verificar el número. Inténtalo de nuevo.",
+                teclado=teclado)
+        return
+    otro = resultado.get("client_id")
+    _auditar(chat_id, "verif_cliente_codigo", "client_id=%s" % otro)
+    _borrar(_clave_verif(chat_id))
+    await bot.enviar(
+        chat_id,
+        "✅ Número confirmado.\n\n"
+        "Tu código de verificación de RapiTaxi es:\n\n"
+        "<b>%s</b>\n\n"
+        "Escríbelo en la app. Caduca en 10 minutos." % resultado["codigo"],
+        con_html=True, quitar_teclado=True)
 
 
 async def _procesar_contacto(bot: Telegram, chat_id: int, contacto: Dict[str, Any],
@@ -1712,12 +1800,22 @@ async def _despachar(actualizacion: dict) -> None:
 
         # El contacto manda sobre cualquier otra cosa del mensaje.
         if contacto:
+            if _leer_json(_clave_verif(chat_id)) is not None:
+                await _procesar_contacto_verificacion(
+                    bot, chat_id, contacto, emisor.get("id"))
+                return
             await _procesar_contacto(bot, chat_id, contacto, emisor.get("id"),
                                      emisor.get("username"))
             return
 
         # /start se atiende aqui porque decide entre el boton de compartir y el menu.
         if texto.startswith("/start"):
+            partes = texto.split(maxsplit=1)
+            inicio = partes[1].strip() if len(partes) > 1 else ""
+            if inicio.startswith("verif_"):
+                await _iniciar_verificacion_cliente(bot, chat_id, inicio[6:])
+                _auditar(chat_id, "start_verif")
+                return
             info = await _mi_chofer(chat_id)
             if info:
                 await bot.enviar(chat_id, "Hola de nuevo. Esto es lo que puedes hacer:\n\n%s"

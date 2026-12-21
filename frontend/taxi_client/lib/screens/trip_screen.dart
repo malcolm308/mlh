@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../api_config.dart';
 import '../models/models.dart';
 import '../services/api_service.dart';
+import '../services/location_service.dart';
 import '../services/navegacion_geo.dart';
 import '../services/osrm_service.dart';
 import '../services/ws_cliente.dart';
@@ -44,6 +46,12 @@ class _TripScreenState extends State<TripScreen> {
   bool _avisoChoferCanceloMostrado = false; // Evita mostrar el aviso dos veces
   String? _error;
   Timer? _poll;
+
+  /// Compartir ubicación en tiempo real (solo build de prueba).
+  bool _seguimientoActivo = false;
+  String? _enlaceSeguimiento;
+  StreamSubscription<LatLng>? _segPosSub;
+  bool _compartiendo = false;
 
   /// Contador visible de la búsqueda. Se sincroniza en cada sondeo con
   /// `busqueda_expira_en_secs` (reloj del servidor) y entre sondeos baja de
@@ -210,6 +218,7 @@ class _TripScreenState extends State<TripScreen> {
   void dispose() {
     _poll?.cancel();
     _busquedaTimer?.cancel();
+    _segPosSub?.cancel();
     _ws.detener();
     _mapController.dispose();
     super.dispose();
@@ -252,6 +261,9 @@ class _TripScreenState extends State<TripScreen> {
           t.status == 'cancelled' ||
           t.status == 'expired') {
         _poll?.cancel();
+        if (_seguimientoActivo) {
+          _detenerSeguimiento(t.tripId, avisarServidor: true);
+        }
       }
       if (t.status == 'completed' && !_notifiedCompleted) {
         _notifiedCompleted = true;
@@ -1158,6 +1170,11 @@ class _TripScreenState extends State<TripScreen> {
                 ),
                 const SizedBox(height: 12),
 
+                if (ApiConfig.clientePrueba &&
+                    !cancelled &&
+                    t.status != 'requested')
+                  _bloqueSeguimiento(t),
+
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
@@ -1969,6 +1986,179 @@ class _TripScreenState extends State<TripScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(mensaje), behavior: SnackBarBehavior.floating),
     );
+  }
+
+  // ---------------- COMPARTIR UBICACION (prueba) ----------------
+
+  Widget _bloqueSeguimiento(ClientTrip t) {
+    if (_seguimientoActivo && _enlaceSeguimiento != null) {
+      return Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFFE9F6EE),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0xFFBFE3CD)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Compartiendo tu ubicación en tiempo real',
+              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: [
+                TextButton.icon(
+                  onPressed: () {
+                    Clipboard.setData(
+                        ClipboardData(text: _enlaceSeguimiento!));
+                    _aviso_('Enlace copiado.');
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('Copiar enlace'),
+                ),
+                TextButton.icon(
+                  onPressed: () =>
+                      _detenerSeguimiento(t.tripId, avisarServidor: true),
+                  icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                  label: const Text('Detener'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: OutlinedButton.icon(
+        onPressed: _compartiendo ? null : () => _pedirNumeroYSeguir(t),
+        icon: _compartiendo
+            ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.share_location_rounded),
+        label: const Text('Compartir mi ubicación en tiempo real'),
+      ),
+    );
+  }
+
+  Future<void> _pedirNumeroYSeguir(ClientTrip t) async {
+    final ctrl = TextEditingController();
+    final numero = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('¿Quién seguirá tu viaje?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Le enviaremos por WhatsApp un enlace para ver el vehículo '
+              'en vivo durante el viaje.',
+              style: TextStyle(fontSize: 13, color: AppColors.secundario),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              keyboardType: TextInputType.phone,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Número de WhatsApp',
+                hintText: 'Ej.: +53 59295207',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('Enviar por WhatsApp'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (numero == null || numero.isEmpty) return;
+    final digitos = numero.replaceAll(RegExp(r'\D'), '');
+    if (digitos.length < 7) {
+      _aviso_('Escribe un número de WhatsApp válido.');
+      return;
+    }
+    await _compartirUbicacion(t, digitos);
+  }
+
+  Future<void> _compartirUbicacion(ClientTrip t, String digitos) async {
+    setState(() => _compartiendo = true);
+    try {
+      final r = await widget.api.crearSeguimiento(t.tripId);
+      final url = (r['url'] ?? '').toString();
+      if (url.isEmpty) throw Exception('El servidor no devolvió el enlace');
+      if (!mounted) return;
+      setState(() {
+        _seguimientoActivo = true;
+        _enlaceSeguimiento = url;
+        _compartiendo = false;
+      });
+      _iniciarRespaldoPosicion(t.tripId);
+      final numeroWa = _telefonoWa(digitos);
+      final uri = Uri.https('wa.me', '/$numeroWa', {
+        'text': 'Estoy en un viaje de RapiTaxi. Sigue mi recorrido en tiempo '
+            'real aquí: $url',
+      });
+      try {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } catch (_) {
+        _aviso_('No se pudo abrir WhatsApp. Puedes copiar el enlace.');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _compartiendo = false);
+      _aviso_('No se pudo compartir la ubicación: $e');
+    }
+  }
+
+  void _iniciarRespaldoPosicion(String tripId) {
+    _segPosSub?.cancel();
+    // Respaldo opcional: si el GPS del chofer no reporta, el enlace muestra la
+    // ultima posicion del telefono del cliente. No bloquea nada si no hay
+    // permiso de ubicacion.
+    unawaited(LocationService.ensurePermission().then((estado) async {
+      if (estado != LocationPermissionState.granted || !mounted) return;
+      _segPosSub = LocationService.watch(
+        distanceFilter: 5,
+        interval: const Duration(seconds: 5),
+      ).listen((p) {
+        if (!_seguimientoActivo) return;
+        widget.api
+            .enviarPosicionSeguimiento(tripId, p.latitude, p.longitude)
+            .catchError((_) {});
+      });
+    }));
+  }
+
+  void _detenerSeguimiento(String tripId, {bool avisarServidor = false}) {
+    _segPosSub?.cancel();
+    _segPosSub = null;
+    if (!mounted) return;
+    setState(() {
+      _seguimientoActivo = false;
+      _enlaceSeguimiento = null;
+    });
+    if (avisarServidor) {
+      widget.api.detenerSeguimiento(tripId).catchError((_) {});
+    }
   }
 
   /// Botones Llamar / WhatsApp en pildora, compartidos por el panel del viaje

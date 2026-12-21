@@ -133,6 +133,38 @@ class ApiService {
     });
   }
 
+  // ---------------- VERIFICACION DE TELEFONO ----------------
+
+  Future<Map<String, dynamic>> verificacionIniciar() async =>
+      _map('POST', '/cliente/verificacion/iniciar');
+
+  Future<Map<String, dynamic>> verificacionEstado() async =>
+      _map('GET', '/cliente/verificacion/estado');
+
+  Future<Map<String, dynamic>> verificacionConfirmar(String codigo) async =>
+      _map('POST', '/cliente/verificacion/confirmar',
+          body: {'codigo': codigo.trim()});
+
+  // ---------------- SEGUIMIENTO DEL VIAJE ----------------
+
+  Future<Map<String, dynamic>> crearSeguimiento(String tripId) async =>
+      _map('POST', '/trips/$tripId/seguimiento');
+
+  Future<void> detenerSeguimiento(String tripId) async {
+    await _send('DELETE', '/trips/$tripId/seguimiento');
+  }
+
+  Future<void> enviarPosicionSeguimiento(
+    String tripId,
+    double lat,
+    double lng, {
+    double? bearing,
+  }) async {
+    final body = <String, dynamic>{'lat': lat, 'lng': lng};
+    if (bearing != null) body['bearing'] = bearing;
+    await _send('POST', '/trips/$tripId/seguimiento/posicion', body: body);
+  }
+
   // ---------------- TARIFAS ----------------
 
   Future<List<Tariff>> getTariffs() async {

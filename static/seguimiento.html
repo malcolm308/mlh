@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Seguimiento de viaje · RapiTaxi</title>
+  <link href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; background: #0b1220; }
+    #mapa { position: absolute; inset: 0; }
+    #panel {
+      position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 2;
+      background: rgba(15, 23, 42, 0.94); color: #e2e8f0;
+      border: 1px solid #1e293b; border-radius: 16px;
+      padding: 14px 16px; box-shadow: 0 8px 30px rgba(0,0,0,.35);
+    }
+    #estado { font-size: 18px; font-weight: 800; color: #f8fafc; margin: 0 0 4px; }
+    #vehiculo { font-size: 13px; color: #94a3b8; margin: 0; }
+    #actualizado { font-size: 11px; color: #64748b; margin-top: 8px; }
+    #error {
+      position: absolute; inset: 0; z-index: 3; display: none;
+      align-items: center; justify-content: center; text-align: center;
+      background: #0b1220; color: #e2e8f0; padding: 24px; font-size: 16px;
+    }
+    .marca-vehiculo {
+      width: 26px; height: 26px; border-radius: 50%;
+      background: #1A73E8; border: 3px solid #fff;
+      box-shadow: 0 2px 8px rgba(0,0,0,.4);
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-size: 13px; font-weight: 900;
+    }
+  </style>
+</head>
+<body>
+  <div id="mapa"></div>
+  <div id="panel">
+    <p id="estado">Cargando seguimiento…</p>
+    <p id="vehiculo"></p>
+    <div id="actualizado"></div>
+  </div>
+  <div id="error"></div>
+  <script>
+    const token = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+    const panelEstado = document.getElementById('estado');
+    const panelVehiculo = document.getElementById('vehiculo');
+    const panelAct = document.getElementById('actualizado');
+    const errorDiv = document.getElementById('error');
+    let mapa = null;
+    let listo = false;
+    let marcador = null;
+    let marcadorDestino = null;
+    let rutaActual = null;
+
+    function pintarError(texto) {
+      errorDiv.textContent = texto;
+      errorDiv.style.display = 'flex';
+    }
+
+    function iniciarMapa(centro) {
+      mapa = new maplibregl.Map({
+        container: 'mapa',
+        style: 'https://tiles.openfreemap.org/styles/liberty',
+        center: [centro.lng, centro.lat],
+        zoom: 15,
+        attributionControl: false,
+      });
+      mapa.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+      mapa.on('load', () => {
+        mapa.addSource('ruta', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        mapa.addLayer({
+          id: 'ruta-linea', type: 'line', source: 'ruta',
+          paint: { 'line-color': '#1E88E5', 'line-width': 5, 'line-opacity': 0.85 },
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+        });
+        listo = true;
+      });
+    }
+
+    function actualizarMapa(d) {
+      const punto = d.chofer || d.cliente;
+      const centro = punto || d.destino || d.origen;
+      if (!mapa) {
+        if (!centro) return;
+        iniciarMapa(centro);
+      }
+      if (!listo) return;
+      if (d.destino && !marcadorDestino) {
+        const elDest = document.createElement('div');
+        elDest.style.cssText = 'width:18px;height:18px;border-radius:50%;background:#C62828;border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4)';
+        marcadorDestino = new maplibregl.Marker({ element: elDest })
+          .setLngLat([d.destino.lng, d.destino.lat])
+          .setPopup(new maplibregl.Popup({ offset: 12 }).setText('Destino'))
+          .addTo(mapa);
+      }
+      if (d.ruta && d.ruta.length >= 2) {
+        const coords = d.ruta.map(p => [p[1], p[0]]);
+        mapa.getSource('ruta').setData({
+          type: 'Feature', properties: {},
+          geometry: { type: 'LineString', coordinates: coords },
+        });
+        rutaActual = coords;
+      }
+      if (punto) {
+        if (!marcador) {
+          const el = document.createElement('div');
+          el.className = 'marca-vehiculo';
+          el.textContent = '▲';
+          marcador = new maplibregl.Marker({ element: el, rotationAlignment: 'map' })
+            .setLngLat([punto.lng, punto.lat]).addTo(mapa);
+        } else {
+          marcador.setLngLat([punto.lng, punto.lat]);
+        }
+        if (typeof punto.bearing === 'number') {
+          marcador.setRotation(punto.bearing);
+        }
+        const activo = ['accepted', 'driver_on_the_way', 'driver_arrived', 'in_progress'].includes(d.estado);
+        if (activo) {
+          mapa.easeTo({ center: [punto.lng, punto.lat], duration: 400 });
+        }
+      }
+      let textoVeh = '';
+      if (d.vehiculo && (d.vehiculo.modelo || d.vehiculo.matricula)) {
+        textoVeh = [d.vehiculo.modelo, d.vehiculo.matricula].filter(Boolean).join(' · ');
+      }
+      panelVehiculo.textContent = textoVeh;
+      panelEstado.textContent = d.estado_texto || d.estado || '';
+      const hora = d.actualizado ? new Date(d.actualizado).toLocaleTimeString() : '';
+      panelAct.textContent = hora ? ('Actualizado ' + hora) : '';
+    }
+
+    async function consultar() {
+      try {
+        const r = await fetch('/api/seguimiento/' + encodeURIComponent(token), { cache: 'no-store' });
+        if (!r.ok) {
+          const cuerpo = await r.json().catch(() => ({}));
+          pintarError(cuerpo.detail || 'El enlace ya no está disponible.');
+          return;
+        }
+        const datos = await r.json();
+        actualizarMapa(datos);
+      } catch (e) {
+        // Sin red momentánea: se conserva lo último y se reintenta.
+        panelAct.textContent = 'Sin conexión, reintentando…';
+      }
+    }
+    consultar();
+    setInterval(consultar, 3000);
+  </script>
+</body>
+</html>

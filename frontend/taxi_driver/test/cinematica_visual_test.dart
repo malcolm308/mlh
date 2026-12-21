@@ -243,6 +243,68 @@ void main() {
           reason: 'ya debe estar en la calle nueva (hacia el norte)');
       expect(c.congelado, isFalse);
     });
+
+    test('al final de la geometria cruza el nodo con velocidad y rumbo sin clavarse',
+        () {
+      final c = CinematicaVisual();
+      final lonVertice = lon0 + 20.0 / 102400.0;
+      final tramo = <LatLng>[
+        const LatLng(lat0, lon0),
+        LatLng(lat0, lonVertice),
+      ];
+      // Arranca 5 m antes del final del tramo, a 10 m/s hacia el este.
+      c.aplicarMedicion(
+        medida: LatLng(lat0, lon0 + 15.0 / 102400.0),
+        velocidadMps: 10,
+        rumbo: 90,
+        avance: 15,
+        dtFix: 1.0,
+        geometria: tramo,
+      );
+
+      final pasos = <double>[];
+      var anterior = c.posicion!;
+      for (var i = 0; i < 120; i++) {
+        c.avanzar(0.016, velocidadObjetivoMps: 10, rumbo: 90);
+        final actual = c.posicion!;
+        pasos.add(metros(anterior, actual));
+        anterior = actual;
+      }
+
+      expect(c.cruzandoNodo, isTrue);
+      expect(pasos.reduce((a, b) => a < b ? a : b), greaterThan(0.05),
+          reason: 'ningun frame se detiene al pasar el vertice');
+      expect(c.posicion!.longitude, greaterThan(lonVertice + 5.0 / 102400.0),
+          reason: 'la pose sigue de largo al agotarse la geometria vieja');
+      expect(c.congelado, isFalse);
+
+      // Llega la arista nueva (giro al norte desde el vertice): reconcilia y
+      // sigue avanzando sin teletransportarse ni quedarse frenada.
+      final nueva = <LatLng>[
+        LatLng(lat0, lonVertice),
+        LatLng(lat0 + 40.0 / 111320.0, lonVertice),
+      ];
+      c.aplicarMedicion(
+        medida: LatLng(lat0 + 5.0 / 111320.0, lonVertice),
+        velocidadMps: 10,
+        rumbo: 0,
+        avance: 5,
+        dtFix: 1.0,
+        geometria: nueva,
+      );
+      expect(c.cruzandoNodo, isFalse);
+      expect(c.modoPose, 'geometria');
+      final pasosNuevos = <double>[];
+      anterior = c.posicion!;
+      for (var i = 0; i < 60; i++) {
+        c.avanzar(0.016, velocidadObjetivoMps: 10, rumbo: 0);
+        final actual = c.posicion!;
+        pasosNuevos.add(metros(anterior, actual));
+        anterior = actual;
+      }
+      expect(pasosNuevos.reduce((a, b) => a < b ? a : b), greaterThan(0.05));
+      expect(c.posicion!.latitude, greaterThan(lat0 + 2.0 / 111320.0));
+    });
   });
 
   group('diagnóstico de congelamiento', () {

@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import 'client_home_screen.dart';
 import 'forgot_password_screen.dart';
 import 'register_screen.dart';
+import 'verificacion_telefono_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -116,6 +117,16 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _goHome(ApiService api, ClientProfile profile, String clientId) {
+    if (ApiConfig.clientePrueba && !profile.telefonoVerificado) {
+      Navigator.of(context).pushReplacement(MaterialPageRoute(
+        builder: (_) => VerificacionTelefonoScreen(
+          api: api,
+          profile: profile,
+          clientId: clientId,
+        ),
+      ));
+      return;
+    }
     Navigator.of(context).pushReplacement(MaterialPageRoute(
       builder: (_) => ClientHomeScreen(
         api: api,
