@@ -800,6 +800,43 @@ async def eliminar_viaje(trip_id: str, admin: dict = Depends(REQUIERE_SUPER)):
     }
 
 
+def _agregar_cliente_a_viajes(rows: list) -> None:
+    """Completa cada viaje con el nombre y telefono del pasajero.
+
+    La tabla del panel muestra al pasajero tambien cuando el viaje se cancelo
+    o expiro: la fila de Postgres solo trae `client_id`, asi que se resuelve
+    contra `Cliente.users` (con cache por id para no repetir la consulta).
+    """
+    cache: dict = {}
+    for r in rows:
+        cid = r.get("client_id")
+        if cid is None:
+            r["client_name"] = None
+            r["client_phone"] = None
+            continue
+        cid = str(cid)
+        if cid not in cache:
+            doc = None
+            try:
+                if ObjectId.is_valid(cid):
+                    doc = cliente_coleccion.find_one(
+                        {"_id": ObjectId(cid)},
+                        {"Nombre": 1, "Apellidos": 1, "nombre": 1,
+                         "apellidos": 1, "profile": 1, "full_name": 1,
+                         "email": 1, "numero_de_telefono": 1, "phone": 1},
+                    )
+            except Exception:  # noqa: BLE001
+                logger.warning("No se pudo leer el cliente %s de un viaje",
+                               cid, exc_info=True)
+            cache[cid] = (
+                _nombre_persona(doc) if doc else None,
+                _telefono_visible(
+                    doc.get("numero_de_telefono") or doc.get("phone"))
+                if doc else None,
+            )
+        r["client_name"], r["client_phone"] = cache[cid]
+
+
 @router.get("/trips/dia")
 async def viajes_del_dia(fecha: Optional[str] = None, admin: dict = Depends(require_admin)):
     """Detalle de los viajes solicitados en un dia."""
@@ -830,6 +867,7 @@ async def viajes_del_dia(fecha: Optional[str] = None, admin: dict = Depends(requ
                   "precio_estimado", "total_fare", "tip"):
             if r.get(k) is not None:
                 r[k] = float(r[k])
+    _agregar_cliente_a_viajes(rows)
     return {"fecha": str(dia), "total": len(rows), "viajes": rows}
 
 

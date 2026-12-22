@@ -27,6 +27,8 @@ def _detalle(api, fecha: str) -> dict:
 def _fila_detalle(v: dict) -> dict:
     return {
         "Estado": ui.estado_viaje(v.get("status")),
+        "Cliente": v.get("client_name") or "—",
+        "Teléfono": v.get("client_phone") or "—",
         "Origen": v.get("request_address") or "—",
         "Destino": v.get("dropoff_address") or "—",
         "Tipo": ui.tipo_vehiculo(v.get("vehicle_type")),
