@@ -52,7 +52,10 @@ class UpdateService {
   @visibleForTesting
   DateTime Function() reloj = DateTime.now;
 
-  bool _consultando = false;
+  /// Consulta en vuelo. Varias pantallas pueden pedir [revisar] a la vez al
+  /// arrancar (login y home): todas esperan la MISMA respuesta en vez de que
+  /// la segunda se salte la consulta y pierda el aviso de actualizacion.
+  Future<void>? _consultaEnCurso;
   bool _dialogoAbierto = false;
 
   /// Contexto que abrio el dialogo. Se guarda para poder cerrarlo si una
@@ -93,6 +96,7 @@ class UpdateService {
   /// Solo para pruebas: olvida el estado del dialogo entre casos.
   @visibleForTesting
   void depurarReiniciarDialogo() {
+    _consultaEnCurso = null;
     _dialogoAbierto = false;
     _dialogoContexto = null;
     _puedeCerrarDialogo = null;
@@ -112,12 +116,21 @@ class UpdateService {
   /// Nunca lanza: un fallo de red deja la app funcionando con la version que
   /// tiene. Se puede llamar al iniciar, al recuperar sesion y al volver del
   /// segundo plano.
-  Future<void> revisar() async {
+  Future<void> revisar() {
     // Build de Google Play: las actualizaciones las gestiona Play. No se
     // descargan parches ni se ofrece un APK externo (Device and Network Abuse).
-    if (ApiConfig.playStoreBuild) return;
-    if (_consultando) return;
-    _consultando = true;
+    if (ApiConfig.playStoreBuild) return Future<void>.value();
+    final enCurso = _consultaEnCurso;
+    if (enCurso != null) return enCurso;
+    late final Future<void> nueva;
+    nueva = _revisarAhora().whenComplete(() {
+      if (identical(_consultaEnCurso, nueva)) _consultaEnCurso = null;
+    });
+    _consultaEnCurso = nueva;
+    return nueva;
+  }
+
+  Future<void> _revisarAhora() async {
     try {
       final info = await PackageInfo.fromPlatform();
       _esDev = info.packageName.endsWith('.dev');
@@ -166,8 +179,6 @@ class UpdateService {
       // Sin red, con Render dormido o con un JSON raro: se reintenta en la
       // proxima apertura. No se molesta al chofer.
       debugPrint('[OTA] no se pudo consultar la version: $e');
-    } finally {
-      _consultando = false;
     }
   }
 

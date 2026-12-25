@@ -127,6 +127,32 @@ class DecisionOtaTest(unittest.TestCase):
         # La flota antigua 1.0.42 (otro paquete/firma) sigue sin actualizacion.
         self.assertEqual(self.decidir("1.0.42", 4047), "none")
 
+    def test_parche_acumulativo_para_base_conocida_vieja(self):
+        # Una base 1.0.53/6063 (con parche viejo encima) puede recibir un
+        # parche acumulativo aunque su version este 3 puestos atras; sirve
+        # para arreglar el aviso de actualizacion sin obligar a APK completo.
+        self.manifiesto = {
+            "app": "driver",
+            "latest": {"version": "1.0.56", "version_code": 6066,
+                       "apk": "RapiTaxi_Chofer.apk"},
+            "releases": [
+                {"version": "1.0.56", "version_code": 6066},
+                {"version": "1.0.55", "version_code": 6065},
+                {"version": "1.0.54", "version_code": 6064},
+                {"version": "1.0.53", "version_code": 6063},
+            ],
+            "patches": [{
+                "version": "1.0.56-p1",
+                "target_version_code": 6063,
+                "file": "patch_chofer_6063.zip",
+                "md5": "ddd",
+                "acumulativo": True,
+            }],
+            "force_update_below": 0,
+        }
+        self.assertEqual(self.decidir("1.0.53", 6063), "patch")
+        self.assertEqual(self.decidir("1.0.54", 6063), "patch")
+
     def test_parche_solo_desde_la_version_anterior(self):
         respuesta = self.responder("1.0.52", 6062)
         self.assertEqual(respuesta["tipo_actualizacion"], "patch")

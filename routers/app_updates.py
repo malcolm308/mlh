@@ -417,11 +417,13 @@ def _respuesta_version(
     # Parche ligero si existe uno compilado para el `versionCode` EXACTO del
     # APK instalado y la app no se salto la version anterior. El APK del
     # chofer es universal: un solo parche por actualizacion.
-    if indice is None or indice <= _MAX_PATCH_DISTANCE:
-        parche = _buscar_parche(
-            manifiesto, codigo_instalado, version_ultima, abi)
-        if parche is not None:
-            return _respuesta_parche(request, comun, parche)
+    parche = _buscar_parche(
+        manifiesto, codigo_instalado, version_ultima, abi)
+    if parche is not None and (
+            indice is None
+            or indice <= _MAX_PATCH_DISTANCE
+            or bool(parche.get("acumulativo"))):
+        return _respuesta_parche(request, comun, parche)
 
     # Sin parche compatible (instalacion anterior al sistema OTA) o salto
     # demasiado grande: APK completo.

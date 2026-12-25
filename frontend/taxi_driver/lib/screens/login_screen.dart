@@ -50,11 +50,20 @@ class _LoginScreenState extends State<LoginScreen> {
         ));
       });
     }
-    _restore();
-    // OTA: se consulta al abrir la app, antes incluso de iniciar sesion. Un
-    // parche se baja solo; si la version ya no es compatible, el aviso
-    // bloqueante sale aqui. No hay viaje posible en esta pantalla.
-    unawaited(_revisarActualizacion());
+    // Primero se decide si hay sesion guardada: si el chofer va directo al
+    // home, el home es quien muestra el aviso de actualizacion. Mostrarlo en
+    // el login mientras `pushReplacement` navega al home hacia que el dialogo
+    // se cerrara con la navegacion y el aviso no se viera nunca.
+    unawaited(_arranque());
+  }
+
+  Future<void> _arranque() async {
+    final fueAlHome = await _restore();
+    if (!mounted || fueAlHome) return;
+    // Sin sesion guardada: el chofer se queda en el login y aqui si se puede
+    // mostrar el aviso. Un parche se descarga solo; el APK bloqueante sale
+    // antes de iniciar sesion.
+    await _revisarActualizacion();
   }
 
   /// Estados en los que el chofer aun no puede entrar a la app.
@@ -112,36 +121,42 @@ class _LoginScreenState extends State<LoginScreen> {
     await update.mostrarSiHaceFalta(context);
   }
 
-  Future<void> _restore() async {
+  /// Devuelve `true` si la pantalla ya navego fuera del login (home o
+  /// correccion). Si se queda en el login devuelve `false`.
+  Future<bool> _restore() async {
     final prefs = await SharedPreferences.getInstance();
     // Access y refresh viven SOLO en flutter_secure_storage. Aqui no se toca
     // SharedPreferences para tokens: el servicio de ofertas tambien los lee
     // con TokenStore.leerAccess().
     final token = await TokenStore.instance.leerAccess();
     final id = prefs.getString('driver_id');
-    if (token == null || id == null) return;
+    if (token == null || id == null) return false;
     final api = ApiService();
     api.token = token;
-    if (!mounted) return;
+    if (!mounted) return true;
     setState(() => _loading = true);
     try {
       final profile = await api.getChofer(id);
-      if (!mounted) return;
+      if (!mounted) return true;
       if (_esPendiente(profile.status)) {
         // Una cuenta pendiente no puede quedarse dentro de la app.
         await _limpiarSesionLocal(prefs);
         _avisar('Tu registro está en revisión. Te contactaremos pronto.');
+        return false;
       } else if (profile.status == 'needs_correction' ||
           profile.status == 'rejected') {
         final guardados = prefs.getStringList('missing_fields') ?? const [];
         _goCorrection(profile, guardados);
+        return true;
       } else {
         _goHome(api, profile, id);
+        return true;
       }
     } catch (_) {
       // Sin red o perfil invalido: se queda en el login, sin spinner.
-      if (!mounted) return;
+      if (!mounted) return true;
       setState(() => _loading = false);
+      return false;
     } finally {
       if (mounted) setState(() => _loading = false);
     }

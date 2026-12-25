@@ -92,6 +92,10 @@ def main() -> None:
     parser.add_argument("--target-version-code", type=int,
                         help="versionCode del APK base para el que sirve el parche")
     parser.add_argument("--patch-abi", help="ABI del parche: arm64-v8a, armeabi-v7a")
+    parser.add_argument(
+        "--patch-acumulativo", action="store_true",
+        help="el parche vale tambien para bases mas viejas del historial "
+             "(por ejemplo una base 1.0.53 que nunca bajo el APK 1.0.54)")
     parser.add_argument("--patch-name",
                         help="Nombre del zip dentro de static/. Por defecto "
                              "patch_<app>_<versionCodeBase>.zip, para no pisar "
@@ -170,6 +174,8 @@ def main() -> None:
         }
         if args.patch_abi:
             entrada["abi"] = args.patch_abi
+        if args.patch_acumulativo:
+            entrada["acumulativo"] = True
         patches.insert(0, entrada)
         print(f"[ota] parche -> {destino_parche} (md5 {md5})")
 
