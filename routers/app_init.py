@@ -23,7 +23,8 @@ from db.Cliente.connection import cliente_db
 from db.Chofer.auth import verify_token as verify_token_chofer
 from db.Chofer.connection import chofer_db
 from routers.promociones import leer_promocion
-from routers.campana_promocional import info_promocional
+from routers.campana_promocional import (
+    aplicar_campana_a_cliente, info_promocional)
 from routers.tariffs import listar_tarifas
 from routers.vehiculos import listar_tipos
 from routers.Solicitud_de_viajes_v4 import get_connection
@@ -38,6 +39,9 @@ def _perfil_cliente(doc: dict) -> dict:
     codigo = doc.get("codigo_referido")
     if not codigo:
         codigo = asegurar_codigo(_clientes, doc)
+    # Un cliente registrado despues del lanzamiento recibe la campana aqui
+    # aunque el alta no la haya alcanzado por una carrera con el panel.
+    aplicar_campana_a_cliente(doc)
     # La campana aplica expiracion perezosa tambien aqui: si el saldo vencio,
     # el perfil ya sale con 0 y el documento queda limpio.
     promo = info_promocional(doc)

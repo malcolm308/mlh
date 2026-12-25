@@ -33,7 +33,7 @@ except Exception:
     Polygon = None
 from routers.promociones import calcular_descuento_cliente, coeficiente_por_distancia, excedente_espera, leer_promocion  # noqa
 from routers.campana_promocional import (  # noqa
-    bono_promocional, saldo_promocional_vigente)
+    aplicar_campana_a_cliente, bono_promocional, saldo_promocional_vigente)
 from routers.garaje import tipo_vehiculo_activo_de, vehiculo_activo_de
 from services.telefono import formato_telefono
 from decimal import Decimal, ROUND_HALF_UP
@@ -1096,7 +1096,13 @@ def _datos_cliente_descuento(client_id: Optional[str]) -> Optional[dict]:
     if not oid:
         return None
     try:
-        return cliente_coleccion.find_one({"_id": oid})
+        doc = cliente_coleccion.find_one({"_id": oid})
+        # Un cliente que se registro durante la campana (o que estaba con la
+        # app abierta cuando se lanzo) recibe aqui la campana activa antes de
+        # cotizar, para que su saldo promocional y el bono del chofer cuenten.
+        if doc:
+            aplicar_campana_a_cliente(doc)
+        return doc
     except Exception:
         logger.exception(
             "No se pudo leer el cliente %s para calcular descuentos", client_id)
@@ -1425,6 +1431,8 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
         client_oid = to_mongo_id(trip.get("client_id") or "")
         cliente = (cliente_coleccion.find_one({"_id": client_oid})
                    if client_oid else None)
+        if cliente:
+            aplicar_campana_a_cliente(cliente)
         mixto = calcular_pago_mixto(total_fare, cliente, payment_method)
         promo_usado = Decimal(str(mixto["saldo_promocional_usado"])).quantize(
             CENT, rounding=ROUND_HALF_UP)
@@ -2653,6 +2661,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 else:
                     cliente_pago = (cliente_coleccion.find_one({"_id": client_oid})
                                    if client_oid else None)
+                    if cliente_pago:
+                        aplicar_campana_a_cliente(cliente_pago)
                     mixto = calcular_pago_mixto(total_fare, cliente_pago, payment_method)
 
                     promo_usado = Decimal(str(mixto["saldo_promocional_usado"])).quantize(

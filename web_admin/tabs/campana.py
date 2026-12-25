@@ -63,6 +63,12 @@ def render(api, admin_email: str = "") -> None:
                estado.get("lanzada_por") or "—",
                ui.fecha_hora(estado.get("lanzada_at")))
         )
+        if activa:
+            st.caption(
+                "Los clientes que se registren mientras la campana este activa "
+                "reciben automaticamente el saldo y el bono del chofer, sin "
+                "tener que lanzarla de nuevo."
+            )
 
     st.divider()
     st.subheader("🚀 Lanzar Promocion Masiva")

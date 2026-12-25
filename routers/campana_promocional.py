@@ -170,6 +170,75 @@ def expirar_saldo_si_vencido(doc: Optional[dict]) -> Decimal:
     return Decimal("0.00")
 
 
+def _campos_campana(campana: dict) -> dict:
+    """Campos que recibe un cliente al entrar en una campana."""
+    return {
+        "saldo_promocional": float(_dinero(campana.get("monto_cliente"))),
+        "fecha_expiracion_promocional": a_utc_naive(
+            campana.get("fecha_expiracion")),
+        "monto_bono_chofer_campana": float(
+            _dinero(campana.get("monto_bono_chofer"))),
+        "titulo_promo": (
+            (campana.get("titulo_promo") or "").strip()
+            or TITULO_PROMO_POR_DEFECTO),
+    }
+
+
+def campos_campana_vigente(ahora: Optional[datetime] = None
+                           ) -> Optional[dict]:
+    """Campos de la campana activa para un cliente NUEVO, o None.
+
+    Antes la campana masiva solo hacia `update_many` sobre los clientes que ya
+    existian: quien se registraba despues no recibia saldo, bono ni titulo.
+    Con esto el alta incluye la campana vigente desde el primer documento.
+    """
+    ahora = ahora or _ahora_utc()
+    try:
+        campana = _campanas.find_one({"_id": CAMPANA_ID})
+    except Exception:
+        logger.exception("Campana: no se pudo leer la campana vigente")
+        return None
+    if not campana:
+        return None
+    expira = a_utc_naive(campana.get("fecha_expiracion"))
+    if not expira or ahora > expira:
+        return None
+    return _campos_campana(campana)
+
+
+def aplicar_campana_a_cliente(doc: Optional[dict],
+                              ahora: Optional[datetime] = None
+                              ) -> Optional[dict]:
+    """Cubre con la campana activa a un cliente que aun no la tenga.
+
+    Se llama al abrir el perfil para cerrar la carrera entre un lanzamiento
+    y un registro simultaneo. No se reaplica si el cliente ya tiene la campana
+    vigente: eso le rellenaria el saldo que ya haya gastado.
+    """
+    if not doc or doc.get("_id") is None:
+        return doc
+    if campana_vigente(doc, ahora):
+        return doc
+    campos = campos_campana_vigente(ahora)
+    if not campos:
+        return doc
+    expira_campana = campos.get("fecha_expiracion_promocional")
+    expira_cliente = a_utc_naive(doc.get("fecha_expiracion_promocional"))
+    if (expira_cliente and expira_campana
+            and abs((expira_cliente - expira_campana).total_seconds()) < 1):
+        return doc
+    try:
+        _clientes.update_one(
+            {"_id": doc["_id"]}, {"$set": campos})
+    except Exception:
+        logger.exception(
+            "Campana: no se pudo aplicar al cliente %s", doc.get("_id"))
+        return doc
+    doc.update(campos)
+    logger.info("Campana: aplicada al cliente %s", doc["_id"])
+    return doc
+
+
 def info_promocional(doc: Optional[dict]) -> dict:
     """Campos de campana listos para una respuesta JSON.
 

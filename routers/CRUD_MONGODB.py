@@ -21,7 +21,8 @@ from services.telefono import buscar_por_telefono, es_telefono_valido, normaliza
 from services.tipo_vehiculo import (normalizar_tipo_vehiculo,
                                     resolver_tipo_vehiculo)
 from services.codigos_referido import asegurar_codigo, generar_codigo
-from routers.campana_promocional import info_promocional
+from routers.campana_promocional import (
+    aplicar_campana_a_cliente, campos_campana_vigente, info_promocional)
 
 from db.Administración.connection import admin_db
 from db.Administración.models import ADMINISTRADOR
@@ -571,6 +572,13 @@ async def create_cliente(cliente: CLIENTE):
     # compartirlo desde el primer inicio de sesion.
     cliente_dict["codigo_referido"] = generar_codigo(cliente_coleccion)
 
+    # Campana masiva vigente: un registro posterior al lanzamiento tambien
+    # recibe saldo promocional, vencimiento, bono del chofer y titulo. Sin
+    # esto solo la recibian los clientes que ya existian al pulsar "Lanzar".
+    campos_campana = campos_campana_vigente()
+    if campos_campana:
+        cliente_dict.update(campos_campana)
+
     # Hashear la contrasena
     cliente_dict["password"] = bcrypt.hashpw(
         cliente_dict["password"].encode('utf-8'), 
@@ -611,6 +619,8 @@ async def get_cliente(id: str, token: str = Depends(oauth2_scheme)):
     # Igual que en el perfil del chofer: una cuenta antigua recibe su codigo
     # en la primera consulta y queda guardado.
     asegurar_codigo(cliente_coleccion, doc)
+    # Cierra la carrera entre un registro y el lanzamiento de la campana.
+    aplicar_campana_a_cliente(doc)
     # Expiracion perezosa de la campana: si ya vencio, el saldo queda en 0
     # guardado y la app no vuelve a ver una bolsa muerta.
     doc.update(info_promocional(doc))
