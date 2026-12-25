@@ -96,6 +96,14 @@ class MainActivity : FlutterActivity() {
         /** Etiqueta de posicion del modo flota y de las consultas puntuales. */
         const val MODO_FLOTA = "flota"
 
+        /**
+         * SharedPreferences que usa el plugin de Flutter (`FlutterSharedPreferences`).
+         * El servicio en segundo plano no comparte MethodChannel con esta Activity:
+         * lee la ultima posicion desde aqui para reportarla al backend.
+         */
+        const val FLUTTER_PREFS = "FlutterSharedPreferences"
+        const val DOUBLE_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBEb3VibGUu"
+
         /** Canal para ampliar la cache nativa del mapa. */
         const val TUNING_CHANNEL = "taxirapid/map_tuning"
 
@@ -511,6 +519,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun emit(location: Location, modo: String) {
         lastFix.set(location)
+        publicarUbicacionParaFondo(location)
 
         // En modo navegacion se lleva la cuenta de si el vehiculo se mueve, para
         // poder pausar el GPS en un semaforo. Se hace aqui y no en el listener
@@ -520,6 +529,41 @@ class MainActivity : FlutterActivity() {
         }
 
         channel?.invokeMethod("onLocation", toMap(location, modo))
+    }
+
+    /**
+     * Guarda la ultima posicion en SharedPreferences para que el isolate del
+     * servicio en primer plano (flutter_background_service) la lea y la envie
+     * al backend aunque la pantalla este congelada o en segundo plano.
+     *
+     * Formato compatible con shared_preferences legacy: las claves van con
+     * prefijo `flutter.` y los double como `DOUBLE_PREFIX + valor`.
+     */
+    private fun publicarUbicacionParaFondo(location: Location) {
+        try {
+            if (location.latitude == 0.0 && location.longitude == 0.0) return
+            val edit = getSharedPreferences(FLUTTER_PREFS, Context.MODE_PRIVATE).edit()
+            edit.putString("flutter.bg_native_lat",
+                DOUBLE_PREFIX + location.latitude.toString())
+            edit.putString("flutter.bg_native_lng",
+                DOUBLE_PREFIX + location.longitude.toString())
+            if (location.hasBearing()) {
+                edit.putString("flutter.bg_native_bearing",
+                    DOUBLE_PREFIX + location.bearing.toString())
+            } else {
+                edit.remove("flutter.bg_native_bearing")
+            }
+            if (location.hasSpeed()) {
+                edit.putString("flutter.bg_native_speed",
+                    DOUBLE_PREFIX + (location.speed * 3.6).toString())
+            } else {
+                edit.remove("flutter.bg_native_speed")
+            }
+            edit.putLong("flutter.bg_native_ts", System.currentTimeMillis())
+            edit.apply()
+        } catch (_: Throwable) {
+            // Un fallo de SharedPreferences nunca debe tumbar el GPS de la UI.
+        }
     }
 
     // ---------------- MODO NAVEGACION ----------------

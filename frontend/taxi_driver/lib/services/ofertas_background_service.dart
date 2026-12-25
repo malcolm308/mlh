@@ -71,6 +71,13 @@ class OfertasBackgroundService {
   static const _prefLastLat = 'bg_last_lat';
   static const _prefLastLng = 'bg_last_lng';
   static const _prefTipo = 'bg_tipo_vehiculo';
+  /// Ultima posicion que el GPS nativo de MainActivity dejo en
+  /// SharedPreferences para este isolate, con rumbo/velocidad y marca de tiempo.
+  static const _prefNativeLat = 'bg_native_lat';
+  static const _prefNativeLng = 'bg_native_lng';
+  static const _prefNativeBearing = 'bg_native_bearing';
+  static const _prefNativeSpeed = 'bg_native_speed';
+  static const _prefNativeTs = 'bg_native_ts';
 
   /// Esta la app VISIBLE (lifecycle `resumed`)? La escribe la pantalla.
   ///
@@ -471,6 +478,57 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
     servicio.stopSelf();
   });
 
+  /// Envia al backend la ultima posicion que dejo el GPS nativo.
+  ///
+  /// MainActivity escribe en SharedPreferences `bg_native_*` en cada fix. El
+  /// isolate de fondo no comparte su MethodChannel, asi que lee esas claves y
+  /// hace el POST a `/drivers/{id}/location` cada ~10 s. Ademas actualiza la
+  /// ultima posicion para que el sondeo de ofertas use el GPS real y no una
+  /// coordenada vieja guardada por la pantalla.
+  Future<void> reportarUbicacionFondo() async {
+    if (driverId.isEmpty) return;
+    try {
+      if (await enPrimerPlano()) return;
+      final p = await SharedPreferences.getInstance();
+      await p.reload();
+      final lat = p.getDouble(OfertasBackgroundService._prefNativeLat);
+      final lng = p.getDouble(OfertasBackgroundService._prefNativeLng);
+      if (lat == null || lng == null) return;
+      final bearing = p.getDouble(OfertasBackgroundService._prefNativeBearing);
+      final speed = p.getDouble(OfertasBackgroundService._prefNativeSpeed);
+      await p.setDouble(OfertasBackgroundService._prefLastLat, lat);
+      await p.setDouble(OfertasBackgroundService._prefLastLng, lng);
+      var tokenActual = token;
+      try {
+        tokenActual = (await TokenStore.instance.leerAccess()) ?? token;
+      } catch (_) {}
+      if (tokenActual.isEmpty) return;
+      final body = <String, dynamic>{
+        'lat': lat,
+        'lng': lng,
+        if (bearing != null) 'bearing': bearing,
+        if (speed != null) 'speed': speed,
+      };
+      await http
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/drivers/$driverId/location'),
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Authorization': 'Bearer $tokenActual',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      // El siguiente ciclo reintenta; un fallo de red no tumba el servicio.
+    }
+  }
+
+  Timer.periodic(const Duration(seconds: 10), (_) {
+    unawaited(reportarUbicacionFondo());
+  });
+  unawaited(reportarUbicacionFondo());
+
   Timer.periodic(const Duration(seconds: 4), (_) async {
     try {
       final primerPlano = await enPrimerPlano();
@@ -484,8 +542,19 @@ Future<void> onStartOfertas(ServiceInstance servicio) async {
       }
 
       final p = await SharedPreferences.getInstance();
-      final lat = p.getDouble(OfertasBackgroundService._prefLastLat);
-      final lng = p.getDouble(OfertasBackgroundService._prefLastLng);
+      // Se relee del disco porque el GPS nativo actualiza bg_native_* aunque
+      // la pantalla este congelada; la cache de SharedPreferences no lo veria.
+      await p.reload();
+      double? lat = p.getDouble(OfertasBackgroundService._prefLastLat);
+      double? lng = p.getDouble(OfertasBackgroundService._prefLastLng);
+      final nativeLat =
+          p.getDouble(OfertasBackgroundService._prefNativeLat);
+      final nativeLng =
+          p.getDouble(OfertasBackgroundService._prefNativeLng);
+      if (nativeLat != null && nativeLng != null) {
+        lat = nativeLat;
+        lng = nativeLng;
+      }
       final tipo = p.getString(OfertasBackgroundService._prefTipo) ?? '';
       if (lat == null || lng == null) return;
 

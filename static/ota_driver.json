@@ -1,11 +1,15 @@
 {
   "app": "driver",
   "latest": {
-    "version": "1.0.56",
-    "version_code": 6066,
+    "version": "1.0.57",
+    "version_code": 6067,
     "apk": "RapiTaxi_Chofer.apk"
   },
   "releases": [
+    {
+      "version": "1.0.57",
+      "version_code": 6067
+    },
     {
       "version": "1.0.56",
       "version_code": 6066
@@ -23,34 +27,7 @@
       "version_code": 6063
     }
   ],
-  "patches": [
-    {
-      "version": "1.0.56-p1",
-      "target_version_code": 6063,
-      "file": "patch_chofer_6063.zip",
-      "md5": "4c8ada69340d9233c6e8fc37d65ab8af",
-      "published_at": "2026-12-25T08:31:08+00:00",
-      "abi": "arm64-v8a",
-      "acumulativo": true
-    },
-    {
-      "version": "1.0.56-p1",
-      "target_version_code": 6064,
-      "file": "patch_chofer_6064.zip",
-      "md5": "cdf97ccf0351487171fe3d9251ac3596",
-      "published_at": "2026-12-25T08:31:07+00:00",
-      "abi": "arm64-v8a",
-      "acumulativo": true
-    },
-    {
-      "version": "1.0.56-p1",
-      "target_version_code": 6065,
-      "file": "patch_chofer_6065.zip",
-      "md5": "92b178bc23a84a80a3dcd3029c7acd7d",
-      "published_at": "2026-12-25T08:31:07+00:00",
-      "abi": "arm64-v8a"
-    }
-  ],
+  "patches": [],
   "force_update_below": 0,
-  "updated_at": "2026-12-25T08:31:08+00:00"
+  "updated_at": "2026-12-25T19:00:17+00:00"
 }
