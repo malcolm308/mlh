@@ -48,9 +48,13 @@ APK_DESTINO = {
 # Los archivos usan el nombre en espanol (coherente con los APK publicados).
 NOMBRE_APP = {"client": "cliente", "driver": "chofer"}
 
-# Solo se conservan la version actual y la inmediatamente anterior. Con eso
-# basta para servir parches desde la anterior; mas atras se manda APK.
-MAX_RELEASES = 2
+# Se conserva un historial de versiones (no solo las dos ultimas). Los
+# parches solo se sirven desde la inmediatamente anterior, pero las versiones
+# mas viejas deben seguir reconocidas para recibir el APK completo; si se
+# borran del historial, `/app/version` las trata como flota antigua y no les
+# manda actualizacion. La flota antigua real (1.0.42) nunca estuvo en este
+# historial, asi que sigue en `none` durante la transicion.
+MAX_RELEASES = 10
 
 
 def _md5(ruta: Path) -> str:

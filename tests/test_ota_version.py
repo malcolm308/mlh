@@ -99,6 +99,34 @@ class DecisionOtaTest(unittest.TestCase):
         # La version nueva no se ve afectada por el umbral.
         self.assertEqual(self.decidir("1.0.53", 6063), "none")
 
+    def test_base_conocida_vieja_recibe_apk_completo(self):
+        # Caso real: telefono con APK base 1.0.53 (vc 6063) y el parche
+        # 1.0.54-p1 encima. Si el historial solo guarda 1.0.55 y 1.0.54,
+        # la 1.0.53 se trata como desconocida y no le llega nada.
+        self.manifiesto = {
+            "app": "driver",
+            "latest": {"version": "1.0.55", "version_code": 6065,
+                       "apk": "RapiTaxi_Chofer.apk"},
+            "releases": [
+                {"version": "1.0.55", "version_code": 6065},
+                {"version": "1.0.54", "version_code": 6064},
+                {"version": "1.0.53", "version_code": 6063},
+            ],
+            "patches": [{
+                "version": "1.0.55-p1",
+                "target_version_code": 6064,
+                "file": "patch_chofer_6064.zip",
+                "md5": "ccc",
+            }],
+            "force_update_below": 0,
+        }
+        self.assertEqual(self.decidir("1.0.53", 6063), "apk")
+        # El parche pudo cambiar la version reportada, pero la base sigue 6063.
+        self.assertEqual(self.decidir("1.0.54", 6063), "apk")
+        self.assertEqual(self.decidir("1.0.54", 6064), "patch")
+        # La flota antigua 1.0.42 (otro paquete/firma) sigue sin actualizacion.
+        self.assertEqual(self.decidir("1.0.42", 4047), "none")
+
     def test_parche_solo_desde_la_version_anterior(self):
         respuesta = self.responder("1.0.52", 6062)
         self.assertEqual(respuesta["tipo_actualizacion"], "patch")
