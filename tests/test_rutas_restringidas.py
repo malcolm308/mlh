@@ -41,13 +41,17 @@ def _paso(nombre, coords_lonlat, distancia=1000.0, tipo="turn",
     }
 
 
-def _datos_5ta():
+def _datos_via(nombre):
     datos = json.loads(
         (Path(vr.__file__).with_name("vias_restringidas_moto.json"))
         .read_text(encoding="utf-8")
     )
-    via = next(v for v in datos["vias"] if v["nombre"] == "5ta Avenida")
+    via = next(v for v in datos["vias"] if v["nombre"] == nombre)
     return [[p[1], p[0]] for p in via["puntos"]]
+
+
+def _datos_5ta():
+    return _datos_via("5ta Avenida")
 
 
 class TestViasRestringidas(unittest.TestCase):
@@ -103,6 +107,64 @@ class TestViasRestringidas(unittest.TestCase):
         self.assertEqual(len(urls), 2)
         # La segunda peticion lleva un waypoint intermedio (mas de 2 puntos).
         self.assertGreater(urls[1].count(";"), 1)
+
+    def test_tunel_rodea_bahia_por_avenida_del_puerto(self):
+        ruta_mala = _ruta([
+            _paso("Túnel de la Bahía de La Habana",
+                  _datos_via("Túnel de la Bahía de La Habana"), 750.0),
+        ], distance=2600.0)
+        ruta_buena = _ruta([
+            _paso("Avenida del Puerto (Desamparados)",
+                  [[-82.352, 23.130], [-82.353, 23.126]], 2000.0),
+        ], distance=30000.0)
+        urls = []
+
+        async def falso_osrm(url, timeout=10.0):
+            urls.append(url)
+            if len(urls) == 1:
+                return {"routes": [ruta_mala]}
+            return {"routes": [ruta_buena]}
+
+        with mock.patch.object(routing, "_get_osrm", side_effect=falso_osrm):
+            resultado = asyncio.run(routing._ruta_para_vehiculo(
+                routing.Punto(lat=23.1375, lng=-82.3555),
+                routing.Punto(lat=23.1525, lng=-82.3500),
+                "driving", "moto"))
+
+        self.assertIs(resultado, ruta_buena)
+        self.assertEqual(len(urls), 2)
+        self.assertGreater(urls[1].count(";"), 1)
+        self.assertTrue(vr.es_paso_tunel("Acceso al Túnel"))
+        self.assertTrue(vr.es_paso_tunel("Túnel de la Bahía de La Habana"))
+
+    def test_prefiere_3ra_avenida_para_evitar_5ta(self):
+        coords = _datos_5ta()
+        ruta_mala = _ruta(
+            [_paso("5ta Avenida", coords, 1500.0)], distance=2000.0)
+        ruta_3ra = _ruta(
+            [_paso("3ra Avenida", [[-82.42, 23.12], [-82.421, 23.121]], 1500.0)],
+            distance=4000.0)
+        urls = []
+
+        async def falso_osrm(url, timeout=10.0):
+            urls.append(url)
+            if len(urls) == 1:
+                return {"routes": [ruta_mala]}
+            return {"routes": [ruta_3ra]}
+
+        with mock.patch.object(routing, "_get_osrm", side_effect=falso_osrm), \
+             mock.patch.object(vr, "vias_desvio", return_value={
+                 "3ra": [(23.122, -82.424)],
+                 "1ra": [(23.121, -82.425)],
+             }):
+            resultado = asyncio.run(routing._ruta_para_vehiculo(
+                routing.Punto(lat=23.1290, lng=-82.4130),
+                routing.Punto(lat=23.1130, lng=-82.4320),
+                "driving", "moto"))
+
+        self.assertIs(resultado, ruta_3ra)
+        self.assertEqual(len(urls), 2)
+        self.assertIn("-82.424,23.122", urls[1])
 
     def test_moto_sin_alternativa_devuelve_404(self):
         coords = _datos_5ta()

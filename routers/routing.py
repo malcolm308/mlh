@@ -323,12 +323,24 @@ async def _ruta_para_vehiculo(origin: Punto, destination: Punto,
     if not malos:
         return ruta
 
-    # Rodeo forzado por las avenidas paralelas permitidas. 1ra Avenida va
-    # primero porque en Miramar es la que se puede recorrer en ambos sentidos;
-    # 3ra Avenida queda como respaldo. Se devuelve la primera ruta legal para
-    # no encadenar peticiones extra a OSRM (el movil pide esto en navegacion).
+    # 1. Tunel de la Bahia: rodear la bahia por Avenida del Puerto, Anillo
+    #    del Puerto, Via Blanca y Via Monumental (sin cruzar el tunel).
+    if any(vias_restringidas.es_paso_tunel(m.get("nombre")) for m in malos):
+        for vias in vias_restringidas.vias_desvio_tunel():
+            try:
+                respuesta = await _get_osrm(
+                    _url_ruta_puntos([origen] + vias + [destino]))
+            except HTTPException:
+                continue
+            for candidata in respuesta.get("routes") or []:
+                if not vias_restringidas.pasos_prohibidos(
+                        candidata, origen, destino, vehicle_type):
+                    return candidata
+
+    # 2. 5ta Avenida: rodear por 3ra Avenida (Miramar/Playa). Si 3ra va en
+    #    sentido contrario en algun tramo, se usa 1ra Avenida como respaldo.
     desvios = vias_restringidas.vias_desvio(malos)
-    for grupo in ("1ra", "3ra"):
+    for grupo in ("3ra", "1ra"):
         vias = desvios.get(grupo) or []
         if not vias:
             continue

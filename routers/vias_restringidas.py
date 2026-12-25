@@ -33,6 +33,20 @@ _MAX_TRAMO_EXTREMO_M = 500.0
 _MAX_DIST_DESVIO_M = 900.0
 _PASO_MUESTREO_M = 300.0
 
+# Rodeo de la Bahia de La Habana cuando la ruta directa de moto/triciclo usa
+# el Tunel de la Bahia: Avenida del Puerto -> Anillo del Puerto -> Via Blanca
+# -> Via Monumental, sin cruzar el tunel. Se prueba en ambos sentidos porque
+# el origen puede estar a cualquiera de los dos lados de la bahia.
+_DESVIO_TUNEL: List[Tuple[float, float]] = [
+    (23.130, -82.352),  # Avenida del Puerto
+    (23.118, -82.359),  # Anillo del Puerto
+    (23.108, -82.360),  # Via Blanca / Fabrica
+    (23.103, -82.370),  # Via Blanca sur
+    (23.102, -82.340),  # Via Blanca (Guanabacoa)
+    (23.115, -82.320),  # Via Blanca (Alamar)
+    (23.140, -82.320),  # Via Monumental
+]
+
 
 def _norm(texto: Any) -> str:
     return "".join(
@@ -110,6 +124,18 @@ def _punto_cerca_de_via(x: float, y: float,
                          pts[i + 1][0], pts[i + 1][1]) <= radio:
                 return True
     return False
+
+
+def es_paso_tunel(nombre: Any) -> bool:
+    """True si el paso pertenece al Tunel de la Bahia o sus accesos."""
+    n = _norm(nombre)
+    return ("tunel de la bahia" in n or "acceso al tunel" in n
+            or n == "acceso a zulueta")
+
+
+def vias_desvio_tunel() -> List[List[Tuple[float, float]]]:
+    """Waypoints del rodeo costero por Avenida del Puerto, en ambos sentidos."""
+    return [list(_DESVIO_TUNEL), list(reversed(_DESVIO_TUNEL))]
 
 
 def _coords_paso(paso: Dict[str, Any]) -> List[Tuple[float, float]]:
