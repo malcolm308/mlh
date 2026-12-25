@@ -119,6 +119,7 @@ class AsistenteRutaService extends ChangeNotifier {
   String? _fase; // 'recogida' | 'destino'
   LatLng? _origen;
   LatLng? _destino;
+  String? _tipoVehiculo;
   bool _pidiendo = false;
 
   /// Generacion de la ruta. Cada `iniciar`/`detener` la incrementa: una
@@ -161,7 +162,10 @@ class AsistenteRutaService extends ChangeNotifier {
     required String fase,
     required LatLng origen,
     required LatLng destino,
+    String? tipoVehiculo,
   }) async {
+    final tipo = (tipoVehiculo ?? '').trim();
+    if (tipo.isNotEmpty) _tipoVehiculo = tipo;
     final mismo = _tripId == tripId &&
         _fase == fase &&
         _destino != null &&
@@ -408,6 +412,7 @@ class AsistenteRutaService extends ChangeNotifier {
           'origin': {'lat': origen.latitude, 'lng': origen.longitude},
           'destination': {'lat': destino.latitude, 'lng': destino.longitude},
           'profile': 'driving',
+          if (_tipoVehiculo != null) 'vehicle_type': _tipoVehiculo,
         },
       );
       // Respuesta tardia de un viaje/fase que ya no existe: no se toca la cola.

@@ -54,6 +54,7 @@ def _perfil_cliente(doc: dict) -> dict:
         "fondo": float(doc.get("Fondo") or 0),
         "codigo_referido": codigo,
         "descuentos_disponibles": int(doc.get("descuentos_disponibles") or 0),
+        "telefono_verificado": doc.get("telefono_verificado") is True,
         **promo,
     }
 

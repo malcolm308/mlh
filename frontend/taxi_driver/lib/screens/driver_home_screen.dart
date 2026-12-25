@@ -544,6 +544,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     unawaited(OfertasBackgroundService.marcarPrimerPlano(true));
     _bg.configurar();
     _tipoVehiculoActivo = widget.profile.tipoVehiculo;
+    _recalc.configurarVehiculo(_tipoVehiculoActivo);
     _nombreVehiculoActivo = widget.profile.vehicleModel.trim().isEmpty
         ? null
         : widget.profile.vehicleModel.trim();
@@ -1120,6 +1121,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
           return;
         }
         _tipoVehiculoActivo = activo.tipoVehiculo;
+        _recalc.configurarVehiculo(_tipoVehiculoActivo);
         _nombreVehiculoActivo = _nombreDeVehiculo(activo);
 
         await widget.api.setDriverStatus(widget.driverId, 'available');
@@ -1349,6 +1351,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         fase: 'recogida',
         origen: _driverPos,
         destino: viaje.pickup ?? viaje.dropoff ?? _driverPos,
+        tipoVehiculo: _tipoVehiculoActivo,
       ),
     );
     _refreshRoutes();
@@ -2119,10 +2122,12 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     if (inTripPhase) {
       toPickup = null;
       toDropoff = dropoff != null
-          ? await OsrmService.route(pickup, dropoff)
+          ? await OsrmService.route(pickup, dropoff,
+              vehicleType: _tipoVehiculoActivo)
           : null;
     } else {
-      toPickup = await OsrmService.route(_driverPos, pickup);
+      toPickup = await OsrmService.route(_driverPos, pickup,
+          vehicleType: _tipoVehiculoActivo);
       toDropoff = null;
     }
     if (!mounted || req != _routeReq) return;
@@ -2748,6 +2753,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
           fase: 'recogida',
           origen: _driverPos,
           destino: trip.pickup ?? trip.dropoff ?? _driverPos,
+          tipoVehiculo: _tipoVehiculoActivo,
         ),
       );
       _refreshRoutes();
@@ -2889,6 +2895,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
             fase: 'destino',
             origen: _driverPos,
             destino: updated.dropoff ?? _driverPos,
+            tipoVehiculo: _tipoVehiculoActivo,
           ),
         );
       }
@@ -2950,6 +2957,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
             fase: 'destino',
             origen: _driverPos,
             destino: actual.dropoff ?? _driverPos,
+            tipoVehiculo: _tipoVehiculoActivo,
           ),
         );
       }
@@ -6000,6 +6008,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
           );
           setState(() {
             _tipoVehiculoActivo = seleccion.tipoVehiculo;
+            _recalc.configurarVehiculo(_tipoVehiculoActivo);
             _nombreVehiculoActivo = _nombreDeVehiculo(seleccion);
             if (cambioTipo) {
               // Una oferta del tipo anterior no se puede atender con el

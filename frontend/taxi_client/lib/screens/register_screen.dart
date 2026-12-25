@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:intl_phone_field/intl_phone_field.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../api_config.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import 'client_home_screen.dart';
@@ -89,7 +88,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
       await prefs.setString('client_email', _email.text.trim());
 
       if (!mounted) return;
-      if (ApiConfig.clientePrueba && !profile.telefonoVerificado) {
+      if (!profile.telefonoVerificado) {
         Navigator.of(context).pushReplacement(MaterialPageRoute(
           builder: (_) => VerificacionTelefonoScreen(
             api: api,

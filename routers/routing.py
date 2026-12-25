@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from routers import vias_restringidas
+
 router = APIRouter(prefix="/api/routing", tags=["Routing"])
 
 # El mismo servidor que usa la app para la ruta inicial. Se deja configurable
@@ -80,6 +82,9 @@ class RecalcularRequest(BaseModel):
     origin: Punto
     destination: Punto
     profile: str = Field(default="driving")
+    # Tipo de vehiculo activo del chofer (`moto`/`triciclo` evitan las vias
+    # donde OSM marca motorcycle=no, como el tunel y 5ta Avenida).
+    vehicle_type: Optional[str] = None
     previous_route_id: Optional[str] = None
 
 
@@ -198,12 +203,25 @@ def _paso_a_dict(paso: Dict[str, Any]) -> Dict[str, Any]:
 def _steps_y_nodos(ruta: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[int]]:
     pasos: List[Dict[str, Any]] = []
     nodos: List[int] = []
-    for etapa in ruta.get("legs", []):
+    etapas = ruta.get("legs", [])
+    for i_etapa, etapa in enumerate(etapas):
         anot = etapa.get("annotation") or {}
         nodos_etapa = anot.get("nodes") or []
         if isinstance(nodos_etapa, list):
             nodos.extend(int(n) for n in nodos_etapa if isinstance(n, (int, float)))
-        for paso in etapa.get("steps", []):
+        steps = etapa.get("steps", [])
+        for i_paso, paso in enumerate(steps):
+            tipo = (paso.get("maneuver") or {}).get("type")
+            # OSRM parte la ruta en una etapa por cada waypoint intermedio y
+            # agrega un `arrive`/`depart` en el punto de paso. No son
+            # maniobras reales: mostrarlas diria "Llegó a su destino" a mitad
+            # del recorrido.
+            if len(etapas) > 1:
+                if (i_paso == len(steps) - 1 and i_etapa < len(etapas) - 1
+                        and tipo == "arrive"):
+                    continue
+                if i_paso == 0 and i_etapa > 0 and tipo == "depart":
+                    continue
             pasos.append(_paso_a_dict(paso))
     return pasos, nodos
 
@@ -268,6 +286,77 @@ def _instruccion(tipo: str, modificador: Optional[str], nombre: str) -> str:
     return texto or "Continúe hacia su destino"
 
 
+def _url_ruta_puntos(puntos: List[tuple[float, float]],
+                     alternatives: bool = False) -> str:
+    """URL de OSRM para una lista de (lat, lng)."""
+    coords = ";".join(f"{lng},{lat}" for lat, lng in puntos)
+    alt = "true" if alternatives else "false"
+    return (
+        f"{OSRM_BASE}/{coords}"
+        f"?overview=full&geometries=geojson&steps=true"
+        f"&alternatives={alt}&annotations=nodes"
+    )
+
+
+async def _ruta_para_vehiculo(origin: Punto, destination: Punto,
+                              perfil: str, vehicle_type: Optional[str]
+                              ) -> Optional[Dict[str, Any]]:
+    """Ruta de OSRM respetando las vias prohibidas de moto/triciclo.
+
+    Para coches devuelve la primera ruta sin tocar nada. Para moto/triciclo,
+    si la ruta directa usa una via con `motorcycle=no` (5ta Avenida, Tunel de
+    la Bahia, etc.) fuerza un rodeo con waypoints por 1ra/3ra Avenida.
+    Devuelve None si no existe ninguna ruta legal entre los puntos.
+    """
+    origen = (origin.lat, origin.lng)
+    destino = (destination.lat, destination.lng)
+    cuerpo = await _get_osrm(_url_ruta_puntos([origen, destino]))
+    rutas = cuerpo.get("routes") or []
+    if not rutas:
+        return None
+    ruta = rutas[0]
+    if (perfil != "driving"
+            or not vias_restringidas.es_vehiculo_restringido(vehicle_type)):
+        return ruta
+    malos = vias_restringidas.pasos_prohibidos(
+        ruta, origen, destino, vehicle_type)
+    if not malos:
+        return ruta
+
+    # Rodeo forzado por las avenidas paralelas permitidas. 1ra Avenida va
+    # primero porque en Miramar es la que se puede recorrer en ambos sentidos;
+    # 3ra Avenida queda como respaldo. Se devuelve la primera ruta legal para
+    # no encadenar peticiones extra a OSRM (el movil pide esto en navegacion).
+    desvios = vias_restringidas.vias_desvio(malos)
+    for grupo in ("1ra", "3ra"):
+        vias = desvios.get(grupo) or []
+        if not vias:
+            continue
+        try:
+            respuesta = await _get_osrm(
+                _url_ruta_puntos([origen] + vias + [destino]))
+        except HTTPException:
+            continue
+        for candidata in respuesta.get("routes") or []:
+            if not vias_restringidas.pasos_prohibidos(
+                    candidata, origen, destino, vehicle_type):
+                return candidata
+    return None
+
+
+def _ruta_legal_o_404(ruta: Optional[Dict[str, Any]],
+                      req: RecalcularRequest) -> Dict[str, Any]:
+    if ruta is not None:
+        return ruta
+    if vias_restringidas.es_vehiculo_restringido(req.vehicle_type):
+        raise HTTPException(
+            status_code=404,
+            detail=("No hay ruta permitida para ese vehiculo sin usar vias "
+                    "restringidas."),
+        )
+    raise HTTPException(status_code=404, detail="No hay ruta entre esos puntos.")
+
+
 @router.post("/recalculate", response_model=RecalcularResponse)
 async def recalcular(req: RecalcularRequest):
     """Recalcula la ruta entre origen y destino.
@@ -277,22 +366,11 @@ async def recalcular(req: RecalcularRequest):
     """
     perfil = _perfil_valido(req.profile)
 
-    # OSRM trabaja en orden lon,lat. El payload llega lat,lng porque es el que
-    # usa la app en el resto de endpoints.
-    url = (
-        f"{OSRM_BASE}/{req.origin.lng},{req.origin.lat};"
-        f"{req.destination.lng},{req.destination.lat}"
-        "?overview=full&geometries=geojson&steps=true&alternatives=false"
-        "&annotations=nodes"
+    ruta = _ruta_legal_o_404(
+        await _ruta_para_vehiculo(
+            req.origin, req.destination, perfil, req.vehicle_type),
+        req,
     )
-
-    cuerpo = await _get_osrm(url)
-    rutas = cuerpo.get("routes") or []
-    if not rutas:
-        # OSRM responde 200 con routes vacio cuando no hay camino posible.
-        raise HTTPException(status_code=404, detail="No hay ruta entre esos puntos.")
-
-    ruta = rutas[0]
     geometria = ruta.get("geometry")
     if not isinstance(geometria, dict) or geometria.get("type") != "LineString":
         raise HTTPException(status_code=502, detail="OSRM devolvio una geometria inesperada.")
@@ -337,19 +415,12 @@ async def navegacion(req: RecalcularRequest):
                         la calle exacta y no contra la polilinea entera
         nodos           nodos OSM de union, alineados con `geometria`
     """
-    _perfil_valido(req.profile)
-    url = (
-        f"{OSRM_BASE}/{req.origin.lng},{req.origin.lat};"
-        f"{req.destination.lng},{req.destination.lat}"
-        "?overview=full&geometries=geojson&steps=true&alternatives=false"
-        "&annotations=nodes"
+    perfil = _perfil_valido(req.profile)
+    ruta = _ruta_legal_o_404(
+        await _ruta_para_vehiculo(
+            req.origin, req.destination, perfil, req.vehicle_type),
+        req,
     )
-
-    cuerpo = await _get_osrm(url)
-    rutas = cuerpo.get("routes") or []
-    if not rutas:
-        raise HTTPException(status_code=404, detail="No hay ruta entre los puntos dados.")
-    ruta = rutas[0]
 
     pasos, nodos = _steps_y_nodos(ruta)
     for paso in pasos:

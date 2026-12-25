@@ -123,6 +123,14 @@ class RouteRecalculationService extends ChangeNotifier {
 
   RouteRecalcState _estado = RouteRecalcState.idle;
 
+  /// Tipo de vehiculo activo (`moto`, `triciclo`, ...). Viaja al backend para
+  /// que el recalculo tambien evite las vias prohibidas a ese vehiculo.
+  String? _tipoVehiculo;
+
+  void configurarVehiculo(String? tipo) {
+    _tipoVehiculo = (tipo ?? '').trim().isEmpty ? null : tipo!.trim();
+  }
+
   /// Estado actual, para que la UI muestre el indicador discreto.
   RouteRecalcState get estado => _estado;
 
@@ -450,6 +458,7 @@ void iniciar({required List<LatLng> ruta, required LatLng destino}) {
         'origin': {'lat': origen.latitude, 'lng': origen.longitude},
         'destination': {'lat': destino.latitude, 'lng': destino.longitude},
         'profile': 'driving',
+        if (_tipoVehiculo != null) 'vehicle_type': _tipoVehiculo,
       });
       // El candado se suelta en cuanto llega la respuesta, antes de decidir que
       // hacer con ella: si se quedara puesto durante el enfriamiento, un fallo

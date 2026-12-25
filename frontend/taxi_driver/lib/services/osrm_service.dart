@@ -66,13 +66,18 @@ class OsrmService {
   /// ([ApiConfig.osrmTimeout]) y no el generico de 15 s del [ApiClient].
   ///
   /// Antes de rendirse, se intenta la cache: ver [_cacheada].
-  static Future<OsrmRoute?> route(LatLng from, LatLng to) async {
+  ///
+  /// [vehicleType] (`moto`, `triciclo`, ...) viaja al backend para que la
+  /// ruta evite las vias prohibidas a ese vehiculo (5ta Avenida, tunel...).
+  static Future<OsrmRoute?> route(LatLng from, LatLng to,
+      {String? vehicleType}) async {
     final cronometro = Stopwatch()..start();
+    final tipo = (vehicleType ?? '').trim();
 
     // Ya se tiene esta ruta exacta y es reciente: no se vuelve a preguntar.
     // Ademas asi no se golpea el proxy en cada tic del GPS, que es lo que
     // hacia que el calculo se degradara con el tiempo.
-    final exacta = _cacheada(from, to, exacta: true);
+    final exacta = _cacheada(from, to, exacta: true, vehicleType: tipo);
     if (exacta != null) {
       debugPrint('[OSRM] CACHE ${cronometro.elapsedMilliseconds} ms - '
           '${exacta.points.length} puntos, sin consultar');
@@ -86,6 +91,7 @@ class OsrmService {
           'origin': {'lat': from.latitude, 'lng': from.longitude},
           'destination': {'lat': to.latitude, 'lng': to.longitude},
           'profile': 'driving',
+          if (tipo.isNotEmpty) 'vehicle_type': tipo,
         },
         timeout: ApiConfig.osrmTimeout,
       );
@@ -98,7 +104,7 @@ class OsrmService {
         debugPrint('[OSRM] FALLA en ${cronometro.elapsedMilliseconds} ms - '
             'sin ruta para ${from.latitude},${from.longitude} -> '
             '${to.latitude},${to.longitude}');
-        return _cacheada(from, to, exacta: false);
+        return _cacheada(from, to, exacta: false, vehicleType: tipo);
       }
       final ruta = OsrmRoute(
         points: coords
@@ -116,6 +122,7 @@ class OsrmService {
         origen: from,
         destino: to,
         ruta: ruta,
+        vehtype: tipo,
         cuando: DateTime.now(),
       );
       debugPrint('[OSRM] OK en ${cronometro.elapsedMilliseconds} ms - '
@@ -127,7 +134,7 @@ class OsrmService {
       // caer dentro de un edificio.
       return ruta;
     } catch (e) {
-      final guardada = _cacheada(from, to, exacta: false);
+      final guardada = _cacheada(from, to, exacta: false, vehicleType: tipo);
       debugPrint('[OSRM] FALLA en ${cronometro.elapsedMilliseconds} ms - '
           'sin geometria de calles: $e'
           '${guardada == null ? '' : ' (se reutiliza la ultima ruta buena)'}');
@@ -141,9 +148,11 @@ class OsrmService {
   /// decimales, ~11 m). Sin ella basta con que el destino sea el mismo para
   /// alguno: el vehiculo se ha movido un poco, pero la ruta por calles sigue
   /// siendo la correcta y desde luego mejor que la recta.
-  static OsrmRoute? _cacheada(LatLng from, LatLng to, {required bool exacta}) {
+  static OsrmRoute? _cacheada(LatLng from, LatLng to,
+      {required bool exacta, String vehicleType = ''}) {
     final c = _ultima;
     if (c == null) return null;
+    if (c.vehtype != vehicleType) return null;
     final edad = DateTime.now().difference(c.cuando);
     final vida = exacta ? _vigeExacta : _vigeAproximada;
     if (edad > vida) return null;
@@ -187,12 +196,14 @@ class _RutaCache {
   final LatLng origen;
   final LatLng destino;
   final OsrmRoute ruta;
+  final String vehtype;
   final DateTime cuando;
 
   _RutaCache({
     required this.origen,
     required this.destino,
     required this.ruta,
+    required this.vehtype,
     required this.cuando,
   });
 }

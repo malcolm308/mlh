@@ -9,7 +9,7 @@ import 'client_home_screen.dart';
 
 /// Verificación del teléfono del pasajero con el bot de Telegram.
 ///
-/// Solo se muestra en el build de prueba (`ApiConfig.clientePrueba`) y bloquea
+/// Obligatoria en todos los builds, incluido el AAB de Google Play: bloquea
 /// el acceso al home hasta que el backend marca `telefono_verificado`.
 class VerificacionTelefonoScreen extends StatefulWidget {
   final ApiService api;

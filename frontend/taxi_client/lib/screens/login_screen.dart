@@ -117,7 +117,9 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _goHome(ApiService api, ClientProfile profile, String clientId) {
-    if (ApiConfig.clientePrueba && !profile.telefonoVerificado) {
+    // Verificacion obligatoria en todos los builds (incluido Google Play):
+    // ningun pasajero entra al home sin confirmar su telefono con el bot.
+    if (!profile.telefonoVerificado) {
       Navigator.of(context).pushReplacement(MaterialPageRoute(
         builder: (_) => VerificacionTelefonoScreen(
           api: api,

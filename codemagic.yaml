@@ -152,8 +152,8 @@ workflows:
       groups:
         - rapitaxi_cliente_android # keystore + contraseñas del cliente
       vars:
-        APP_VERSION_NAME: 1.0.45   # cambiar en cada release
-        APP_VERSION_CODE: 6049     # DEBE ser mayor que 6048 (último en Play)
+        APP_VERSION_NAME: 1.0.46   # cambiar en cada release
+        APP_VERSION_CODE: 6050     # DEBE ser mayor que 6049 (último en Play)
     working_directory: frontend/taxi_client
     scripts:
       - *android_signing
@@ -178,8 +178,8 @@ workflows:
       groups:
         - rapitaxi_ios             # App Store Connect API Key
       vars:
-        APP_VERSION_NAME: 1.0.45   # cambiar en cada release
-        APP_VERSION_CODE: 6049
+        APP_VERSION_NAME: 1.0.46   # cambiar en cada release
+        APP_VERSION_CODE: 6050
         IOS_BUNDLE_ID: com.taxirapid.taxi_client
         IOS_SCHEME: Runner
     working_directory: frontend/taxi_client
@@ -205,8 +205,8 @@ workflows:
       groups:
         - rapitaxi_chofer_android # keystore + contraseñas del chofer
       vars:
-        APP_VERSION_NAME: 1.0.52   # cambiar en cada release
-        APP_VERSION_CODE: 6063     # DEBE ser mayor que 6062 (ya subido)
+        APP_VERSION_NAME: 1.0.55   # cambiar en cada release
+        APP_VERSION_CODE: 6065     # DEBE ser mayor que 6064 (último chofer)
     working_directory: frontend/taxi_driver
     scripts:
       - *android_signing
@@ -231,8 +231,8 @@ workflows:
       groups:
         - rapitaxi_ios    # App Store Connect API Key
       vars:
-        APP_VERSION_NAME: 1.0.52   # cambiar en cada release
-        APP_VERSION_CODE: 6063
+        APP_VERSION_NAME: 1.0.55   # cambiar en cada release
+        APP_VERSION_CODE: 6065
         IOS_BUNDLE_ID: com.taxirapid.driver
         IOS_SCHEME: Runner
     working_directory: frontend/taxi_driver
