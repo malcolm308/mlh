@@ -153,6 +153,41 @@ def render(api, admin_email: str = "") -> None:
     st.download_button("⬇️ Descargar esta página en CSV", csv,
                        file_name="clientes_rapitaxi.csv", mime="text/csv")
 
+    # Exportacion completa de contactos para difusion MANUAL desde WhatsApp
+    # (lista de difusion / WhatsApp Business). Incluye el telefono con prefijo
+    # internacional y una columna `WhatsApp` solo con digitos (wa.me).
+    try:
+        datos_contactos = ui.cargar(
+            "clientes:contactos", 60,
+            lambda: api.contactos_clientes())
+    except ApiError as exc:
+        datos_contactos = {}
+        st.caption("No se pudieron preparar los contactos: %s"
+                   % explicar_error(exc))
+    contactos = datos_contactos.get("contactos") or []
+    if contactos:
+        filas_contactos = [{
+            "Nombre": c.get("nombre") or "",
+            "Telefono": c.get("telefono") or "",
+            "WhatsApp": c.get("whatsapp") or "",
+            "Correo": c.get("email") or "",
+            "Estado": _estado(c),
+            "Alta": ui.fecha_hora(c.get("creado")) or "",
+        } for c in contactos]
+        csv_contactos = (pd.DataFrame(filas_contactos)
+                         .to_csv(index=False).encode("utf-8-sig"))
+        st.download_button(
+            "Exportar TODOS los contactos para difusion (CSV)",
+            csv_contactos,
+            file_name="contactos_rapitaxi_whatsapp.csv",
+            mime="text/csv",
+            key="clientes:exportar_contactos",
+        )
+        st.caption(
+            "El CSV trae %d contactos con telefono internacional y la columna "
+            "WhatsApp (solo digitos). El envio se hace manualmente desde tu "
+            "WhatsApp o una lista de difusion." % len(contactos))
+
     _zona_borrado(api, clientes)
 
 

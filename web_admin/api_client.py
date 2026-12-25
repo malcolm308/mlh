@@ -291,6 +291,13 @@ class ApiClient:
             params["incluir_eliminados"] = "true"
         return self._json("GET", "/users/admin/buscar", params=params)
 
+    def contactos_clientes(self, q: str = "") -> dict:
+        """Todos los pasajeros con telefono visible y numero para WhatsApp."""
+        params: dict = {}
+        if q:
+            params["q"] = q
+        return self._json("GET", "/users/admin/contactos", params=params)
+
     def borrar_cliente(self, cliente_id: str) -> dict:
         return self._json("POST", "/users/admin/eliminar/%s" % cliente_id)
 

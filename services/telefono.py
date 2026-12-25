@@ -139,6 +139,20 @@ def formato_telefono(raw: Any) -> Optional[str]:
     return digitos
 
 
+def telefono_whatsapp(raw: Any) -> Optional[str]:
+    """Telefono en digitos internacionales para WhatsApp (`wa.me/<numero>`).
+
+    Usa el mismo formato visible que el panel (`+53 59295207`) y quita los
+    separadores: 59295207 -> 5359295207; +1 305-123-4567 -> 13051234567.
+    No inventa prefijos: respeta el que traiga el registro.
+    """
+    visible = formato_telefono(raw)
+    if not visible:
+        return None
+    digitos = _solo_digitos(visible)
+    return digitos or None
+
+
 def normalizar_telefono(raw: Any) -> str:
     """Deja solo los digitos y quita el prefijo de Cuba.
 

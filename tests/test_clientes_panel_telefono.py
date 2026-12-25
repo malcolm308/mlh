@@ -148,6 +148,40 @@ class TestClientePublico(unittest.TestCase):
         self.assertIsNone(fila["telefono"])
 
 
+class TestContactosWhatsapp(unittest.TestCase):
+
+    def test_telefono_whatsapp_respeta_prefijo(self):
+        from services.telefono import telefono_whatsapp
+        self.assertEqual(telefono_whatsapp("59295207"), "5359295207")
+        self.assertEqual(telefono_whatsapp("+53 5929 5207"), "5359295207")
+        self.assertEqual(telefono_whatsapp("+1 305-123-4567"), "13051234567")
+        self.assertEqual(telefono_whatsapp("+34 612 345 678"), "34612345678")
+        self.assertIsNone(telefono_whatsapp(""))
+
+    def test_endpoint_contactos_exporta_whatsapp(self):
+        docs = [
+            {"_id": ObjectId(), "Nombre": "Ana", "Apellidos": "Perez",
+             "email": "ana@test.com", "numero_de_telefono": "59295207",
+             "Enable": True, "eliminado": False},
+            {"_id": ObjectId(), "Nombre": "Luis", "Apellidos": "Gomez",
+             "email": "luis@test.com", "numero_de_telefono": "+5359295208",
+             "Enable": False, "eliminado": False},
+            {"_id": ObjectId(), "Nombre": "Baja", "eliminado": True},
+        ]
+        original = users.users_coleccion
+        users.users_coleccion = _FakeUsersCollection(docs)
+        try:
+            res = asyncio.run(users.contactos_clientes(
+                q="", admin={"id": "admin"}))
+        finally:
+            users.users_coleccion = original
+        self.assertEqual(res["total"], 2)
+        por_nombre = {c["nombre"]: c for c in res["contactos"]}
+        self.assertEqual(por_nombre["Ana Perez"]["whatsapp"], "5359295207")
+        self.assertEqual(por_nombre["Ana Perez"]["telefono"], "+53 59295207")
+        self.assertEqual(por_nombre["Luis Gomez"]["whatsapp"], "5359295208")
+
+
 class TestBuscarClientes(unittest.TestCase):
 
     def setUp(self):

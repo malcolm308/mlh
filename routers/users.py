@@ -16,7 +16,7 @@ from db.Administración.auth import verify_token as verify_admin_token
 from db.Cliente.connection import cliente_db
 from services.codigos_referido import asegurar_codigo
 from routers.admin_roles import REQUIERE_OPERADOR_REGISTROS, REQUIERE_SUPER
-from services.telefono import formato_telefono
+from services.telefono import formato_telefono, telefono_whatsapp
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,40 @@ async def buscar_clientes(
             .skip(skip).limit(limit))
     salida = [_cliente_publico(d) for d in docs]
     return {"clientes": salida, "total": total, "skip": skip, "limit": limit}
+
+@router.get("/admin/contactos")
+async def contactos_clientes(
+    q: str = "",
+    admin: dict = Depends(REQUIERE_OPERADOR_REGISTROS),
+):
+    """Contactos de pasajeros listos para exportar y difundir manualmente.
+
+    Devuelve el telefono visible con prefijo (`+53 59295207`) y ademas
+    `whatsapp` en digitos internacionales (`5359295207`) para pegar en
+    WhatsApp/wa.me o importar a una lista de difusion. No envia mensajes:
+    la difusion es manual desde el telefono del administrador.
+    """
+    filtro: dict = {"eliminado": {"$ne": True}}
+    texto = (q or "").strip()
+    if texto:
+        patron = {"$regex": re.escape(texto), "$options": "i"}
+        filtro["$or"] = [
+            {"numero_de_telefono": patron},
+            {"phone": patron},
+            {"email": patron},
+            {"Nombre": patron},
+            {"Apellidos": patron},
+        ]
+    docs = (users_coleccion.find(filtro, {"password": 0, "password_hash": 0})
+            .sort([("Nombre", 1), ("Apellidos", 1)]).limit(5000))
+    contactos = []
+    for d in docs:
+        fila = _cliente_publico(d)
+        fila["whatsapp"] = telefono_whatsapp(
+            d.get("numero_de_telefono") or d.get("phone"))
+        contactos.append(fila)
+    return {"contactos": contactos, "total": len(contactos)}
+
 
 @router.get("/me")
 async def get_my_profile(user: dict = Depends(get_current_user)):

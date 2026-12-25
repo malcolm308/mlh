@@ -175,7 +175,8 @@ def _chofer_out(doc: dict) -> dict:
         "driver_id": str(doc["_id"]),
         "nombre": " ".join(filter(None, [doc.get("Nombre"), doc.get("Apellidos")])).strip(),
         "email": doc.get("email"),
-        "telefono": doc.get("numero_de_telefono"),
+        "telefono": _telefono_visible(
+            doc.get("numero_de_telefono") or doc.get("phone")),
         "estado": estado_de(doc),
         "motivo": doc.get("motivo_habilitacion"),
         "revisado_por": doc.get("revisado_por"),
@@ -556,11 +557,22 @@ async def listar_choferes(estado: Optional[str] = None, q: Optional[str] = None,
     query = {}
     if q:
         texto = q.strip()
+        patron = re.escape(texto)
         query["$or"] = [
-            {"email": {"$regex": texto, "$options": "i"}},
-            {"Nombre": {"$regex": texto, "$options": "i"}},
-            {"Apellidos": {"$regex": texto, "$options": "i"}},
+            {"email": {"$regex": patron, "$options": "i"}},
+            {"Nombre": {"$regex": patron, "$options": "i"}},
+            {"Apellidos": {"$regex": patron, "$options": "i"}},
+            {"numero_de_telefono": {"$regex": patron, "$options": "i"}},
+            {"phone": {"$regex": patron, "$options": "i"}},
         ]
+        digitos = re.sub(r"\D", "", texto)
+        if len(digitos) >= 7:
+            # El panel muestra el telefono con prefijo (`+53 59295207`) pero en
+            # la base puede estar sin el o con espacios: se busca tambien por
+            # los ultimos 8 digitos, como en clientes y en el login.
+            cola = {"$regex": re.escape(digitos[-8:]) + "$"}
+            query["$or"].append({"numero_de_telefono": cola})
+            query["$or"].append({"phone": cola})
 
     docs = list(chofer_coleccion.find(query, {"password": 0}).sort("created_at", -1))
     choferes = [_chofer_out(d) for d in docs]
