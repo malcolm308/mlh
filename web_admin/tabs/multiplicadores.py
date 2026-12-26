@@ -185,7 +185,8 @@ def render(api, admin_email: str = "") -> None:
     st.caption(
         "%d municipios  ·  %d en modo automatico  ·  %d activas. "
         "El modo automatico combina los 2 criterios con pesos "
-        "(carreras directo, choferes inverso) en una ventana de 1 hora."
+        "(carreras directo, choferes inverso) en una ventana de 1 hora "
+        "y se recalcula solo cada ~20 s con cada consulta de zonas."
         % (len(zonas), automaticas, activas)
     )
 

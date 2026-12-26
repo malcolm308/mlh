@@ -26,6 +26,14 @@ logger = logging.getLogger(__name__)
 # Ventana del criterio de carreras del modo automatico: 1 hora fija.
 VENTANA_CARRERAS_MIN = 60
 
+# Refresco del modo automatico: si han pasado >= 20 s desde el ultimo
+# reciclaje y hay zonas en modo automatico, la PROXIMA consulta de zonas
+# (`GET /demand/zones` del app test o el listado del panel) dispara el
+# recalculo solo. Sin cron ni workers: Render free no los tiene, y la
+# lectura regular de la capa de calor hace de reloj. Las zonas manuales
+# nunca se tocan y los viajes congelados tampoco.
+INTERVALO_RECALCULO_AUTO = 20.0
+
 # TTL de las cachas locales. El panel cambia multiplicadores en caliente y el
 # recuento de choferes/carreras cambia por si solo: 30 s es un buen compromiso
 # entre frescura y no martillar Postgres en cada cotizacion.
@@ -79,6 +87,10 @@ _cache_metricas: dict[str, tuple[float, dict]] = {}
 
 # Pesos por defecto del modo automatico (configurables por zona en weights).
 PESOS_DEFECTO = {"carreras": 0.6, "choferes": 0.4}
+
+# Estado del refresco automatico (ver INTERVALO_RECALCULO_AUTO).
+_ultimo_recalculo = 0.0
+_en_recalculo = False
 
 
 def _redondear(valor: float) -> float:
@@ -350,6 +362,37 @@ async def metricas_por_zona() -> dict[str, dict]:
         logger.exception("surge: no se pudieron calcular las metricas")
 
     _cache_metricas["todas"] = (ahora, metricas)
+
+    # Refresco automatico: si toca, recalcula las zonas en modo automatic
+    # ANTES de devolver. Se hace aqui (y no en un cron) porque la lectura
+    # regular de zonas es el reloj natural del sistema; el guard de
+    # `_en_recalculo` evita la recursion (el recalculo vuelve a leer
+    # metricas) y `_ultimo_recalculo` evita recalculos en cada llamada.
+    global _ultimo_recalculo, _en_recalculo
+    if not _en_recalculo and (
+            time.monotonic() - _ultimo_recalculo) >= INTERVALO_RECALCULO_AUTO:
+        _ultimo_recalculo = time.monotonic()
+        try:
+            with get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM zone_surges
+                     WHERE zone_code LIKE 'habana_%%'
+                       AND mode = 'automatic' AND active = TRUE
+                    """
+                )
+                automaticas = int(cur.fetchone()[0])
+                cur.close()
+            if automaticas:
+                _en_recalculo = True
+                try:
+                    await recalcular_automatico()
+                finally:
+                    _en_recalculo = False
+        except Exception:
+            logger.exception("surge: fallo el refresco automatico")
+
     return metricas
 
 
@@ -451,6 +494,8 @@ async def recalcular_automatico() -> dict:
         logger.exception("surge: fallo el recalculo automatico")
         raise
 
+    global _ultimo_recalculo
+    _ultimo_recalculo = time.monotonic()
     invalidar_cache()
     return {"actualizados": actualizados, "metricas": metricas,
             "ventana_min": VENTANA_CARRERAS_MIN}
