@@ -156,6 +156,13 @@ def _buscar_zona_postgis(lat: float, lng: float) -> Optional[dict]:
                            precio_km_zona_moto
                       FROM zones
                      WHERE active = TRUE
+                       -- SOLO zonas de negocio (p.ej. aeropuerto). Los 15
+                       -- municipios de demanda dinamica viven en esta misma
+                       -- tabla pero NO son zonas de precio por km: sin este
+                       -- filtro, cualquier punto dentro de un municipio se
+                       -- cotizaba como zona especial (precio 600/1000/1200/700
+                       -- y coeficiente forzado a 1.0), pisando la tarifa real.
+                       AND code NOT LIKE 'habana_%'
                        AND ST_Contains(geom::geometry,
                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326))
                      ORDER BY id
