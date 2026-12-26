@@ -92,6 +92,30 @@ def _tarjeta_zona(api, zona: dict) -> None:
                 invalidar("surge_zonas")
                 st.rerun()
     with col_hist:
+        with st.expander("Pesos del modo automatico"):
+            pesos = zona.get("weights") or {}
+            w_c = float(pesos.get("carreras", 0.6))
+            w_h = float(pesos.get("choferes", 0.4))
+            st.caption(
+                "Cuanto pesa cada criterio al recalcular esta zona "
+                "(se normalizan entre si). Por defecto 0.6 / 0.4.")
+            n_c = st.number_input(
+                "Peso carreras", min_value=0.0, max_value=1.0, step=0.1,
+                value=w_c, key="wc_%s" % code)
+            n_h = st.number_input(
+                "Peso choferes", min_value=0.0, max_value=1.0, step=0.1,
+                value=w_h, key="wh_%s" % code)
+            if st.button("Guardar pesos", key="pesos_%s" % code):
+                try:
+                    api.surge_fijar_pesos(code, n_c, n_h)
+                except ApiError as exc:
+                    st.error(explicar_error(exc))
+                else:
+                    flash("success",
+                          "Pesos de %s: carreras %.1f / choferes %.1f."
+                          % (nombre, n_c, n_h))
+                    invalidar("surge_zonas")
+                    st.rerun()
         with st.expander("Historial de cambios"):
             try:
                 datos = api.surge_historial(code)

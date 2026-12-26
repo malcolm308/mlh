@@ -268,6 +268,11 @@ class ApiClient:
     def surge_recalcular(self) -> dict:
         return self._json("POST", "/admin/surge/recalculate", json={})
 
+    def surge_fijar_pesos(self, zone_id: str, carreras: float,
+                          choferes: float) -> dict:
+        return self._json("PUT", "/admin/surge/zones/%s/weights" % zone_id,
+                          json={"carreras": carreras, "choferes": choferes})
+
     def surge_reset(self) -> dict:
         """Todas las zonas a 1.00 (demanda apagada)."""
         return self._json("POST", "/admin/surge/reset", json={})

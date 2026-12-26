@@ -18,6 +18,7 @@ congelado (`surge_multiplier_applied`, `surge_zone_id`,
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Optional
 
@@ -244,6 +245,65 @@ async def admin_fijar_multiplicador(
 
     invalidar_cache()
     return {"zone_id": code, "multiplier": valor, "mode": "manual"}
+
+
+@router.put("/admin/surge/zones/{zone_code}/weights")
+async def admin_fijar_pesos(
+        zone_code: str,
+        cuerpo: dict,
+        authorization: Optional[str] = Header(default=None)):
+    """Pesos del modo automatico de una zona: carreras y choferes (0-1).
+
+    Se normalizan entre si al recalcular; subir `carreras` hace que la zona
+    suba mas agresivo con la demanda, subir `choferes` la baja mas rapido
+    con sobreoferta.
+    """
+    token = _token_de_admin(authorization)
+    code = zone_code.strip()
+    if code not in CODIGOS_HABANA:
+        raise HTTPException(status_code=404, detail="Zona desconocida")
+    try:
+        w_carreras = float(cuerpo.get("carreras"))
+        w_choferes = float(cuerpo.get("choferes"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422,
+                            detail="carreras/choferes deben ser numeros")
+    if w_carreras < 0 or w_choferes < 0 or (w_carreras + w_choferes) <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Los pesos deben ser >= 0 y su suma mayor que 0")
+
+    pesos = {"carreras": round(w_carreras, 3), "choferes": round(w_choferes, 3)}
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO zone_surges (zone_code, multiplier, mode, active,
+                                     weights, updated_at, updated_by)
+            VALUES (%s, 1.00, 'manual', TRUE, %s::jsonb, NOW(), %s)
+            ON CONFLICT (zone_code) DO UPDATE
+                SET weights = EXCLUDED.weights,
+                    updated_at = NOW(),
+                    updated_by = EXCLUDED.updated_by
+            """,
+            (code, json.dumps(pesos), str(token.get("sub") or "panel")),
+        )
+        cur.execute(
+            """
+            INSERT INTO zone_surge_history
+                (zone_code, multiplier, mode, reason, created_by)
+            VALUES (%s, 1.00, 'automatic', %s, %s)
+            """,
+            (code,
+             "Pesos automatico: carreras=%s choferes=%s"
+             % (pesos["carreras"], pesos["choferes"]),
+             str(token.get("sub") or "panel")),
+        )
+        conn.commit()
+        cur.close()
+
+    invalidar_cache()
+    return {"zone_id": code, "weights": pesos}
 
 
 @router.put("/admin/surge/zones/{zone_code}/mode")
