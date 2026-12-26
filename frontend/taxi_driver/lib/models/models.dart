@@ -388,6 +388,16 @@ final String status;
   /// Bono extra que recibe el chofer al cerrar el viaje con campana.
   final double bonoChoferCampana;
 
+  /// Multiplicador de demanda CONGELADO al pedirse el viaje (0.50-1.50).
+  ///
+  /// Lo calculo el backend en la zona de origen y quedo grabado con el
+  /// viaje: si el panel edita la zona despues, este valor NO cambia.
+  /// `null` = viaje sin politica aplicada (equivalente a 1.00).
+  final double? surgeMultiplier;
+
+  /// Municipio de La Habana donde quedo congelado el multiplicador.
+  final String? surgeZoneId;
+
   TripOffer({
     required this.tripId,
     this.clientId,
@@ -429,6 +439,8 @@ this.currency = 'CUP',
     this.montoBilleteraChofer = 0,
     this.montoRestante = 0,
     this.bonoChoferCampana = 0,
+    this.surgeMultiplier,
+    this.surgeZoneId,
   });
 
   /// Hay desglose de pago a mostrar (abono virtual y/o excedente externo).
@@ -597,6 +609,8 @@ currency: (j['currency'] ?? 'CUP').toString(),
             0,
         bonoChoferCampana:
             (j['bono_chofer_campana'] as num?)?.toDouble() ?? 0,
+        surgeMultiplier: (j['surge_multiplier_applied'] as num?)?.toDouble(),
+        surgeZoneId: j['surge_zone_id']?.toString(),
       );
 }
 

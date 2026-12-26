@@ -79,6 +79,13 @@ function Compilar-App {
             # Verificación de teléfono y compartir viaje: solo APK de prueba.
             $argumentosBuild += '--dart-define=CLIENTE_PRUEBA=true'
         }
+        if ($Carpeta -eq 'taxi_driver') {
+            # App-chofer-test: misma fuente compilada como build DEV con la
+            # UI experimental de demanda dinamica (capa de calor, etiquetas de
+            # multiplicador, interruptor y FAB de modo navegacion). El APK real
+            # del chofer (Render/Play) se compila SIN este flag.
+            $argumentosBuild += '--dart-define=CHOFER_PRUEBA=true'
+        }
         Invoke-Flutter $argumentosBuild
     }
     finally {

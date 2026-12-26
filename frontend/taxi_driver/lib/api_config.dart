@@ -61,6 +61,16 @@ class ApiConfig {
   static const bool playStoreBuild =
       bool.fromEnvironment('PLAY_STORE_BUILD', defaultValue: false);
 
+  /// App de chofer de PRUEBA (`--dart-define=CHOFER_PRUEBA=true`).
+  ///
+  /// Es el mismo proyecto `taxi_driver` compilado con este flag: activa la
+  /// UI experimental de demanda dinamica (capa de calor por municipio,
+  /// etiquetas de multiplicador, interruptor de la capa y boton de modo
+  /// navegacion). La app real del chofer se compila SIN el flag y no lleva
+  /// nada de esto.
+  static const bool choferPrueba =
+      bool.fromEnvironment('CHOFER_PRUEBA', defaultValue: false);
+
   /// URL completa del estilo del mapa. Vacio = usa Martin.
   ///
   /// Permite probar un estilo servido por el backend
@@ -137,6 +147,11 @@ class ApiConfig {
   /// Cambio de estado (online/offline) de un chofer.
   static String driverStatus(String driverId) =>
       '$baseUrl/drivers/$driverId/status';
+
+  /// Demanda dinamica: zonas de La Habana con multiplicador, nivel de
+  /// demanda y geometria. Solo la consume el build de prueba
+  /// (`CHOFER_PRUEBA=true`); el endpoint exige token de chofer.
+  static String demandZones() => '$baseUrl/demand/zones';
 
   /// Health check del backend.
   static String health() => '$baseUrl/health';

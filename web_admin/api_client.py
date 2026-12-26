@@ -252,6 +252,25 @@ class ApiClient:
     def listar_administradores(self) -> dict:
         return self._json("GET", "/admin/administradores")
 
+    # ---------------- Demanda dinamica (multiplicadores por zona) ----------------
+
+    def surge_zonas(self) -> dict:
+        return self._json("GET", "/admin/surge/zones")
+
+    def surge_fijar_multiplicador(self, zone_id: str, multiplier: float) -> dict:
+        return self._json("PUT", "/admin/surge/zones/%s/multiplier" % zone_id,
+                          json={"multiplier": multiplier})
+
+    def surge_fijar_modo(self, zone_id: str, modo: str) -> dict:
+        return self._json("PUT", "/admin/surge/zones/%s/mode" % zone_id,
+                          json={"mode": modo})
+
+    def surge_recalcular(self) -> dict:
+        return self._json("POST", "/admin/surge/recalculate", json={})
+
+    def surge_historial(self, zone_id: str) -> dict:
+        return self._json("GET", "/admin/surge/zones/%s/history" % zone_id)
+
     def crear_administrador(self, email: str, rol: str,
                             nombre: str = "", telefono: str = "",
                             password: Optional[str] = None) -> dict:

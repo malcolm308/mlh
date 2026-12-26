@@ -7,6 +7,7 @@ import 'package:flutter/services.dart'
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../api_config.dart';
+import '../services/demand_zones_service.dart' show ZonaDemanda, colorDemanda;
 
 /// Mapa del conductor sobre MapLibre, con inclinacion y rotacion NATIVAS.
 ///
@@ -78,6 +79,16 @@ class NavigationMapView extends StatefulWidget {
   /// Rayo animado en el punto de destino.
   final LatLng? rayoDestino;
 
+  /// Capa de calor de demanda por municipio (La Habana).
+  ///
+  /// Solo llega poblada en el build de prueba (`CHOFER_PRUEBA=true`). Los
+  /// poligonos se pintan con el nivel de demanda y encima van las etiquetas
+  /// del multiplicador. La visibilidad la manda `capaDemandaVisible`: el
+  /// interruptor de la pantalla y la regla de viaje activo; el zoom NO la
+  /// oculta.
+  final List<ZonaDemanda> zonasDemanda;
+  final bool capaDemandaVisible;
+
   /// Se invoca en cuanto el estilo ha cargado y las capas estan listas.
   final VoidCallback? onListo;
 
@@ -101,6 +112,8 @@ class NavigationMapView extends StatefulWidget {
     this.rumboVehiculo,
     this.rayoRecogida,
     this.rayoDestino,
+    this.zonasDemanda = const <ZonaDemanda>[],
+    this.capaDemandaVisible = false,
     this.onListo,
     this.onControlador,
   });
@@ -341,6 +354,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     _aplicarRuta();
     _aplicarRayos();
     _aplicarVehiculo();
+    unawaited(_aplicarZonas());
   }
 
   /// Aplica la camara solo si algo ha cambiado de verdad.
@@ -603,6 +617,31 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     'Road labels',
   ];
 
+  // ------------------- Capa de demanda (CHOFER_PRUEBA) -------------------
+
+  /// Source con los poligonos de los 15 municipios.
+  static const String _idZonasDemanda = 'zonas-demanda';
+
+  /// Source con los puntos centrales de cada municipio (etiquetas).
+  static const String _idEtiquetasDemanda = 'etiquetas-demanda';
+
+  /// Capa FILL de la demanda: color/opacity por feature segun nivel.
+  static const String _capaZonasDemanda = 'capa-zonas-demanda';
+
+  /// Capa SYMBOL de las etiquetas del multiplicador (`x0.75`...).
+  static const String _capaEtiquetasDemanda = 'capa-etiquetas-demanda';
+
+  /// `true` cuando las capas de demanda ya existen en el estilo actual.
+  bool _zonasCreadas = false;
+
+  /// Firma de los ultimos datos enviados a cada source, para no reenviar en
+  /// cada tick (los Map no se comparan con ==; la firma barata si).
+  String? _zonasEnviado;
+  String? _etiquetasEnviado;
+
+  /// Ultima visibilidad aplicada a las capas de demanda.
+  String? _visibilidadZonasEnviada;
+
   Future<String?> _debajoDeEtiquetas(MapLibreMapController ctl) async {
     try {
       final capas = await ctl.getLayerIds();
@@ -614,6 +653,175 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     }
     return null;
   }
+
+  /// GeoJSON (Map) de los poligonos de demanda: color y opacidad por feature.
+  ///
+  /// Con demanda 0 la opacidad es 0: el mapa base se ve exactamente igual
+  /// que sin la capa, como exige la escala de color.
+  Map<String, dynamic> _zonasGeoJson() {
+    final features = <Map<String, dynamic>>[];
+    for (final z in widget.zonasDemanda) {
+      if (!z.activa) continue;
+      final anillos = z.anillos
+          .map((a) => a.map((p) => [p.longitude, p.latitude]).toList())
+          .toList();
+      if (anillos.isEmpty) continue;
+      features.add({
+        'type': 'Feature',
+        'properties': {
+          'color': colorDemanda(z.nivelDemanda),
+          'opacidad': z.opacidadCalor,
+          'zone_id': z.id,
+        },
+        'geometry': {
+          'type': 'MultiPolygon',
+          'coordinates': [anillos],
+        },
+      });
+    }
+    return {
+      'type': 'FeatureCollection',
+      'features': features,
+    };
+  }
+
+  /// GeoJSON (Map) de las etiquetas: un punto por municipio con su `x0.75`.
+  Map<String, dynamic> _etiquetasGeoJson() {
+    final features = <Map<String, dynamic>>[];
+    for (final z in widget.zonasDemanda) {
+      if (!z.activa) continue;
+      features.add({
+        'type': 'Feature',
+        'properties': {
+          'etiqueta': z.etiqueta,
+          'nivel': z.nivelDemanda,
+        },
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [z.centro.longitude, z.centro.latitude],
+        },
+      });
+    }
+    return {
+      'type': 'FeatureCollection',
+      'features': features,
+    };
+  }
+
+  /// Crea las capas de demanda la primera vez (y tras recargar el estilo).
+  ///
+  /// Cada capa va en su propio try: si el estilo no trae glifos de texto las
+  /// etiquetas no se pueden crear, pero el relleno de los municipios (que no
+  /// depende de glifos) tiene que seguir funcionando.
+  Future<void> _crearCapasDemanda(
+      MapLibreMapController ctl, String? debajo) async {
+    _zonasCreadas = false;
+    _zonasEnviado = null;
+    _etiquetasEnviado = null;
+    _visibilidadZonasEnviada = null;
+    try {
+      await ctl.addGeoJsonSource(
+          _idZonasDemanda, _zonasGeoJson());
+      await ctl.addFillLayer(
+        _idZonasDemanda,
+        _capaZonasDemanda,
+        FillLayerProperties(
+          fillColor: ['get', 'color'],
+          fillOpacity: ['get', 'opacidad'],
+        ),
+        belowLayerId: debajo,
+      );
+      _zonasCreadas = true;
+    } catch (e) {
+      debugPrint('[MAPA] capa de demanda no creada: $e');
+      return;
+    }
+    try {
+      await ctl.addGeoJsonSource(
+          _idEtiquetasDemanda, _etiquetasGeoJson());
+      await ctl.addSymbolLayer(
+        _idEtiquetasDemanda,
+        _capaEtiquetasDemanda,
+        SymbolLayerProperties(
+          textField: ['get', 'etiqueta'],
+          textSize: [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            10,
+            10.0,
+            14,
+            13.0,
+            18,
+            14.0,
+          ],
+          textColor: '#ffffff',
+          textHaloColor: '#B71C1C',
+          textHaloWidth: 1.4,
+          // Sin esto las etiquetas se pisan entre municipios vecinos.
+          textAllowOverlap: true,
+          textIgnorePlacement: true,
+        ),
+        belowLayerId: debajo,
+      );
+    } catch (e) {
+      debugPrint('[MAPA] etiquetas de demanda no creadas: $e');
+    }
+    await _aplicarZonas();
+  }
+
+  /// Sincroniza datos y visibilidad de la capa de demanda.
+  ///
+  /// Se llama en cada `didUpdateWidget`: si los datos no cambiaron solo
+  /// cambia la visibilidad (barato); si no hay nada que pintar, no toca el
+  /// mapa. Con viaje activo la pantalla manda `capaDemandaVisible = false`
+  /// y las capas quedan invisibles aunque el interruptor siga en ON.
+  Future<void> _aplicarZonas() async {
+    final ctl = _controlador;
+    if (ctl == null || !_estiloListo) return;
+    if (!_zonasCreadas) return;
+
+    final visible =
+        widget.capaDemandaVisible && widget.zonasDemanda.isNotEmpty;
+    final visibilidad = visible ? 'visible' : 'none';
+
+    try {
+      final firmaDatos = _firmaZonas();
+      if (firmaDatos != _zonasEnviado) {
+        await ctl.setGeoJsonSource(_idZonasDemanda, _zonasGeoJson());
+        _zonasEnviado = firmaDatos;
+      }
+      if (visible) {
+        final firmaEtiquetas = _firmaEtiquetas();
+        if (firmaEtiquetas != _etiquetasEnviado) {
+          await ctl.setGeoJsonSource(
+              _idEtiquetasDemanda, _etiquetasGeoJson());
+          _etiquetasEnviado = firmaEtiquetas;
+        }
+      }
+      if (visibilidad != _visibilidadZonasEnviada) {
+        await ctl.setLayerProperties(
+            _capaZonasDemanda, FillLayerProperties(visibility: visibilidad));
+        await ctl.setLayerProperties(
+            _capaEtiquetasDemanda,
+            SymbolLayerProperties(visibility: visibilidad));
+        _visibilidadZonasEnviada = visibilidad;
+      }
+    } catch (e) {
+      // El estilo pudo recargarse debajo de los pies; no se tumba la app.
+      debugPrint('[MAPA] demanda: fallo sincronizando la capa: $e');
+    }
+  }
+
+  /// Firma barata de los poligonos: id, multiplicador y nivel por zona.
+  String _firmaZonas() => widget.zonasDemanda
+      .map((z) => '${z.id}:${z.multiplicador}:${z.nivelDemanda}:${z.activa}')
+      .join('|');
+
+  /// Firma barata de las etiquetas (datos que cambian el texto).
+  String _firmaEtiquetas() => widget.zonasDemanda
+      .map((z) => '${z.id}:${z.multiplicador}:${z.activa}')
+      .join('|');
 
   Future<void> _onStyleLoaded() async {
     final ctl = _controlador;
@@ -642,6 +850,14 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       // rotulos siguen escribiendose por encima. El nombre cambia segun el
       // estilo (Martin o MapTiler), por eso se busca entre los existentes.
       final debajo = await _debajoDeEtiquetas(ctl);
+
+      // Capa de demanda por municipio (solo build CHOFER_PRUEBA). Se crea lo
+      // PRIMERO con el mismo belowLayerId: como cada insercion nueva queda
+      // encima de la anterior y debajo de los rotulos del estilo, el orden
+      // final queda demanda -> ruta -> rayos -> vehiculo. Asi la capa pinta
+      // los municipios sin tapar la navegacion ni los marcadores.
+      await _crearCapasDemanda(ctl, debajo);
+
       await ctl.addGeoJsonSource(_idRuta, _lineaGeoJson(_rutaParaDibujo()));
       await ctl.addLineLayer(
         _idRuta,

@@ -35,6 +35,7 @@ from routers.promociones import calcular_descuento_cliente, coeficiente_por_dist
 from routers.campana_promocional import (  # noqa
     aplicar_campana_a_cliente, bono_promocional, saldo_promocional_vigente)
 from routers.garaje import tipo_vehiculo_activo_de, vehiculo_activo_de
+from services.surge_zonas import multiplicador_zona_origen
 from services.telefono import formato_telefono
 from decimal import Decimal, ROUND_HALF_UP
 from bson import ObjectId
@@ -1035,6 +1036,21 @@ def _price_breakdown(distance_km: float, vehicle_type: str, pickup_lat=None, pic
         # y el cobro ni siquiera reflejaba la tabla de la zona.
         coeficiente = 1.0
 
+    # Demanda dinamica por municipio (La Habana). El multiplicador SOLO
+    # entra en la tarifa base: km, tiempo, coeficiente, recargos y
+    # descuentos siguen exactamente igual. Fuera de los 15 municipios (o si
+    # la capa de zonas falla) vale 1.00 y la formula queda como siempre.
+    surge_multiplier = 1.0
+    surge_zone_id = None
+    if pickup_lat is not None and pickup_lng is not None:
+        try:
+            surge_multiplier, surge_zone_id = multiplicador_zona_origen(
+                float(pickup_lat), float(pickup_lng))
+        except Exception:
+            logger.exception("No se pudo resolver el multiplicador de zona")
+            surge_multiplier, surge_zone_id = 1.0, None
+    base_fare *= float(surge_multiplier)
+
     distance_fare = distance_km * price_per_km * float(coeficiente)
     distance_fare_sin_coeficiente = distance_km * price_per_km
     time_fare = estimated_time_min * price_per_minute
@@ -1060,6 +1076,8 @@ def _price_breakdown(distance_km: float, vehicle_type: str, pickup_lat=None, pic
         "vehicle_type": vehicle_type,
         "zona_especial_aplicada": precio_km_aplicable is not None,
         "zona_especial_lado": lado_zona,
+        "surge_multiplier": float(surge_multiplier),
+        "surge_zone_id": surge_zone_id,
     }
 
 
@@ -1844,6 +1862,13 @@ def create_trip(
             # Si hay driver_id, el estado es 'accepted'; si no, queda 'requested' sin chofer
             initial_status = "accepted" if driver_id else "requested"
 
+            # Congelamiento del multiplicador de demanda: el valor vigente de
+            # la zona de origen se captura AQUI y no vuelve a leerse. Aunque
+            # el admin edite la zona o el reciclaje automatico recalcule, el
+            # precio de este viaje no cambia.
+            surge_multiplier = float(breakdown.get("surge_multiplier") or 1.0)
+            surge_zone_id = breakdown.get("surge_zone_id")
+
             cur.execute(
                 """
                 INSERT INTO trips (
@@ -1851,12 +1876,14 @@ def create_trip(
                     equipaje, mascota, num_pasajes, vehicle_type,
                     precio_estimado, base_fare, distance_km, request_address,
                     dropoff_address, payment_method, recargo_transferencia,
-                    is_retry
+                    is_retry,
+                    surge_multiplier_applied, surge_zone_id, surge_locked_at
                 ) VALUES (
                     %s, %s, %s,
                     ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
                     ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, NOW()
                 )
                 RETURNING trip_id;
                 """,
@@ -1868,6 +1895,7 @@ def create_trip(
                     precio_estimado, base_fare, round(distance_km, 3),
                     request_address, dropoff_address, payment_method, recargo,
                     is_retry,
+                    surge_multiplier, surge_zone_id,
                 ),
             )
             trip_id = cur.fetchone()["trip_id"]
@@ -1932,6 +1960,8 @@ def create_trip(
                 "is_retry": is_retry,
                 "payment_method": payment_method,
                 "distance_km": round(distance_km, 2),
+                "surge_multiplier": float(surge_multiplier),
+                "surge_zone_id": surge_zone_id,
                 "equipaje": equipaje,
                 "mascota": mascota,
                 "num_pasajes": num_pasajes,
@@ -2164,6 +2194,17 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 price_per_km *= float(time_rule["price_per_km_multiplier"])
                 price_per_minute *= float(time_rule["price_per_minute_multiplier"])
                 applied_rule_desc = time_rule.get("description")
+
+            # Multiplicador de demanda CONGELADO al solicitar el viaje. El
+            # cierre usa el valor guardado en el viaje: aunque el panel edite
+            # la zona o el modo automatico recalcule, el precio ya pedido
+            # queda bloqueado. NULL (viajes anteriores a la migracion) = 1.00.
+            try:
+                surge_frozen = float(trip.get("surge_multiplier_applied") or 1.0)
+            except (TypeError, ValueError):
+                surge_frozen = 1.0
+            if surge_frozen != 1.0:
+                base_fare *= surge_frozen
 
             # 6. Distancia real facturable.
             #    Prioridad:
@@ -2946,6 +2987,10 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 "hora_inicio_viaje": (started.isoformat() if started else None),
                 "base_fare": float(updated_trip.get("base_fare") or 0),
                 "tarifa_base": float(updated_trip.get("base_fare") or 0),
+                "surge_multiplier": surge_frozen,
+                "surge_multiplier_applied": float(
+                    updated_trip.get("surge_multiplier_applied") or 0) or None,
+                "surge_zone_id": updated_trip.get("surge_zone_id"),
                 "distance_fare": float(updated_trip.get("distance_fare") or 0),
                 "costo_distancia": float(updated_trip.get("distance_fare") or 0),
                 "distance_fare_sin_coeficiente": round(distance_fare_sin_coeficiente, 2),

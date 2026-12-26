@@ -230,6 +230,20 @@ class MapMatchingService {
   /// Posterior mínima para comprometer un cambio de arista.
   static const double posteriorConfirmacion = 0.8;
 
+  /// Posterior RELAJADA para confirmar el cambio en un cruce ya salido.
+  ///
+  /// Diagnostico de trazas en intersecciones: con posterior 0.24, sigma 48 m
+  /// y sin rumbo utilizable, el gate estricto (0.8 y sin ambiguo) mantenia la
+  /// arista previa 3 fixes (retardoFixes) DESPUES de que el coche ya habia
+  /// girado; el marcador seguia dibujando la calle vieja y `CinematicaVisual`
+  /// extrapolaba el cruce con el rumbo anterior. En un cruce lo que
+  /// desambigua no es el posterior (el multipath lo hunde), es la topologia:
+  /// si el coche ya salio del nodo hacia la arista conectada y va en marcha,
+  /// el cambio se confirma con este umbral relajado. Con GPS impreciso
+  /// (`sigma >= precisionMalaMetros * 1.5`) NO se relaja: cualquier candidata
+  /// es una apuesta.
+  static const double posteriorConfirmacionCruce = 0.45;
+
   /// Distancia al cruce que hay que superar antes de confirmar el cambio.
   static const double salidaCruceMetros = 15.0;
 
@@ -682,17 +696,21 @@ class MapMatchingService {
     );
     _s = math.max(_s, sNuevo);
 
-    // La arista logica cambia solo con posterior alta y sin ambiguedad. El
-    // avance visual ya se movio arriba: esto no retrasa el marcador.
+    // La arista logica cambia con posterior alta y sin ambiguedad, o con la
+    // regla de cruce (coche ya salio del nodo en marcha: ver
+    // [posteriorConfirmacionCruce]). El avance visual ya se movio arriba:
+    // esto no retrasa el marcador.
     final aristaDecision = decision.arista;
     if (aristaDecision != null) {
       if (_aristaActual == null) {
         _aristaActual = aristaDecision;
       } else if (aristaDecision.clave != _aristaActual!.clave) {
         final salio = _salioDelCruce(crudo, _aristaActual!, aristaDecision);
-        final confirma = decision.posterior >= posteriorConfirmacion &&
-            !decision.ambiguo &&
-            salio;
+        final confirma = (decision.posterior >= posteriorConfirmacion &&
+                !decision.ambiguo &&
+                salio) ||
+            _confirmaEnCruce(decision, salio,
+                velocidadMps: velocidadMps, sigma: sigma);
         _congelado = !confirma;
         if (confirma) {
           _aristaActual = aristaDecision;
@@ -777,9 +795,11 @@ class MapMatchingService {
         motivo = 'arista inicial del grafo';
       } else if (elegida.clave != _aristaActual!.clave) {
         final salio = _salioDelCruce(crudo, _aristaActual!, elegida);
-        final confirma = decision.posterior >= posteriorConfirmacion &&
-            !decision.ambiguo &&
-            salio;
+        final confirma = (decision.posterior >= posteriorConfirmacion &&
+                !decision.ambiguo &&
+                salio) ||
+            _confirmaEnCruce(decision, salio,
+                velocidadMps: velocidadMps, sigma: sigma);
         if (confirma) {
           _aristaActual = elegida;
           _aristaPendiente = null;
@@ -787,7 +807,8 @@ class MapMatchingService {
           _ruta = List<LatLng>.unmodifiable(elegida.geometria);
           _reconstruirAcumulado();
           _sSembrado = false;
-          motivo = 'cambio de calle confirmado (${elegida.nombre ?? 'sin nombre'})';
+          motivo = 'cambio de calle confirmado (${elegida.nombre ?? 'sin nombre'})'
+              ' (cruce en marcha)';
         } else {
           _congelado = true;
           motivo = decision.ambiguo
@@ -1024,6 +1045,25 @@ class MapMatchingService {
     final (t, _) = _proyectarEnArista(crudo, nueva);
     final avanceNuevo = t * nueva.largo;
     return dCruce >= separacion || avanceNuevo >= separacion;
+  }
+
+  /// Regla de cruce: confirma el cambio de arista aunque el posterior sea
+  /// bajo o la decision ambigua.
+  ///
+  /// Solo se relaja cuando el coche ya salio del cruce hacia la nueva arista
+  /// (la topologia ya decidio), va en marcha (parado no hay maniobra que
+  /// leer) y el GPS no declara precision mala: con sigma grande, relajar el
+  /// gate seria cambiar de calle por ruido. Ver [posteriorConfirmacionCruce].
+  bool _confirmaEnCruce(
+    MatchTraza decision,
+    bool salio, {
+    required double velocidadMps,
+    required double sigma,
+  }) {
+    if (!salio || decision.arista == null) return false;
+    if (velocidadMps < velocidadRumboGpsMetrosPorSegundo) return false;
+    if (sigma >= precisionMalaMetros * 1.5) return false;
+    return decision.posterior >= posteriorConfirmacionCruce;
   }
 
   (double, double) _proyectarEnArista(LatLng p, AristaTraza arista) {

@@ -14,6 +14,7 @@ import '../services/api_client.dart';
 import '../services/api_service.dart';
 import '../services/cancellation_service.dart';
 import '../services/conectividad_service.dart';
+import '../services/demand_zones_service.dart';
 import '../services/estado_flotante_controller.dart';
 import '../widgets/driver_map/driver_idle_layouts.dart';
 import '../widgets/driver_map/trip_request_layout.dart';
@@ -364,6 +365,36 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// cliente y recibe la oferta empujada. El sondeo queda de respaldo.
   final WsChofer _ws = WsChofer();
 
+  // ---------------- DEMANDA DINAMICA Y MODO NAVEGACION ----------------
+  // Todo este bloque SOLO existe en el build de prueba
+  // (`--dart-define=CHOFER_PRUEBA=true`): en el APK real de Play/Render el
+  // flag es false y ninguna pieza de aqui se monta.
+
+  /// Sondeo de demanda por municipio (La Habana).
+  final DemandaZonasService _demanda = DemandaZonasService.instancia;
+
+  /// Interruptor de la capa de calor, DEBAJO de las notificaciones.
+  /// Por defecto OFF y persiste entre sesiones (SharedPreferences).
+  bool _capaDemandaOn = false;
+
+  /// Modo navegacion del FAB flotante: ON por defecto (camara sigue al
+  /// chofer con zoom 19); OFF libera el zoom y el arrastre del mapa.
+  /// Persiste mientras la pantalla esta activa y entre sesiones.
+  bool _navegacionActiva = true;
+
+  /// Claves de SharedPreferences.
+  static const _prefCapaDemanda = 'demanda_capa_on';
+  static const _prefNavegacion = 'modo_navegacion_on';
+
+  /// Camara CONGELADA mientras el modo navegacion esta OFF: los valores con
+  /// los que el mapa dejo de moverse la ultima vez. Si no se congelaran, el
+  /// siguiente fix (o el repintado del servicio) recolocaria la camara de
+  /// nuevo y el chofer no podria mirar a su aire.
+  LatLng? _centroNavegacionOff;
+  double _zoomNavegacionOff = ApiConfig.defaultZoom;
+  double _bearingNavegacionOff = 0.0;
+  double _tiltNavegacionOff = 0.0;
+
   /// Recibos ya mostrados: evita que el evento WS y el sondeo de 4 s abran el
   /// mismo vale dos veces cuando el administrador fuerza el fin.
   final Set<String> _recibosMostrados = <String>{};
@@ -607,6 +638,10 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // de cada giro de la UI.
     _nav.rumboListenable.addListener(_alCambiarRumbo);
 
+    // Demanda dinamica (solo build de prueba): se cargan las preferencias
+    // guardadas y se engancha el sondeo al repintado del mapa.
+    if (ApiConfig.choferPrueba) _cargarPreferenciasDemanda();
+
     // Vista previa del panel: viaje ficticio para verlo sin oferta real.
     if (_panelDemo) _activeTrip = _viajeDemo();
 
@@ -618,6 +653,138 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // `build` marca `viajeActivo` y el aviso obligatorio no lo interrumpe.
     UpdateService.instance.viajeActivo = _activeTrip != null;
     unawaited(_revisarActualizacion());
+  }
+
+  // ---------------- DEMANDA DINAMICA Y MODO NAVEGACION ----------------
+
+  /// Carga las preferencias del interruptor de demanda y del modo
+  /// navegacion, y arranca el sondeo si la capa estaba en ON.
+  Future<void> _cargarPreferenciasDemanda() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      setState(() {
+        _capaDemandaOn = prefs.getBool(_prefCapaDemanda) ?? false;
+        _navegacionActiva = prefs.getBool(_prefNavegacion) ?? true;
+      });
+      if (_capaDemandaOn) _demanda.activar();
+      _demanda.addListener(_alCambiarDemanda);
+      // Mapa listo o no, el estado del FAB ya se leyo: si el chofer apago el
+      // modo navegacion la ultima vez, arranca igual.
+      if (!_navegacionActiva) _congelarCamaraNavegacion();
+    } catch (_) {
+      // Sin preferencias se usan los valores por defecto (capa OFF,
+      // navegacion ON): nunca bloquea el arranque de la app.
+    }
+  }
+
+  /// Las zonas nuevas del sondeo solo repintan el mapa, no la pantalla.
+  void _alCambiarDemanda() {
+    if (mounted) _mapTick.value++;
+  }
+
+  /// `true` cuando el interruptor debe pintarse: build de prueba, chofer
+  /// libre y sin carta de oferta perdida. Con viaje activo se oculta (la
+  /// capa ademas se borra sola del mapa, regla de viaje activo).
+  bool get _mostrarInterruptorDemanda =>
+      ApiConfig.choferPrueba &&
+      _activeTrip == null &&
+      _lostOffer == null;
+
+  /// `true` cuando la capa de calor esta realmente pintada en el mapa.
+  ///
+  /// El interruptor puede estar en ON, pero mientras haya viaje activo la
+  /// capa sale del mapa. Al terminar el viaje vuelve sola si el interruptor
+  /// siguio en ON; la preferencia se conserva durante el viaje.
+  bool get _capaDemandaVisible =>
+      _mostrarInterruptorDemanda && _capaDemandaOn;
+
+  /// Cambia el interruptor de la capa de demanda y persiste la preferencia.
+  Future<void> _alternarCapaDemanda(bool valor) async {
+    setState(() => _capaDemandaOn = valor);
+    if (valor) {
+      // Primera vez: pide el estado inicial en el acto en vez de esperar al
+      // siguiente tick del sondeo.
+      _demanda.activar();
+      unawaited(_demanda.refrescar());
+    } else {
+      _demanda.desactivar();
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefCapaDemanda, valor);
+    } catch (_) {}
+    if (mounted) _mapTick.value++;
+  }
+
+  /// Arranca/para el sondeo y su regla de viaje activo. Se llama en cada
+  /// `build`: las llamadas redundantes son no-ops.
+  void _sincronizarDemanda() {
+    if (!ApiConfig.choferPrueba) return;
+    _demanda.setEnViaje(_activeTrip != null);
+    if (_capaDemandaVisible) {
+      _demanda.activar();
+    } else if (_activeTrip != null) {
+      // En viaje la capa se apaga y el sondeo se pausa: no gasta datos.
+      _demanda.desactivar();
+    }
+  }
+
+  // ---------------- MODO NAVEGACION (FAB) ----------------
+
+  /// Congela la camara en su posicion actual: es lo que hace el FAB al
+  /// pasar a modo navegacion OFF. Con los valores congelados el widget deja
+  /// de aplicar `moveCamera` (los valores no cambian) y los gestos del mapa
+  /// quedan libres.
+  void _congelarCamaraNavegacion() {
+    final conViaje = _activeTrip != null;
+    _centroNavegacionOff =
+        conViaje ? (_nav.centroActual ?? _driverPos) : _centroLibre;
+    _zoomNavegacionOff = conViaje
+        ? (_nav.zoomActual ?? ApiConfig.defaultZoom)
+        : _zoomLibre;
+    _bearingNavegacionOff = conViaje
+        ? (_nav.rotacionActual ?? _rumboParaFlecha() ?? 0.0)
+        : (_bearingLibre ?? 0.0);
+    _tiltNavegacionOff = conViaje ? _nav.tiltActual : CamaraLibre.pitch;
+    if (mounted) _mapTick.value++;
+  }
+
+  /// Reactiva el seguimiento: la camara vuelve suavemente al chofer y al
+  /// zoom 19 de navegacion.
+  void _encenderNavegacion() {
+    _centroNavegacionOff = null;
+    _manualPos = false;
+    if (_activeTrip != null) {
+      // `recentrar` fija zoom 19 y el tilt de navegacion mientras sigue al
+      // coche, que es exactamente lo que pide el modo navegacion.
+      _nav.recentrar();
+    } else {
+      NavCamera.reset();
+      // El proximo fix (o el listener de rumbo) recolocan la camara libre al
+      // instante; se avanza un tick para que el mapa lo aplique ya.
+      if (_nav.tieneFix) {
+        _centroLibre = _nav.posicionVisual;
+        _zoomLibre = CamaraLibre.zoomParaVelocidad(_nav.velocidadMps * 3.6);
+      }
+      _aplicarCamaraLibre();
+    }
+    if (mounted) _mapTick.value++;
+  }
+
+  /// Cambia el FAB de modo navegacion y persiste la preferencia.
+  Future<void> _alternarNavegacion() async {
+    final nuevo = !_navegacionActiva;
+    setState(() => _navegacionActiva = nuevo);
+    if (nuevo) {
+      _encenderNavegacion();
+    } else {
+      _congelarCamaraNavegacion();
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefNavegacion, nuevo);
+    } catch (_) {}
   }
 
   /// Viaje ficticio con el que se previsualiza el panel de viaje en curso.
@@ -790,6 +957,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// cuando el llamador ya va a repintar (el ticker de `_alCambiarCamara`).
   bool _actualizarCamaraLibre({bool notificar = true}) {
     if (_activeTrip != null) return false;
+    // Modo navegacion OFF (build de prueba): la camara la maneja el chofer a
+    // mano, no se recalcula en cada fix.
+    if (ApiConfig.choferPrueba && !_navegacionActiva) return false;
     if (_selectedOffer != null || _manualPos) return false;
     if (!_nav.tieneFix) return false;
 
@@ -3615,6 +3785,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
 
   @override
   Widget build(BuildContext context) {
+    // Demanda dinamica (solo build de prueba): arranca/para el sondeo segun
+    // haya viaje activo y como este el interruptor. Redundante = no-op.
+    _sincronizarDemanda();
     // Fuente de verdad del viaje activo para el sistema OTA. Se refresca en
     // cada build porque `_activeTrip` cambia desde muchos sitios (aceptar
     // oferta, restaurar, completar, cancelar...).
@@ -3623,6 +3796,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // movimiento GPS + Kalman). Con viaje manda `NavigationModeService` y este
     // widget recupera su `moveCamera` de siempre.
     final libre = _activeTrip == null;
+    // Modo navegacion del FAB (solo build de prueba): false = camara libre
+    // de verdad, congelada donde la dejo el chofer.
+    final seguimiento = !ApiConfig.choferPrueba || _navegacionActiva;
     // El widget de saldo solo se ve con el chofer disponible. Se sincroniza en
     // cada build porque `_activeTrip` cambia desde muchos sitios.
     _flotante.sincronizarEnViaje(!libre);
@@ -3661,16 +3837,29 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                   // Sin viaje: pitch fijo 45, bearing por cascada (IMU a ~50
                   // Hz) y zoom dinamico. El widget aplica estos valores con
                   // `moveCamera` en cada repintado; la pantalla solo los suaviza.
-                  tilt: libre ? CamaraLibre.pitch : _nav.tiltActual,
-                  bearing: libre
-                      ? (_bearingLibre ?? 0.0)
-                      : (_nav.rotacionActual ?? 0.0),
-                  center: libre
-                      ? _centroLibre
-                      : (_nav.centroActual ?? _driverPos),
-                  zoom: libre
-                      ? _zoomLibre
-                      : (_nav.zoomActual ?? ApiConfig.defaultZoom),
+                  //
+                  // Con el modo navegacion OFF (build de prueba) se pasan los
+                  // valores CONGELADOS: como no cambian, `NavigationMapView`
+                  // no vuelve a aplicar `moveCamera` y los gestos del mapa
+                  // quedan libres.
+                  tilt: !seguimiento
+                      ? _tiltNavegacionOff
+                      : (libre ? CamaraLibre.pitch : _nav.tiltActual),
+                  bearing: !seguimiento
+                      ? _bearingNavegacionOff
+                      : (libre
+                          ? (_bearingLibre ?? 0.0)
+                          : (_nav.rotacionActual ?? 0.0)),
+                  center: !seguimiento
+                      ? (_centroNavegacionOff ?? _driverPos)
+                      : (libre
+                          ? _centroLibre
+                          : (_nav.centroActual ?? _driverPos)),
+                  zoom: !seguimiento
+                      ? _zoomNavegacionOff
+                      : (libre
+                          ? _zoomLibre
+                          : (_nav.zoomActual ?? ApiConfig.defaultZoom)),
                   // Una sola posición dibujada para todos los casos: la del
                   // servicio, ya encajada sobre la calle/ruta y suavizada por
                   // frame. Antes con viaje se pintaba el objetivo sin suavizar y
@@ -3687,6 +3876,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                   ruta: _rutaVisible,
                   rayoRecogida: _rayoRecogida,
                   rayoDestino: _rayoDestino,
+                  // Demanda dinamica (solo build de prueba): la capa solo se
+                  // pinta con el interruptor en ON y sin viaje activo.
+                  zonasDemanda:
+                      _capaDemandaVisible ? _demanda.zonas : const <ZonaDemanda>[],
+                  capaDemandaVisible: _capaDemandaVisible,
                   onControlador: (c) => _controlador = c,
                 ),
               ),
@@ -3785,6 +3979,26 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                   unreadNotifications: _unreadNotifs,
                 ),
               ),
+            // Interruptor de la capa de demanda: DEBAJO de la barra de
+            // notificaciones (TopBar), alineado a la izquierda para no pisar
+            // el boton flotante de GPS (top + 24, right 8). Solo build de
+            // prueba y sin viaje activo.
+            if (_mostrarInterruptorDemanda)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 72,
+                left: 16,
+                child: _interruptorDemanda(),
+              ),
+            // FAB de modo navegacion (solo build de prueba): esquina inferior
+            // derecha, por encima del resto de controles, sin pisar el
+            // interruptor de demanda. Independiente de la capa: el zoom de la
+            // navegacion no oculta ni muestra la capa.
+            if (_mostrarInterruptorDemanda)
+              Positioned(
+                right: 16,
+                bottom: 264,
+                child: _fabModoNavegacion(),
+              ),
             if (_activeTrip == null &&
                 _lostOffer == null &&
                 _selectedOffer == null)
@@ -3882,6 +4096,117 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// Interruptor de la capa de calor de demanda (solo build de prueba).
+  ///
+  /// Pildora compacta alineada a la izquierda, DEBAJO del TopBar. Muestra
+  /// tambien el estado del sondeo: si el backend no responde, la capa no se
+  /// pinta y la pildora lo dice, para que el chofer no crea que la demanda
+  /// es 0 en todas partes.
+  Widget _interruptorDemanda() {
+    final hayDatos = _demanda.zonas.isNotEmpty;
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(24),
+      elevation: 4,
+      shadowColor: Colors.black.withValues(alpha: 0.22),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: () => unawaited(_alternarCapaDemanda(!_capaDemandaOn)),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Switch(
+                value: _capaDemandaOn,
+                onChanged: (v) => unawaited(_alternarCapaDemanda(v)),
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                activeThumbColor: AppColors.acento,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                _capaDemandaOn && _demanda.zonas.isEmpty
+                    ? 'Demanda sin datos'
+                    : 'Demanda por zona',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.tinta.withValues(
+                      alpha: hayDatos || _capaDemandaOn ? 1.0 : 0.85),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// FAB de modo navegacion (solo build de prueba).
+  ///
+  /// ON (por defecto): la camara sigue al chofer con zoom 19 y el zoom out
+  /// manual se reajusta al volver la camara. OFF: el mapa deja de seguir y
+  /// el chofer puede alejar y arrastrar a su aire. Al reactivar, la camara
+  /// vuelve suavemente al chofer y al zoom 19.
+  Widget _fabModoNavegacion() {
+    return Material(
+      color: _navegacionActiva ? AppColors.acento : Colors.white,
+      shape: const CircleBorder(),
+      elevation: 4,
+      shadowColor: Colors.black.withValues(alpha: 0.22),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () => unawaited(_alternarNavegacion()),
+        child: Tooltip(
+          message: _navegacionActiva
+              ? 'Navegacion activa: toca para liberar el mapa'
+              : 'Mapa libre: toca para seguir mi ruta',
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Icon(
+              _navegacionActiva
+                  ? Icons.navigation_rounded
+                  : Icons.navigation_outlined,
+              color: _navegacionActiva ? AppColors.tinta : AppColors.secundario,
+              size: 22,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Etiqueta del multiplicador de demanda CONGELADO (solo build de prueba).
+  ///
+  /// Va en la tarjeta de la oferta entrante y en el detalle del viaje
+  /// activo, aunque la capa de calor este oculta durante el viaje: el chofer
+  /// siempre ve el multiplicador con el que se pidio el viaje.
+  Widget _chipSurge(TripOffer viaje) {
+    final mult = viaje.surgeMultiplier;
+    if (!ApiConfig.choferPrueba || mult == null) return const SizedBox.shrink();
+    final zona = _demanda.nombreDe(viaje.surgeZoneId);
+    final texto = zona.isEmpty
+        ? 'Demanda ×${mult.toStringAsFixed(2)}'
+        : 'Demanda ×${mult.toStringAsFixed(2)} · $zona';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.red.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.red.withValues(alpha: 0.35)),
+      ),
+      child: Text(
+        texto,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          color: Colors.red.shade700,
         ),
       ),
     );
@@ -4075,6 +4400,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                   ),
                 ),
                 const SizedBox(height: 14),
+                // Multiplicador de demanda congelado (solo build de prueba).
+                if (ApiConfig.choferPrueba && o.surgeMultiplier != null)
+                  Center(child: _chipSurge(o)),
+                if (ApiConfig.choferPrueba && o.surgeMultiplier != null)
+                  const SizedBox(height: 10),
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -5053,6 +5383,12 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                 ),
               ],
             ),
+            // Multiplicador congelado del viaje (solo build de prueba).
+            if (ApiConfig.choferPrueba && t.surgeMultiplier != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: _chipSurge(t),
+              ),
           ],
         ),
       ],

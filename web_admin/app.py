@@ -35,6 +35,7 @@ from tabs import billetera, choferes, configuracion, vehiculos, viajes
 from tabs import viajes_criticos
 from tabs import admins, clientes
 from tabs import campana
+from tabs import multiplicadores
 from tabs import analytics, mapa_vivo, resumen
 
 # Pestañas permitidas por rol. `super_admin` ve TODO (incluida la de CRUD de
@@ -53,6 +54,7 @@ TABS_BASE = [
     ("Billetera", billetera.render),
     ("Ingresos / Analytics", analytics.render),
     ("Promociones y tarifas", configuracion.render),
+    ("Multiplicadores por zona", multiplicadores.render),
     ("Gestión de Promociones", campana.render),
     ("Gestión de Admins", admins.render),
 ]
@@ -90,6 +92,7 @@ TAB_SLUGS = {
     "Billetera": "billetera",
     "Ingresos / Analytics": "analytics",
     "Promociones y tarifas": "promociones",
+    "Multiplicadores por zona": "multiplicadores",
     "Gestión de Promociones": "campana",
     "Gestión de Admins": "admins",
 }
@@ -115,6 +118,7 @@ GRUPOS_NAV = [
     ("Gestión", ["Vehículos", "Chóferes", "Clientes", "Billetera"]),
     ("Marketing y sistema", [
         "Ingresos / Analytics", "Promociones y tarifas",
+        "Multiplicadores por zona",
         "Gestión de Promociones", "Gestión de Admins",
     ]),
 ]
@@ -130,6 +134,7 @@ ICONOS_NAV = {
     "Billetera": "💰",
     "Ingresos / Analytics": "📈",
     "Promociones y tarifas": "🎁",
+    "Multiplicadores por zona": "✆",
     "Gestión de Promociones": "🚀",
     "Gestión de Admins": "👥",
 }

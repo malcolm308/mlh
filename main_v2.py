@@ -18,6 +18,7 @@ from routers import verificacion_cliente
 from routers import seguimiento
 from routers import admin_panel
 from routers import admin_web
+from routers import surge
 from routers import promociones
 from routers import documentos
 from routers import pois
@@ -290,6 +291,11 @@ app.include_router(admin_panel.router)
 # Endpoints del panel web (alertas, asignacion forzada y configuracion
 # agregada). Van antes del CRUD por el mismo motivo que los anteriores.
 app.include_router(admin_web.router)
+# Demanda dinamica (multiplicadores por municipio de La Habana). Endpoints
+# /demand/zones (app chofer de prueba) y /admin/surge/... (panel). Va antes
+# del CRUD por el mismo motivo que los anteriores: el CRUD tiene un
+# GET /admin/{id} que se tragaria /admin/surge/zones.
+app.include_router(surge.router)
 # Promociones antes que CRUD_MONGODB: ese router tiene un `GET /admin/{id}` que
 # se tragaria `/admin/promociones`.
 app.include_router(promociones.router)
