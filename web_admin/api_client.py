@@ -277,6 +277,9 @@ class ApiClient:
         """Todas las zonas a 1.00 (demanda apagada)."""
         return self._json("POST", "/admin/surge/reset", json={})
 
+    def versiones_app(self, dias: int = 7) -> dict:
+        return self._json("GET", "/admin/app/versiones?dias=%d" % dias)
+
     def surge_historial(self, zone_id: str) -> dict:
         return self._json("GET", "/admin/surge/zones/%s/history" % zone_id)
 

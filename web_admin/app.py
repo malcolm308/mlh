@@ -36,6 +36,7 @@ from tabs import viajes_criticos
 from tabs import admins, clientes
 from tabs import campana
 from tabs import multiplicadores
+from tabs import versiones
 from tabs import analytics, mapa_vivo, resumen
 
 # Pestañas permitidas por rol. `super_admin` ve TODO (incluida la de CRUD de
@@ -55,6 +56,7 @@ TABS_BASE = [
     ("Ingresos / Analytics", analytics.render),
     ("Promociones y tarifas", configuracion.render),
     ("Multiplicadores por zona", multiplicadores.render),
+    ("App del chofer", versiones.render),
     ("Gestión de Promociones", campana.render),
     ("Gestión de Admins", admins.render),
 ]
@@ -93,6 +95,7 @@ TAB_SLUGS = {
     "Ingresos / Analytics": "analytics",
     "Promociones y tarifas": "promociones",
     "Multiplicadores por zona": "multiplicadores",
+    "App del chofer": "app-chofer",
     "Gestión de Promociones": "campana",
     "Gestión de Admins": "admins",
 }
@@ -117,7 +120,7 @@ GRUPOS_NAV = [
     ("Operación", ["Resumen", "Viajes críticos", "Mapa en vivo", "Viajes"]),
     ("Gestión", ["Vehículos", "Chóferes", "Clientes", "Billetera"]),
     ("Marketing y sistema", [
-        "Ingresos / Analytics", "Promociones y tarifas",
+        "Ingresos / Analytics", "App del chofer", "Promociones y tarifas",
         "Multiplicadores por zona",
         "Gestión de Promociones", "Gestión de Admins",
     ]),

@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 router = APIRouter(tags=["ota"])
@@ -488,6 +488,41 @@ def readyz(response: Response) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
+def _ip_cliente(request: Request) -> str:
+    """IP real del telefono (Render va detras de un proxy)."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
+def _registrar_ping(app_key: str, version_actual: str,
+                    version_codigo: int | None, abi: str | None,
+                    driver_id: str | None, ip: str) -> None:
+    """Deja constancia de cada consulta de version (sin identidad, salvo que
+    la app la mande). Alimenta `GET /admin/app/versiones`.
+
+    NUNCA debe romper el OTA: si Mongo falla, la consulta sigue igual.
+    """
+    try:
+        from db.Chofer.connection import chofer_db
+        from tiempo_cuba import ahora_cuba
+
+        chofer_db.ota_ping.insert_one({
+            "app": app_key,
+            "version": _version_limpia(version_actual),
+            "version_codigo": version_codigo,
+            "abi": abi or None,
+            "ip": ip,
+            "driver_id": str(driver_id) if driver_id else None,
+            "ts": ahora_cuba(),
+        })
+    except Exception:
+        import logging
+        logging.getLogger(__name__).debug(
+            "ota: no se pudo registrar el ping de version", exc_info=True)
+
+
 @router.get("/app/version")
 def app_version_get(
     request: Request,
@@ -496,12 +531,17 @@ def app_version_get(
     app: str = Query("client"),
     version_codigo: int | None = Query(None),
     abi: str | None = Query(None),
+    driver_id: str | None = Query(None),
 ) -> dict[str, Any]:
     """Consulta de version. Ver las reglas en el docstring del modulo."""
     response.headers["Cache-Control"] = "no-store"
+    app_key = _normalizar_app(app)
+    if app_key == "driver":
+        _registrar_ping(app_key, version_actual, version_codigo, abi,
+                        driver_id, _ip_cliente(request))
     return _respuesta_version(
         request=request,
-        app_key=_normalizar_app(app),
+        app_key=app_key,
         version_actual=version_actual,
         version_codigo=version_codigo,
         abi=abi,
@@ -523,3 +563,79 @@ def app_version_post(
         version_codigo=body.version_codigo,
         abi=body.abi,
     )
+
+
+# --------------------------------------------------------------------------
+# Panel: cuantos choferes han actualizado
+# --------------------------------------------------------------------------
+
+
+@router.get("/admin/app/versiones")
+def app_versiones_admin(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    dias: int = Query(7, ge=1, le=90),
+) -> dict[str, Any]:
+    """Cuantos telefonos de chofer van en cada version de la app.
+
+    Fuente: los pings de `GET /app/version` (ota_ping). Sin identidad por
+    telefono (la app no la manda aun): se cuentan IPs distintas en la
+    ventana. Un telefono con IP movil cambiante puede contar doble; es una
+    aproximacion, no un censo.
+    """
+    from datetime import timedelta
+
+    from db.Administración.auth import verify_token as verify_admin_token
+    from db.Chofer.connection import chofer_db
+    from tiempo_cuba import ahora_cuba
+
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Token requerido")
+    if not verify_admin_token(authorization.split(" ", 1)[1].strip()):
+        raise HTTPException(status_code=401, detail="Token invalido")
+
+    desde = ahora_cuba() - timedelta(days=dias)
+    pings = list(
+        chofer_db.ota_ping.find(
+            {"app": "driver", "ts": {"$gte": desde}},
+            {"_id": 0, "version": 1, "version_codigo": 1, "ip": 1,
+             "abi": 1, "ts": 1},
+        ).sort("ts", -1).limit(20000)
+    )
+
+    resumen: dict[str, dict] = {}
+    for p in pings:
+        version = str(p.get("version") or "?")
+        entry = resumen.setdefault(version, {
+            "version": version,
+            "version_codigo": p.get("version_codigo"),
+            "ips": set(),
+            "pings": 0,
+            "ultimo": None,
+        })
+        entry["ips"].add(str(p.get("ip") or "?"))
+        entry["pings"] += 1
+        if entry["ultimo"] is None or (p.get("ts") and p["ts"] > entry["ultimo"]):
+            entry["ultimo"] = p.get("ts")
+
+    filas = []
+    for entry in resumen.values():
+        filas.append({
+            "version": entry["version"],
+            "version_codigo": entry["version_codigo"],
+            "telefonos_aprox": len(entry["ips"]),
+            "pings": entry["pings"],
+            "ultimo_ping": entry["ultimo"],
+        })
+    filas.sort(key=lambda e: _clave_version(e["version"]), reverse=True)
+
+    return {
+        "ventana_dias": dias,
+        "pings": len(pings),
+        "telefonos_aprox_total": len(
+            {str(p.get("ip") or "?") for p in pings}),
+        "resumen": filas,
+        "nota": "Aproximacion por IP distinta en la ventana: un telefono "
+                "con IP movil puede contar mas de una vez y dos telefonos "
+                "tras el mismo NAT pueden contar como uno.",
+    }
