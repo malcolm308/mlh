@@ -268,6 +268,10 @@ class ApiClient:
     def surge_recalcular(self) -> dict:
         return self._json("POST", "/admin/surge/recalculate", json={})
 
+    def surge_reset(self) -> dict:
+        """Todas las zonas a 1.00 (demanda apagada)."""
+        return self._json("POST", "/admin/surge/reset", json={})
+
     def surge_historial(self, zone_id: str) -> dict:
         return self._json("GET", "/admin/surge/zones/%s/history" % zone_id)
 

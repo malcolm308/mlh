@@ -124,21 +124,44 @@ def render(api, admin_email: str = "") -> None:
     )
 
     # Forzar reciclaje automatico de todas las zonas en modo automatic.
-    if st.button("Forzar recclculo automatico ahora"):
-        try:
-            datos = api.surge_recalcular()
-        except ApiError as exc:
-            st.error(explicar_error(exc))
-        else:
-            hechos = datos.get("actualizados") or []
-            if hechos:
-                detalle = ", ".join(
-                    "%s x%.2f" % (z.get("name") or z.get("zone_id"),
-                                  float(z.get("multiplier") or 1.0))
-                    for z in hechos)
-                flash("success", "Recalculo aplicado: %s" % detalle)
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if st.button("Forzar recclculo automatico ahora"):
+            try:
+                datos = api.surge_recalcular()
+            except ApiError as exc:
+                st.error(explicar_error(exc))
             else:
-                flash("success", "No hay zonas en modo automatico.")
+                hechos = datos.get("actualizados") or []
+                if hechos:
+                    detalle = ", ".join(
+                        "%s x%.2f" % (z.get("name") or z.get("zone_id"),
+                                      float(z.get("multiplier") or 1.0))
+                        for z in hechos)
+                    flash("success", "Recalculo aplicado: %s" % detalle)
+                else:
+                    flash("success", "No hay zonas en modo automatico.")
+                invalidar("surge_zonas")
+                st.rerun()
+    with col_b:
+        # Interruptor global de apagado: todas las zonas a 1.00. Con
+        # confirmacion en dos pasos para no apagar la demanda sin querer.
+        confirmar_reset = st.checkbox(
+            "Confirmo: apagar la demanda en todas las zonas",
+            key="confirmar_reset_demanda")
+        if st.button(
+                "Desactivar demanda (todas a 1.00)",
+                disabled=not confirmar_reset):
+            try:
+                datos = api.surge_reset()
+            except ApiError as exc:
+                st.error(explicar_error(exc))
+            else:
+                flash("success",
+                      "Demanda desactivada: %d zonas volvieron a 1.00 "
+                      "(manual). Los viajes ya pedidos conservan su valor."
+                      % int(datos.get("zonas") or 0))
+            st.session_state["confirmar_reset_demanda"] = False
             invalidar("surge_zonas")
             st.rerun()
 

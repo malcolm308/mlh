@@ -326,6 +326,45 @@ async def admin_fijar_activa(
     return {"zone_id": code, "active": activa}
 
 
+@router.post("/admin/surge/reset")
+async def admin_reset_todos(authorization: Optional[str] = Header(default=None)):
+    """Desactiva la demanda: TODAS las zonas vuelven a 1.00 (manual).
+
+    Es el interruptor global de apagado. Los viajes ya solicitados NO
+    cambian: su multiplicador quedo congelado al pedirse.
+    """
+    token = _token_de_admin(authorization)
+    by = str(token.get("sub") or "panel")
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE zone_surges
+               SET multiplier = 1.00, mode = 'manual',
+                   updated_at = NOW(), updated_by = %s
+             WHERE zone_code LIKE 'habana_%%'
+            """,
+            (by,),
+        )
+        afectadas = cur.rowcount
+        cur.execute(
+            """
+            INSERT INTO zone_surge_history
+                (zone_code, multiplier, mode, reason, created_by)
+            SELECT zone_code, 1.00, 'manual',
+                   'Reset global: demanda apagada', %s
+              FROM zone_surges
+             WHERE zone_code LIKE 'habana_%%'
+            """,
+            (by,),
+        )
+        conn.commit()
+        cur.close()
+
+    invalidar_cache()
+    return {"ok": True, "zonas": afectadas, "multiplier": 1.00, "mode": "manual"}
+
+
 @router.post("/admin/surge/recalculate")
 async def admin_recalcular(authorization: Optional[str] = Header(default=None)):
     """Fuerza el recalculo de las zonas en modo automatico AHORA."""
