@@ -144,6 +144,16 @@ class UpdateService {
         'app': appId,
       };
       if (abi.isNotEmpty) parametros['abi'] = abi;
+      // Identidad del chofer para el censo de versiones del panel. El
+      // `driver_id` lo guarda el login en SharedPreferences; si no hay
+      // sesion, el ping sigue anonimo.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final driverId = prefs.getString('driver_id');
+        if (driverId != null && driverId.isNotEmpty) {
+          parametros['driver_id'] = driverId;
+        }
+      } catch (_) {}
       final uri = Uri.parse(
         ApiConfig.appVersion(),
       ).replace(queryParameters: parametros);
