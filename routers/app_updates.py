@@ -621,7 +621,8 @@ def app_versiones_admin(
         for doc in chofer_db.users.find(
                 {"_id": {"$in": [to_mongo_id(str(i)) for i in ids_unicos
                                  if to_mongo_id(str(i))]}},
-                {"Nombre": 1, "Apellidos": 1, "Telefono": 1, "email": 1}):
+                {"Nombre": 1, "Apellidos": 1, "numero_de_telefono": 1,
+                 "phone": 1, "email": 1}):
             choferes[str(doc["_id"])] = doc
 
     resumen: dict[str, dict] = {}
@@ -661,13 +662,15 @@ def app_versiones_admin(
 
     detalle_identificados = []
     for did, p in identidades_vistas.items():
-        doc = choferes.get(str(did))
+        doc = choferes.get(str(did) or "")
         nombre = " ".join(filter(None, [
             (doc or {}).get("Nombre"), (doc or {}).get("Apellidos")])).strip()
         detalle_identificados.append({
             "driver_id": did,
             "nombre": nombre or (doc or {}).get("email") or "-",
-            "telefono": _telefono_visible(doc) if doc else None,
+            "telefono": _telefono_visible(
+                (doc or {}).get("numero_de_telefono")
+                or (doc or {}).get("phone")) if doc else None,
             "version": p.get("version"),
             "version_codigo": p.get("version_codigo"),
             "ultimo_ping": p.get("ts"),
