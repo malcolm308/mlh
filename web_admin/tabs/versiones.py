@@ -48,11 +48,28 @@ def render(api, admin_email: str = "") -> None:
     tabla = [{
         "Version": f.get("version"),
         "versionCode": f.get("version_codigo"),
-        "Telefonos (aprox)": f.get("telefonos_aprox"),
+        "Telefonos": f.get("telefonos"),
+        "Identificados": f.get("identificados"),
+        "Por IP (aprox)": f.get("anonimos"),
         "Pings": f.get("pings"),
         "Ultimo ping": (f.get("ultimo_ping") or "-"),
     } for f in filas]
     st.dataframe(tabla, use_container_width=True, hide_index=True)
+
+    identificados = datos.get("identificados") or []
+    if identificados:
+        st.subheader("Choferes identificados")
+        st.caption(
+            "Apps 1.0.61+: cada chofer con su version exacta. Los que "
+            "aparecen como 'Por IP (aprox)' todavia no reportan identidad.")
+        tabla_id = [{
+            "Chofer": d.get("nombre"),
+            "Telefono": d.get("telefono") or "-",
+            "Version": d.get("version"),
+            "versionCode": d.get("version_codigo"),
+            "Ultimo ping": (d.get("ultimo_ping") or "-"),
+        } for d in identificados]
+        st.dataframe(tabla_id, use_container_width=True, hide_index=True)
 
     ultima = filas[0] if filas else None
     if ultima:

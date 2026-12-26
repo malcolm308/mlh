@@ -599,43 +599,89 @@ def app_versiones_admin(
         chofer_db.ota_ping.find(
             {"app": "driver", "ts": {"$gte": desde}},
             {"_id": 0, "version": 1, "version_codigo": 1, "ip": 1,
-             "abi": 1, "ts": 1},
+             "abi": 1, "ts": 1, "driver_id": 1},
         ).sort("ts", -1).limit(20000)
     )
 
+    # Identidad del telefono: driver_id cuando la app lo manda (>= 1.0.61);
+    # antes de eso, la IP como respaldo (aproximacion).
+    def _identidad(p: dict) -> str:
+        did = p.get("driver_id")
+        if did:
+            return "chofer:%s" % did
+        return "ip:%s" % (p.get("ip") or "?")
+
+    # Datos de los choferes identificados (nombre y telefono).
+    choferes: dict[str, dict] = {}
+    ids_unicos = {p.get("driver_id") for p in pings if p.get("driver_id")}
+    if ids_unicos:
+        from routers.Solicitud_de_viajes_v4 import (
+            _telefono_visible, to_mongo_id)
+
+        for doc in chofer_db.users.find(
+                {"_id": {"$in": [to_mongo_id(str(i)) for i in ids_unicos
+                                 if to_mongo_id(str(i))]}},
+                {"Nombre": 1, "Apellidos": 1, "Telefono": 1, "email": 1}):
+            choferes[str(doc["_id"])] = doc
+
     resumen: dict[str, dict] = {}
+    identidades_vistas: dict[str, dict] = {}
     for p in pings:
         version = str(p.get("version") or "?")
+        identidad = _identidad(p)
         entry = resumen.setdefault(version, {
             "version": version,
             "version_codigo": p.get("version_codigo"),
-            "ips": set(),
+            "identidades": set(),
             "pings": 0,
             "ultimo": None,
         })
-        entry["ips"].add(str(p.get("ip") or "?"))
+        entry["identidades"].add(identidad)
         entry["pings"] += 1
         if entry["ultimo"] is None or (p.get("ts") and p["ts"] > entry["ultimo"]):
             entry["ultimo"] = p.get("ts")
 
+        if p.get("driver_id") and p["driver_id"] not in identidades_vistas:
+            identidades_vistas[p["driver_id"]] = p
+
     filas = []
     for entry in resumen.values():
+        identificados = [i for i in entry["identidades"]
+                         if i.startswith("chofer:")]
         filas.append({
             "version": entry["version"],
             "version_codigo": entry["version_codigo"],
-            "telefonos_aprox": len(entry["ips"]),
+            "telefonos": len(entry["identidades"]),
+            "identificados": len(identificados),
+            "anonimos": len(entry["identidades"]) - len(identificados),
             "pings": entry["pings"],
             "ultimo_ping": entry["ultimo"],
         })
     filas.sort(key=lambda e: _clave_version(e["version"]), reverse=True)
 
+    detalle_identificados = []
+    for did, p in identidades_vistas.items():
+        doc = choferes.get(str(did))
+        nombre = " ".join(filter(None, [
+            (doc or {}).get("Nombre"), (doc or {}).get("Apellidos")])).strip()
+        detalle_identificados.append({
+            "driver_id": did,
+            "nombre": nombre or (doc or {}).get("email") or "-",
+            "telefono": _telefono_visible(doc) if doc else None,
+            "version": p.get("version"),
+            "version_codigo": p.get("version_codigo"),
+            "ultimo_ping": p.get("ts"),
+        })
+    detalle_identificados.sort(
+        key=lambda e: str(e.get("version") or ""), reverse=True)
+
     return {
         "ventana_dias": dias,
         "pings": len(pings),
-        "telefonos_aprox_total": len(
-            {str(p.get("ip") or "?") for p in pings}),
+        "telefonos_aprox_total": len({
+            _identidad(p) for p in pings}),
         "resumen": filas,
-        "nota": "Aproximacion por IP distinta en la ventana: un telefono "
-                "con IP movil puede contar mas de una vez y dos telefonos "
-                "tras el mismo NAT pueden contar como uno.",
+        "identificados": detalle_identificados,
+        "nota": "Exacto solo para apps >= 1.0.61 (mandan driver_id); las "
+                "anteriores se aproximan por IP.",
     }
