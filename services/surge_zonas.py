@@ -133,6 +133,29 @@ def zona_de_punto(lat: float, lng: float) -> Optional[str]:
                 (float(lng), float(lat)),
             )
             fila = cur.fetchone()
+            if not fila:
+                # Franja costera: el limite municipal de OSM se detiene antes
+                # del mar (p.ej. Playa, cuyo poligono llega a lat 23.1346 y el
+                # Malecon/Marina Hemingway estan a 23.14-23.156). Un punto que
+                # no cae en ningun municipio se asigna al MAS CERCANO si esta
+                # a menos de 3 km: determinista y correcto para la costa.
+                cur.execute(
+                    """
+                    SELECT code,
+                           ST_Distance(geom::geometry,
+                                       ST_SetSRID(ST_MakePoint(%s, %s),
+                                                  4326)::geography) AS d
+                      FROM zones
+                     WHERE active = TRUE
+                       AND code LIKE 'habana_%%'
+                     ORDER BY d
+                     LIMIT 1
+                    """,
+                    (float(lng), float(lat)),
+                )
+                fila_cercana = cur.fetchone()
+                if fila_cercana and float(fila_cercana[1]) <= 3000.0:
+                    fila = (fila_cercana[0],)
             cur.close()
         if fila:
             codigo = str(fila[0])
@@ -277,14 +300,13 @@ def metricas_por_zona() -> dict[str, dict]:
                 valores = ", ".join(
                     "(ST_SetSRID(ST_MakePoint(%s, %s), 4326))" % (lng, lat)
                     for lat, lng in posiciones)
-                estados = ", ".join(["%s"] * len(ESTADOS_VIAJE_ACTIVO))
                 cur.execute(
                     f"""
                     SELECT z.code, COUNT(*)::int
                       FROM (VALUES {valores}) AS p(geom)
                       JOIN zones z
                         ON z.active = TRUE
-                       AND z.code LIKE 'habana_%%'
+                       AND z.code LIKE 'habana_%'
                        AND ST_Contains(z.geom::geometry, p.geom::geometry)
                      GROUP BY z.code
                     """
@@ -294,8 +316,14 @@ def metricas_por_zona() -> dict[str, dict]:
                         metricas[code]["choferes"] = int(n)
 
             # Carreras en la ventana de 1 hora (criterio 2).
+            #
+            # CUIDADO con el escape: esta query va con parametros, asi que
+            # psycopg2 pide `habana_%%` (el `%` simple lo interpreta como
+            # placeholder y reventaba con IndexError — por eso el panel veia
+            # 0 choferes y 0 carreras).
+            estados = ", ".join(["%s"] * len(ESTADOS_VIAJE_ACTIVO))
             cur.execute(
-                """
+                f"""
                 SELECT z.code, COUNT(*)::int
                   FROM trips t
                   JOIN zones z
@@ -303,12 +331,11 @@ def metricas_por_zona() -> dict[str, dict]:
                    AND z.code LIKE 'habana_%%'
                    AND ST_Contains(z.geom::geometry,
                                    t.request_location::geometry)
-                 WHERE t.requested_at > NOW() - INTERVAL '%s minutes'
-                   AND t.status IN (%s)
+                 WHERE t.requested_at > NOW() - (%s * INTERVAL '1 minute')
+                   AND t.status IN ({estados})
                  GROUP BY z.code
-                """ % (VENTANA_CARRERAS_MIN,
-                       ", ".join(["%s"] * len(ESTADOS_VIAJE_ACTIVO))),
-                tuple(ESTADOS_VIAJE_ACTIVO),
+                """,
+                (VENTANA_CARRERAS_MIN, *ESTADOS_VIAJE_ACTIVO),
             )
             for code, n in cur.fetchall():
                 if code in metricas:

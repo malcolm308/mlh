@@ -7,7 +7,7 @@ import 'package:flutter/services.dart'
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../api_config.dart';
-import '../services/demand_zones_service.dart' show ZonaDemanda, colorDemanda;
+import '../services/demand_zones_service.dart' show ZonaDemanda;
 
 /// Mapa del conductor sobre MapLibre, con inclinacion y rotacion NATIVAS.
 ///
@@ -639,9 +639,6 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   String? _zonasEnviado;
   String? _etiquetasEnviado;
 
-  /// Ultima visibilidad aplicada a las capas de demanda.
-  String? _visibilidadZonasEnviada;
-
   Future<String?> _debajoDeEtiquetas(MapLibreMapController ctl) async {
     try {
       final capas = await ctl.getLayerIds();
@@ -656,28 +653,31 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
   /// GeoJSON (Map) de los poligonos de demanda: color y opacidad por feature.
   ///
-  /// Con demanda 0 la opacidad es 0: el mapa base se ve exactamente igual
-  /// que sin la capa, como exige la escala de color.
-  Map<String, dynamic> _zonasGeoJson() {
+  /// Con `visible = false` (o demanda 0) devuelve una coleccion vacia: el
+  /// source no tiene features y el mapa base se ve exactamente igual que sin
+  /// la capa, como exige la escala de color.
+  Map<String, dynamic> _zonasGeoJson(bool visible) {
     final features = <Map<String, dynamic>>[];
-    for (final z in widget.zonasDemanda) {
-      if (!z.activa) continue;
-      final anillos = z.anillos
-          .map((a) => a.map((p) => [p.longitude, p.latitude]).toList())
-          .toList();
-      if (anillos.isEmpty) continue;
-      features.add({
-        'type': 'Feature',
-        'properties': {
-          'color': colorDemanda(z.nivelDemanda),
-          'opacidad': z.opacidadCalor,
-          'zone_id': z.id,
-        },
-        'geometry': {
-          'type': 'MultiPolygon',
-          'coordinates': [anillos],
-        },
-      });
+    if (visible) {
+      for (final z in widget.zonasDemanda) {
+        if (!z.activa) continue;
+        final anillos = z.anillos
+            .map((a) => a.map((p) => [p.longitude, p.latitude]).toList())
+            .toList();
+        if (anillos.isEmpty) continue;
+        features.add({
+          'type': 'Feature',
+          'properties': {
+            'color': z.colorCalor,
+            'opacidad': z.opacidadCalor,
+            'zone_id': z.id,
+          },
+          'geometry': {
+            'type': 'MultiPolygon',
+            'coordinates': [anillos],
+          },
+        });
+      }
     }
     return {
       'type': 'FeatureCollection',
@@ -686,21 +686,23 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   }
 
   /// GeoJSON (Map) de las etiquetas: un punto por municipio con su `x0.75`.
-  Map<String, dynamic> _etiquetasGeoJson() {
+  Map<String, dynamic> _etiquetasGeoJson(bool visible) {
     final features = <Map<String, dynamic>>[];
-    for (final z in widget.zonasDemanda) {
-      if (!z.activa) continue;
-      features.add({
-        'type': 'Feature',
-        'properties': {
-          'etiqueta': z.etiqueta,
-          'nivel': z.nivelDemanda,
-        },
-        'geometry': {
-          'type': 'Point',
-          'coordinates': [z.centro.longitude, z.centro.latitude],
-        },
-      });
+    if (visible) {
+      for (final z in widget.zonasDemanda) {
+        if (!z.activa) continue;
+        features.add({
+          'type': 'Feature',
+          'properties': {
+            'etiqueta': z.etiqueta,
+            'nivel': z.nivelDemanda,
+          },
+          'geometry': {
+            'type': 'Point',
+            'coordinates': [z.centro.longitude, z.centro.latitude],
+          },
+        });
+      }
     }
     return {
       'type': 'FeatureCollection',
@@ -710,24 +712,32 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
   /// Crea las capas de demanda la primera vez (y tras recargar el estilo).
   ///
-  /// Cada capa va en su propio try: si el estilo no trae glifos de texto las
-  /// etiquetas no se pueden crear, pero el relleno de los municipios (que no
-  /// depende de glifos) tiene que seguir funcionando.
+  /// SOLO en el build de prueba (`CHOFER_PRUEBA=true`): en la app real no se
+  /// crean ni los sources ni los layers, con lo que el mapa queda igual que
+  /// siempre. Cada capa va en su propio try: si el estilo no trae glifos de
+  /// texto las etiquetas no se pueden crear, pero el relleno de los
+  /// municipios (que no depende de glifos) tiene que seguir funcionando.
+  static const bool _demandaPorFeature = true;
+
   Future<void> _crearCapasDemanda(
       MapLibreMapController ctl, String? debajo) async {
+    if (!ApiConfig.choferPrueba) return;
+    debugPrint('[MAPA] demanda: creando capas (debajo=$debajo, '
+        'zonas=${widget.zonasDemanda.length}, '
+        'porFeature=$_demandaPorFeature)');
     _zonasCreadas = false;
     _zonasEnviado = null;
     _etiquetasEnviado = null;
-    _visibilidadZonasEnviada = null;
     try {
       await ctl.addGeoJsonSource(
-          _idZonasDemanda, _zonasGeoJson());
+          _idZonasDemanda, _zonasGeoJson(false));
       await ctl.addFillLayer(
         _idZonasDemanda,
         _capaZonasDemanda,
         FillLayerProperties(
-          fillColor: ['get', 'color'],
-          fillOpacity: ['get', 'opacidad'],
+          fillColor: _demandaPorFeature ? ['get', 'color'] : '#FF0000',
+          fillOpacity:
+              _demandaPorFeature ? ['get', 'opacidad'] : 0.30,
         ),
         belowLayerId: debajo,
       );
@@ -738,12 +748,16 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     }
     try {
       await ctl.addGeoJsonSource(
-          _idEtiquetasDemanda, _etiquetasGeoJson());
+          _idEtiquetasDemanda, _etiquetasGeoJson(false));
       await ctl.addSymbolLayer(
         _idEtiquetasDemanda,
         _capaEtiquetasDemanda,
         SymbolLayerProperties(
           textField: ['get', 'etiqueta'],
+          // Fuente EXPLICITA: el font-stack por defecto del estilo (Open Sans
+          // + Arial Unicode) devuelve 404 en OpenFreeMap y la etiqueta no se
+          // dibuja. Noto Sans Regular es la que usan los rotulos del mapa.
+          textFont: ['Noto Sans Regular'],
           textSize: [
             'interpolate',
             ['linear'],
@@ -770,12 +784,14 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     await _aplicarZonas();
   }
 
-  /// Sincroniza datos y visibilidad de la capa de demanda.
+  /// Sincroniza datos de la capa de demanda.
   ///
-  /// Se llama en cada `didUpdateWidget`: si los datos no cambiaron solo
-  /// cambia la visibilidad (barato); si no hay nada que pintar, no toca el
-  /// mapa. Con viaje activo la pantalla manda `capaDemandaVisible = false`
-  /// y las capas quedan invisibles aunque el interruptor siga en ON.
+  /// La visibilidad NO se cambia con `setLayerProperties`: en el movil de
+  /// prueba (Mali-G76, maplibre_gl 0.27) alternar `visibility` dejo el mapa
+  /// entero en negro (los tiles dejaban de dibujarse). El control se hace
+  /// intercambiando el contenido del source: sin capa = FeatureCollection
+  /// vacio, con capa = los poligonos. El layer se crea visible una vez y no
+  /// se vuelve a tocar.
   Future<void> _aplicarZonas() async {
     final ctl = _controlador;
     if (ctl == null || !_estiloListo) return;
@@ -783,29 +799,18 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
     final visible =
         widget.capaDemandaVisible && widget.zonasDemanda.isNotEmpty;
-    final visibilidad = visible ? 'visible' : 'none';
 
     try {
-      final firmaDatos = _firmaZonas();
+      final firmaDatos = _firmaZonas(visible);
       if (firmaDatos != _zonasEnviado) {
-        await ctl.setGeoJsonSource(_idZonasDemanda, _zonasGeoJson());
+        await ctl.setGeoJsonSource(_idZonasDemanda, _zonasGeoJson(visible));
         _zonasEnviado = firmaDatos;
       }
-      if (visible) {
-        final firmaEtiquetas = _firmaEtiquetas();
-        if (firmaEtiquetas != _etiquetasEnviado) {
-          await ctl.setGeoJsonSource(
-              _idEtiquetasDemanda, _etiquetasGeoJson());
-          _etiquetasEnviado = firmaEtiquetas;
-        }
-      }
-      if (visibilidad != _visibilidadZonasEnviada) {
-        await ctl.setLayerProperties(
-            _capaZonasDemanda, FillLayerProperties(visibility: visibilidad));
-        await ctl.setLayerProperties(
-            _capaEtiquetasDemanda,
-            SymbolLayerProperties(visibility: visibilidad));
-        _visibilidadZonasEnviada = visibilidad;
+      final firmaEtiquetas = _firmaEtiquetas(visible);
+      if (firmaEtiquetas != _etiquetasEnviado) {
+        await ctl.setGeoJsonSource(
+            _idEtiquetasDemanda, _etiquetasGeoJson(visible));
+        _etiquetasEnviado = firmaEtiquetas;
       }
     } catch (e) {
       // El estilo pudo recargarse debajo de los pies; no se tumba la app.
@@ -814,14 +819,20 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   }
 
   /// Firma barata de los poligonos: id, multiplicador y nivel por zona.
-  String _firmaZonas() => widget.zonasDemanda
-      .map((z) => '${z.id}:${z.multiplicador}:${z.nivelDemanda}:${z.activa}')
-      .join('|');
+  String _firmaZonas(bool visible) {
+    if (!visible) return 'vacia';
+    return widget.zonasDemanda
+        .map((z) => '${z.id}:${z.multiplicador}:${z.nivelDemanda}:${z.activa}')
+        .join('|');
+  }
 
   /// Firma barata de las etiquetas (datos que cambian el texto).
-  String _firmaEtiquetas() => widget.zonasDemanda
-      .map((z) => '${z.id}:${z.multiplicador}:${z.activa}')
-      .join('|');
+  String _firmaEtiquetas(bool visible) {
+    if (!visible) return 'vacia';
+    return widget.zonasDemanda
+        .map((z) => '${z.id}:${z.multiplicador}:${z.activa}')
+        .join('|');
+  }
 
   Future<void> _onStyleLoaded() async {
     final ctl = _controlador;

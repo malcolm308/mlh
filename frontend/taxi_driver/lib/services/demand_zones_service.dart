@@ -36,12 +36,40 @@ class ZonaDemanda {
     required this.centro,
   });
 
-  /// Opacidad de la capa de calor: 0 con demanda 0 (mapa intacto) y hasta
-  /// 0.85 con demanda alta. Gradiente continuo de rojo.
+  /// Opacidad de la capa de calor, por BANDA de multiplicador.
+  ///
+  /// Banda azul: el multiplicador 0.50 es el azul MAS OSCURO/INTENSO y se
+  /// aclara hasta tenue en 1.10. Banda roja: tenue en 1.10 y sube hasta muy
+  /// intensa en 1.50.
+  static const double limiteAzulRojo = 1.10;
+
   double get opacidadCalor {
-    if (!activa) return 0.0;
-    final nivel = nivelDemanda.clamp(0.0, 1.0);
-    return 0.85 * nivel;
+    final m = multiplicador.clamp(0.5, 1.5);
+    if (m <= limiteAzulRojo) {
+      final t = (limiteAzulRojo - m) / (limiteAzulRojo - 0.5);
+      return 0.16 + 0.34 * t; // 0.16 en 1.10 -> 0.50 en 0.50
+    }
+    final t = (m - limiteAzulRojo) / (1.5 - limiteAzulRojo);
+    return 0.50 + 0.35 * t; // 0.50 en 1.10 -> 0.85 en 1.50
+  }
+
+  /// Color de la capa de calor por BANDA de multiplicador.
+  ///
+  /// 0.50-1.10 = azul (INTENSO en 0.50, aclarandose hasta 1.10);
+  /// 1.10-1.50 = rojo (tenue en 1.10, intenso en 1.50).
+  String get colorCalor {
+    final m = multiplicador.clamp(0.5, 1.5);
+    if (m <= limiteAzulRojo) {
+      final t = (limiteAzulRojo - m) / (limiteAzulRojo - 0.5);
+      final r = (150 - 140 * t).round(); // 150 -> 10
+      final g = (190 - 120 * t).round(); // 190 -> 70
+      return 'rgba($r, $g, 255, 1.0)';
+    }
+    final t = (m - limiteAzulRojo) / (1.5 - limiteAzulRojo);
+    final r = (255 - 75 * t).round(); // 255 -> 180
+    final g = (110 - 110 * t).round(); // 110 -> 0
+    final b = (90 - 90 * t).round(); // 90 -> 0
+    return 'rgba($r, $g, $b, 1.0)';
   }
 
   /// `×0.75`, `×1.25`... como se pinta en la etiqueta y en las tarjetas.
@@ -222,16 +250,6 @@ class DemandaZonasService extends ChangeNotifier {
   }
 }
 
-/// Color de la capa de calor para un nivel de demanda [0..1].
-///
-/// Rojo tenue con demanda baja, rojo intenso con demanda alta. Con 0 la
-/// capa es invisible (`opacidadCalor == 0`), as que el mapa base queda
-/// exactamente igual que sin la capa.
-String colorDemanda(double nivel) {
-  final n = nivel.clamp(0.0, 1.0);
-  // De rojo apagado (#8B0000) a rojo vivo (#FF0000) con la demanda.
-  final r = (139 + (255 - 139) * n).round();
-  final g = (0 + 0 * n).round();
-  final b = 0;
-  return 'rgba($r, $g, $b, 1.0)';
-}
+// (La escala de color vive ahora en [ZonaDemanda.colorCalor]: azul para
+// multiplicadores 0.50-1.10 y rojo para 1.10-1.50, con la intensidad
+// subiendo dentro de cada banda.)
