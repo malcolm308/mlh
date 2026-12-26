@@ -240,13 +240,18 @@ def multiplicador_zona_origen(lat: float, lng: float) -> tuple[float, Optional[s
 # Metricas de los 2 criterios del modo automatico
 # ---------------------------------------------------------------------
 
-def metricas_por_zona() -> dict[str, dict]:
+async def metricas_por_zona() -> dict[str, dict]:
     """Choferes en la zona y carreras en la ultima hora, por municipio.
 
     Choferes: posiciones vivas en Garnet (`driver:pos:{id}`, TTL 120 s) de
     los choferes habilitados, clasificadas con PostGIS contra `zones`.
     Carreras: viajes activos/pedidos cuyo `request_location` cae en el
     municipio dentro de la ventana de 1 hora.
+
+    ASYNC: `garnet` es el cliente redis ASINCRONO del modulo de viajes.
+    Llamar `pipe.execute()` sin `await` dejaba un coroutine sin consumir y
+    los "choferes en zona" quedaban en 0 para siempre (el except tragaba el
+    TypeError de iterar el coroutine).
     """
     from routers.Solicitud_de_viajes_v4 import (get_connection, garnet,
                                                 chofer_coleccion)
@@ -270,7 +275,7 @@ def metricas_por_zona() -> dict[str, dict]:
             pipe = garnet.pipeline(transaction=False)
             for did in ids:
                 pipe.get("driver:pos:%s" % did)
-            crudo = pipe.execute() or []
+            crudo = await pipe.execute() or []
             for valor in crudo:
                 if not valor:
                     continue
@@ -348,14 +353,14 @@ def metricas_por_zona() -> dict[str, dict]:
     return metricas
 
 
-def nivel_demanda(code: str, metricas: Optional[dict] = None) -> float:
+async def nivel_demanda(code: str, metricas: Optional[dict] = None) -> float:
     """Nivel de demanda [0..1] que pinta la capa de calor.
 
     Es el mismo score del modo automatico (carreras directo, choferes
     inverso): la capa y el precio cuentan la misma historia.
     """
     if metricas is None:
-        metricas = metricas_por_zona()
+        metricas = await metricas_por_zona()
     datos = metricas.get(code) or {"choferes": 0, "carreras": 0}
     carreras = [z["carreras"] for z in metricas.values()]
     choferes = [z["choferes"] for z in metricas.values()]
@@ -372,7 +377,7 @@ def nivel_demanda(code: str, metricas: Optional[dict] = None) -> float:
     return round(score, 3)
 
 
-def recalcular_automatico() -> dict:
+async def recalcular_automatico() -> dict:
     """Recalcula y persiste el multiplicador de las zonas en modo automatico.
 
     Formula: normalizar cada criterio a [0,1] y combinarlo con los pesos
@@ -388,7 +393,7 @@ def recalcular_automatico() -> dict:
     """
     from routers.Solicitud_de_viajes_v4 import get_connection
 
-    metricas = metricas_por_zona()
+    metricas = await metricas_por_zona()
     carreras = [z["carreras"] for z in metricas.values()]
     choferes = [z["choferes"] for z in metricas.values()]
     ref_carreras = max(max(carreras) if carreras else 0, 5)

@@ -78,7 +78,7 @@ async def zonas_demanda(authorization: Optional[str] = Header(default=None)):
     """
     _token_de_chofer(authorization)
 
-    metricas = metricas_por_zona()
+    metricas = await metricas_por_zona()
     features: list[dict] = []
     try:
         with get_connection() as conn:
@@ -124,7 +124,7 @@ async def zonas_demanda(authorization: Optional[str] = Header(default=None)):
             "name": nombre or fila.get("name") or code,
             "geometry": fila.get("geometry"),
             "center": [fila.get("centro_lat"), fila.get("centro_lng")],
-            "demand_level": nivel_demanda(code, metricas),
+            "demand_level": await nivel_demanda(code, metricas),
             "multiplier": float(mult),
             "mode": modo,
             "active": activo,
@@ -145,9 +145,9 @@ def _nombre_de(code: str) -> str:
     return code
 
 
-def _listar_zonas() -> list[dict]:
+async def _listar_zonas() -> list[dict]:
     """Estado de las 15 zonas: multiplicador, modo, metricas, historial."""
-    metricas = metricas_por_zona()
+    metricas = await metricas_por_zona()
     filas: dict[str, dict] = {}
     try:
         import psycopg2.extras
@@ -190,7 +190,7 @@ def _listar_zonas() -> list[dict]:
 @router.get("/admin/surge/zones")
 async def admin_listar_zonas(authorization: Optional[str] = Header(default=None)):
     _token_de_admin(authorization)
-    return {"zones": _listar_zonas()}
+    return {"zones": await _listar_zonas()}
 
 
 @router.put("/admin/surge/zones/{zone_code}/multiplier")
@@ -330,7 +330,7 @@ async def admin_fijar_activa(
 async def admin_recalcular(authorization: Optional[str] = Header(default=None)):
     """Fuerza el recalculo de las zonas en modo automatico AHORA."""
     _token_de_admin(authorization)
-    resultado = recalcular_automatico()
+    resultado = await recalcular_automatico()
     return {
         "ok": True,
         "ventana_min": resultado["ventana_min"],
