@@ -395,18 +395,27 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
     // Sin animacion: la camara la manda el GPS, y una transicion de 500 ms
     // llegaria tarde a cada fix, dejando el vehiculo desfasado del mapa.
-    ctl.moveCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target: centro,
-          zoom: widget.zoom,
-          // `tilt` nativo. El motor aplica su propia proyeccion y dibuja el
-          // fondo lejano: no hace falta ni `Transform` ni compensar el coseno.
-          tilt: widget.tilt.clamp(0.0, 60.0),
-          bearing: widget.bearing,
-        ),
-      ),
-    );
+    //
+    // El catchError es OBLIGATORIO: si el estilo se recarga (rotacion, segundo
+    // plano), el canal nativo se recrea y un `camera#move` en ese instante
+    // lanza MissingPluginException SIN catch, que tumba el arranque. Un boot
+    // asi hace que FlutterPatcher vetee el parche (BOOT_CRASH) y la app pida
+    // el APK completo. Vista en el movil 26/12/2026.
+    ctl
+        .moveCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(
+              target: centro,
+              zoom: widget.zoom,
+              // `tilt` nativo. El motor aplica su propia proyeccion y dibuja el
+              // fondo lejano: no hace falta ni `Transform` ni compensar el coseno.
+              tilt: widget.tilt.clamp(0.0, 60.0),
+              bearing: widget.bearing,
+            ),
+          ),
+        )
+        // moveCamera devuelve Future<bool?>: el handler debe devolver bool?.
+        .catchError((_) => null);
   }
 
   /// Coloca el vehiculo en el tercio inferior de la pantalla.
@@ -444,7 +453,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     final valor = alto * proporcion;
     if (_paddingAplicado == valor) return;
     _paddingAplicado = valor;
-    ctl.setPadding(top: valor);
+    // catchError: mismo motivo que en _aplicarCamara. Un setPadding durante
+    // la recarga del estilo no debe tumbar el arranque.
+    ctl.setPadding(top: valor).catchError((_) {});
   }
 
   /// `double` con el alto de padding aplicado actualmente (y 0 en pantalla),
@@ -939,11 +950,14 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       // La animacion de flotado se hace con `icon-translate` (ver
       // [_animarRayo]), no recreando la capa.
       try {
-        final data = await rootBundle.load('assets/icons/rayo_3d.png');
+        // Pin 3D amarillo de recogida/destino (el que pidio el admin):
+        // cuerpo con degradado, hueco blanco y sombra propia; flota con la
+        // animacion de icon-translate que ya tenia el rayo.
+        final data = await rootBundle.load('assets/icons/pin_3d.png');
         await ctl.addImage(_rayoImagen, data.buffer.asUint8List());
         _rayoImagenLista = true;
       } catch (e) {
-        debugPrint('[MAPA] no se pudo registrar el rayo: $e');
+        debugPrint('[MAPA] no se pudo registrar el pin: $e');
       }
 
       await ctl.addGeoJsonSource(_idRayos, _geojsonRayos());
@@ -977,11 +991,13 @@ class _NavigationMapViewState extends State<NavigationMapView> {
           _capaRayos,
           SymbolLayerProperties(
             iconImage: _rayoImagen,
-            // La punta del PNG coincide con el centro-abajo del lienzo, igual
-            // que el PositionMarker del cliente.
+            // Pin 3D de 298 px de alto con la sombra dibujada en el propio
+            // PNG; anclado 'bottom' para que la punta senale el punto real
+            // y el flotado (icon-translate) lo haga subir y bajar sobre su
+            // sombra, como lo pedia el admin.
             iconAnchor: 'bottom',
-            // 256px * 0.22 ~= 56px: visible como pin pero sin tapar la calle.
-            iconSize: 0.22,
+            // 298px * 0.20 ~= 60 px: pin visible sin tapar la calle.
+            iconSize: 0.20,
             iconAllowOverlap: true,
             iconIgnorePlacement: true,
             iconTranslateAnchor: 'viewport',
@@ -1095,7 +1111,11 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     final enviada = _rutaEnviada;
     if (enviada != null && _mismaRuta(enviada, dibujo)) return;
     _rutaEnviada = List<LatLng>.from(dibujo);
-    ctl.setGeoJsonSource(_idRuta, _lineaGeoJson(dibujo));
+    // catchError: mismo motivo que en _aplicarCamara — una carrera con la
+    // recarga del estilo no debe tumbar el arranque ni vetar el parche.
+    ctl
+        .setGeoJsonSource(_idRuta, _lineaGeoJson(dibujo))
+        .catchError((_) {});
   }
 
   /// Ruta lista para pintar: la completa, o recortada en el vehiculo.
@@ -1238,7 +1258,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     ];
     if (!_mismasCoordenadas(puntos, _rayosEnviados)) {
       _rayosEnviados = puntos;
-      ctl.setGeoJsonSource(_idRayos, _geojsonRayos());
+      // catchError: la recarga del estilo puede dejar el canal sin registrar
+      // un instante; el error no debe tumbar el arranque (ver _aplicarCamara).
+      ctl.setGeoJsonSource(_idRayos, _geojsonRayos()).catchError((_) {});
     }
     _refrescarTimerRayo();
   }
@@ -1356,15 +1378,23 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     // creo al entrar en modo navegacion.
     //
     // Se mandan las dos: el borde blanco es el mismo poligono con otra escala.
-    ctl.setGeoJsonSource(
-      _idFondoVehiculo,
-      _discoFondoGeoJson(pos, widget.zoom),
-    );
-    ctl.setGeoJsonSource(_idFlecha, _flechaGeoJson(pos, rumbo, widget.zoom));
-    ctl.setGeoJsonSource(
-      _idFlechaBorde,
-      _flechaGeoJson(pos, rumbo, widget.zoom, escala: _escalaBorde),
-    );
+    // catchError en las tres: el vehiculo se repinta a ~60 Hz y una carrera
+    // con la recarga del estilo no debe tumbar el arranque (ver _aplicarCamara).
+    ctl
+        .setGeoJsonSource(
+          _idFondoVehiculo,
+          _discoFondoGeoJson(pos, widget.zoom),
+        )
+        .catchError((_) {});
+    ctl
+        .setGeoJsonSource(_idFlecha, _flechaGeoJson(pos, rumbo, widget.zoom))
+        .catchError((_) {});
+    ctl
+        .setGeoJsonSource(
+          _idFlechaBorde,
+          _flechaGeoJson(pos, rumbo, widget.zoom, escala: _escalaBorde),
+        )
+        .catchError((_) {});
   }
 
   /// GeoJSON de una linea a partir de una lista de coordenadas.

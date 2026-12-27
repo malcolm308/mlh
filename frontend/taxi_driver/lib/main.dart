@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show PlatformDispatcher;
 import 'package:flutter_patcher/flutter_patcher.dart';
 
 // El mapa va en TextureView y NO en Virtual Display: mismo motivo que la app
@@ -66,6 +67,18 @@ Future<void> main() async {
     // Si falla no bloquea el arranque: sin canal el toggle "En linea"
     // avisara con su propio error en vez de crashear.
   }
+
+  // Red de seguridad del OTA: un error de Dart SIN manejar (por ejemplo un
+  // MissingPluginException de una carrera con la recarga del estilo del
+  // mapa) cuenta como "boot failure" y FlutterPatcher VETA el parche:
+  // la app empezaria a pedir el APK completo en cada apertura. Capturamos
+  // los errores no manejados aqui y solo los dejamos en el log: la app
+  // sigue viva y el parche no se pierde. Vista en el movil 26/12/2026 con
+  // `camera#move` sobre maplibre_gl_0.
+  PlatformDispatcher.instance.onError = (error, stack) {
+    debugPrint('[APP] error no manejado (no tumba el arranque): $error');
+    return true;
+  };
   runApp(const TaxiDriverApp());
 }
 

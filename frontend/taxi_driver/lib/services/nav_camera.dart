@@ -59,18 +59,25 @@ class NavCamera {
     final rotacion = status == null ? 0.0 : _rotacion;
     _rotacion = rotacion;
 
-    controller.moveCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target: centro,
-          zoom: z,
-          // En un cambio de fase el mapa queda plano: la inclinacion es cosa
-          // del modo navegacion, no de la vista de un evento puntual.
-          tilt: 0,
-          bearing: rotacion,
-        ),
-      ),
-    );
+    // catchError: la recarga del estilo (rotacion, segundo plano) deja el
+    // canal nativo sin registrar un instante; un `camera#move` en ese hueco
+    // lanza MissingPluginException SIN catch y tumba el arranque. Un boot asi
+    // hace que FlutterPatcher vetee el parche (BOOT_CRASH) y la app pida el
+    // APK completo. Vista en el movil 26/12/2026.
+    controller
+        .moveCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(
+              target: centro,
+              zoom: z,
+              // En un cambio de fase el mapa queda plano: la inclinacion es cosa
+              // del modo navegacion, no de la vista de un evento puntual.
+              tilt: 0,
+              bearing: rotacion,
+            ),
+          ),
+        )
+        .catchError((_) => null);
     return true;
   }
 
@@ -94,18 +101,20 @@ class NavCamera {
     final rotacion = seguir ? _rotacion : 0.0;
     _rotacion = rotacion;
 
-    controller.moveCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target: centro,
-          zoom: z,
-          // El clamp de 60 es el tope del motor; sin el, pedir mas de lo que
-          // soporta el zoom actual se recorta solo y de forma invisible.
-          tilt: tilt.clamp(0.0, 60.0),
-          bearing: rotacion,
-        ),
-      ),
-    );
+    controller
+        .moveCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(
+              target: centro,
+              zoom: z,
+              // El clamp de 60 es el tope del motor; sin el, pedir mas de lo que
+              // soporta el zoom actual se recorta solo y de forma invisible.
+              tilt: tilt.clamp(0.0, 60.0),
+              bearing: rotacion,
+            ),
+          ),
+        )
+        .catchError((_) => null);
   }
 
   /// Encuadra un conjunto de puntos (por ejemplo el trayecto completo).
@@ -158,20 +167,22 @@ class NavCamera {
     // `newLatLngBounds` toma los insets como numeros sueltos, no como
     // `EdgeInsets`, y deja tilt y bearing a 0 por su cuenta, que es justo lo
     // que quiere esta vista de conjunto.
-    controller.moveCamera(
-      CameraUpdate.newLatLngBounds(
-        // `LatLngBounds` de maplibre toma las esquinas con nombre. La de
-        // latlong2 las llevaba como argumentos posicionales.
-        LatLngBounds(
-          southwest: LatLng(sur, oeste),
-          northeast: LatLng(norte, este),
-        ),
-        left: pad.left.toDouble(),
-        top: pad.top.toDouble(),
-        right: pad.right.toDouble(),
-        bottom: pad.bottom.toDouble(),
-      ),
-    );
+    controller
+        .moveCamera(
+          CameraUpdate.newLatLngBounds(
+            // `LatLngBounds` de maplibre toma las esquinas con nombre. La de
+            // latlong2 las llevaba como argumentos posicionales.
+            LatLngBounds(
+              southwest: LatLng(sur, oeste),
+              northeast: LatLng(norte, este),
+            ),
+            left: pad.left.toDouble(),
+            top: pad.top.toDouble(),
+            right: pad.right.toDouble(),
+            bottom: pad.bottom.toDouble(),
+          ),
+        )
+        .catchError((_) => null);
 
     // El zoom resultante no lo calcula MapLibre de forma sincrona, asi que se
     // deja el anterior: lo actualiza el servicio en su siguiente tic. Guardar
