@@ -996,8 +996,11 @@ class _NavigationMapViewState extends State<NavigationMapView> {
             // y el flotado (icon-translate) lo haga subir y bajar sobre su
             // sombra, como lo pedia el admin.
             iconAnchor: 'bottom',
-            // 298px * 0.20 ~= 60 px: pin visible sin tapar la calle.
-            iconSize: 0.20,
+            // Tamano IGUAL al que pintaba el rayo: el rayo era un lienzo de
+            // 256 px x 0.22 ~= 56 px de alto. El pin mide 298 px, asi que
+            // 56/298 = 0.19 pinta exactamente los mismos ~56 px y no roba
+            // mas visibilidad al mapa.
+            iconSize: 0.19,
             iconAllowOverlap: true,
             iconIgnorePlacement: true,
             iconTranslateAnchor: 'viewport',
