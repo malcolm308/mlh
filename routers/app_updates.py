@@ -409,16 +409,24 @@ def _respuesta_version(
         return _respuesta_apk(
             comun, "Tu version ya no es compatible. Instala la nueva app.")
 
-    # Modo transicion abierto: una version desconocida mas vieja (la flota de
-    # `com.taxirapid.taxi_driver` 1.0.42) no se bloquea ni se degrada.
-    if umbral == 0 and indice is None:
-        return {**comun, "tipo_actualizacion": "none", "url": None}
-
     # Parche ligero si existe uno compilado para el `versionCode` EXACTO del
-    # APK instalado y la app no se salto la version anterior. El APK del
-    # chofer es universal: un solo parche por actualizacion.
+    # APK instalado. La busqueda se hace ANTES del chequeo de transicion:
+    # el manifiesto solo conserva las 2 ultimas versiones y, al publicar una
+    # nueva, las bases anteriores (p.ej. 1.0.60 tras publicar la 1.0.62)
+    # quedan fuera del historial. Sin este orden, esas flotas quedaban sin
+    # ninguna via de actualizacion (`none`) aunque hubiera un parche seguro
+    # para su versionCode exacto — el patch va atado al APK base y no puede
+    # corromper una instalacion distinta.
     parche = _buscar_parche(
         manifiesto, codigo_instalado, version_ultima, abi)
+
+    # Modo transicion abierto: una version desconocida mas vieja (la flota de
+    # `com.taxirapid.taxi_driver` 1.0.42) no se bloquea ni se degrada — a no
+    # ser que exista un parche para su versionCode exacto, que es la forma
+    # correcta de mover esa base.
+    if umbral == 0 and indice is None and parche is None:
+        return {**comun, "tipo_actualizacion": "none", "url": None}
+
     if parche is not None and (
             indice is None
             or indice <= _MAX_PATCH_DISTANCE
