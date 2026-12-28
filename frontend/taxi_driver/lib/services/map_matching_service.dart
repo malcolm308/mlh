@@ -225,7 +225,7 @@ class MapMatchingService {
   static const int fixesVentana = 8;
 
   /// Retardo fijo de la decisión lógica, en fixes (~3 s a 1 Hz).
-  static const int retardoFixes = 3;
+  static const int retardoFixes = 2;
 
   /// Posterior mínima para comprometer un cambio de arista.
   static const double posteriorConfirmacion = 0.8;
@@ -245,7 +245,17 @@ class MapMatchingService {
   static const double posteriorConfirmacionCruce = 0.45;
 
   /// Distancia al cruce que hay que superar antes de confirmar el cambio.
-  static const double salidaCruceMetros = 15.0;
+  /// 10 m (antes 15): el coche ya salio del nodo y la candidata conectada
+  /// suele estar clara; 15 m sumaban un fix entero mas de calle vieja.
+  static const double salidaCruceMetros = 10.0;
+
+  /// Distancia al final de la arista actual a partir de la cual se compone
+  /// la cadena de dibujo (actual + candidata conectada).
+  static const double distanciaCadenaMetros = 40.0;
+
+  /// Margen extra de avance en un fix. Antes 25 m: permitia saltos de media
+  /// cuadra en un solo fix justo en el cruce.
+  static const double margenVentanaAvanceM = 15.0;
 
   /// Separación mínima entre nodos para no considerar que dos aristas son el
   /// mismo cruce (1.5× la separación típica de nodos OSM).
@@ -440,7 +450,18 @@ class MapMatchingService {
     _enRuta = false;
     _sSembrado = false;
 
-    final (i, t, _) = _mejorTramo(referencia, 0, _ruta.length - 2);
+    // La ruta nueva (recalculo) arranca en la posicion del coche. Se busca la
+    // proyeccion SOLO en los primeros ~150 m: en una ruta que se cruza o pasa
+    // dos veces cerca del punto, la proyeccion global podia caer en la rama
+    // lejana y el marcador saltaba a otra parte del trazado.
+    var hastaInicio = _ruta.length - 2;
+    for (var k = 0; k < _ruta.length - 1; k++) {
+      if (_acumulado[k] > 150.0) {
+        hastaInicio = math.max(0, k - 1);
+        break;
+      }
+    }
+    final (i, t, _) = _mejorTramo(referencia, 0, hastaInicio);
     _s = avanceDe(i, t);
     _tramo = i;
     _fraccion = t;
@@ -462,37 +483,83 @@ class MapMatchingService {
       return false;
     }
 
-    final clavePrevia = _aristaActual?.clave;
+    final anterior = _aristaActual;
+    final pendienteAnterior = _aristaPendiente;
+    final ventanaPrevia = _ventana;
+
+    AristaTraza? buscarMisma(AristaTraza? ref) {
+      if (ref == null) return null;
+      for (final a in red.aristas) {
+        if (a.clave == ref.clave) return a;
+      }
+      // Misma calle y mismo sentido por geometria: el id local de nodo puede
+      // haber cambiado entre respuestas sin que la calle sea otra.
+      if (ref.calleId == null) return null;
+      for (final a in red.aristas) {
+        if (a.calleId != ref.calleId) continue;
+        if (distanciaMetros(a.inicio, ref.inicio) <= 2.0 &&
+            distanciaMetros(a.fin, ref.fin) <= 2.0) {
+          return a;
+        }
+      }
+      return null;
+    }
+
+    final conservada = buscarMisma(anterior);
+    final pendienteConservada = buscarMisma(pendienteAnterior);
+
     _red = red;
     _modo = ModoMatching.grafo;
     _version++;
-    _ventana = <FixTraza>[];
-    _aristaPendiente = null;
     _congelado = false;
     _fixesFueraRuta = 0;
     _fixesReenganche = 0;
-    _enRuta = false;
 
-    AristaTraza? conservada;
-    if (clavePrevia != null) {
-      for (final a in red.aristas) {
-        if (a.clave == clavePrevia) {
-          conservada = a;
-          break;
+    if (conservada != null) {
+      // Misma arista fisica: NO se pierde la ventana Viterbi ni el avance.
+      // Antes cada refresco del grafo (cada 2 s en marcha) dejaba
+      // `_aristaActual = null` si cambiaban los ids y el matcher tenia que
+      // reelegir calle por emision justo al entrar a un cruce.
+      final pendiente =
+          (pendienteConservada != null &&
+                  pendienteConservada.clave != conservada.clave)
+              ? pendienteConservada
+              : null;
+      final nuevaRuta = pendiente != null
+          ? _cadena(conservada, pendiente)
+          : conservada.geometria;
+      final mismaGeom = _mismaRuta(_ruta, nuevaRuta);
+      _aristaActual = conservada;
+      _aristaPendiente = pendiente;
+      _ruta = List<LatLng>.unmodifiable(nuevaRuta);
+      _reconstruirAcumulado();
+      if (!mismaGeom) {
+        final ref = _ultimoAjuste ?? _ultimaEntrada;
+        if (ref != null && _ruta.length >= 2) {
+          final (i, t, _) = _mejorTramo(ref, 0, _ruta.length - 2);
+          _s = avanceDe(i, t);
+          _tramo = i;
+          _fraccion = t;
+          _sSembrado = true;
+        } else {
+          _s = 0;
+          _sSembrado = false;
         }
       }
-    }
-    _aristaActual = conservada;
-    if (conservada != null) {
-      _ruta = List<LatLng>.unmodifiable(conservada.geometria);
-      _reconstruirAcumulado();
-      _s = 0;
-      _sSembrado = false;
+      // Se conserva la ventana: son fixes reales recientes y se pueden
+      // reevaluar contra la red nueva sin volver a empezar.
+      _ventana = ventanaPrevia;
     } else {
+      _aristaActual = null;
+      _aristaPendiente = null;
+      _ventana = <FixTraza>[];
       _ruta = const [];
       _acumulado = const [];
       _s = 0;
+      _tramo = 0;
+      _fraccion = 0;
       _sSembrado = false;
+      _enRuta = false;
     }
     _ultimoDiagnostico = const [];
     _ultimoDiagnosticoMatch = null;
@@ -692,7 +759,7 @@ class MapMatchingService {
       dtS: dtS,
       velocidadMps: velocidadMps,
       sMin: _s - 10.0,
-      sMax: _s + velocidadMps * dtS * 1.5 + 25.0,
+      sMax: _s + velocidadMps * dtS * 1.5 + margenVentanaAvanceM,
     );
     _s = math.max(_s, sNuevo);
 
@@ -814,28 +881,18 @@ class MapMatchingService {
           motivo = decision.ambiguo
               ? 'cruce ambiguo: se mantiene la arista previa'
               : 'esperando posterior/salida del cruce';
-          // Se cruza el nodo dibujando la cadena actual+candidata, para que el
-          // marcador no se congele en el vertice mientras se confirma.
-          if (_debeComponerCadena(crudo)) {
-            final pendiente = elegida;
-            if (_aristaPendiente?.clave != pendiente.clave) {
-              _aristaPendiente = pendiente;
-              final cadena = _cadena(_aristaActual!, pendiente);
-              if (cadena.length >= 2) {
-                _ruta = List<LatLng>.unmodifiable(cadena);
-                _reconstruirAcumulado();
-                // El avance se conserva por proyeccion del punto ya dibujado.
-                _sSembrado = false;
-              }
-            }
-          }
         }
       } else {
         _congelado = false;
-        _aristaPendiente = null;
         motivo = 'se conserva la arista';
       }
     }
+
+    // Cadena de dibujo: aunque la arista logica no haya confirmado todavia,
+    // si el coche se acerca al final de la actual se engancha la mejor arista
+    // conectada para que el marcador recorra el giro por geometria real y no
+    // tenga que extrapolar en recta (`_cruzaNodo`).
+    if (_aristaActual != null) _componerCadenaCruce(crudo, decision);
 
     // Avance visual sobre la geometria de dibujo (arista actual o cadena).
     final sProyectado = _proyectarGlobal(crudo);
@@ -843,7 +900,7 @@ class MapMatchingService {
       _s = sProyectado;
       _sSembrado = true;
     } else {
-      final maximo = _s + velocidadMps * dtS * 1.5 + 25.0;
+      final maximo = _s + velocidadMps * dtS * 1.5 + margenVentanaAvanceM;
       _s = math.max(_s, math.min(sProyectado, maximo));
     }
     final (tramo, fraccion) = tramoEnAvance(_s);
@@ -906,7 +963,7 @@ class MapMatchingService {
       dtS: dtS,
       velocidadMps: velocidadMps,
       sMin: _s - 10.0,
-      sMax: _s + velocidadMps * dtS * 1.5 + 25.0,
+      sMax: _s + velocidadMps * dtS * 1.5 + margenVentanaAvanceM,
     );
     _s = math.max(_s, sNuevo);
     final (tramo, fraccion) = tramoEnAvance(_s);
@@ -1033,7 +1090,77 @@ class MapMatchingService {
     if (actual == null) return false;
     final dFin = distanciaMetros(crudo, actual.fin);
     final (_, d) = _proyectarEnArista(crudo, actual);
-    return dFin <= 35.0 || d > _umbralEntrada(_sigmaLat);
+    return dFin <= distanciaCadenaMetros || d > _umbralEntrada(_sigmaLat);
+  }
+
+  /// Mantiene `_ruta = actual + mejor candidata conectada` cuando el coche se
+  /// acerca al nodo final.
+  ///
+  /// El avance sobre la cadena sigue siendo continuo (el prefijo es la arista
+  /// actual), asi que el marcador entra al giro siguiendo la geometria de la
+  /// calle nueva aunque el matcher aun no haya confirmado la arista logica.
+  void _componerCadenaCruce(LatLng crudo, MatchTraza decision) {
+    final actual = _aristaActual;
+    final red = _red;
+    if (actual == null || red == null) return;
+    if (!_debeComponerCadena(crudo)) return;
+
+    AristaTraza? pendiente;
+    if (decision.arista != null &&
+        decision.arista!.clave != actual.clave &&
+        red.conecta(actual, decision.arista!)) {
+      pendiente = decision.arista;
+    }
+    if (pendiente == null) {
+      for (final c in decision.candidatas) {
+        if (c.arista.clave != actual.clave && red.conecta(actual, c.arista)) {
+          pendiente = c.arista;
+          break;
+        }
+      }
+    }
+    if (pendiente == null) {
+      final salidas = red.salientes[actual.nodoFin] ?? const <int>[];
+      final rumboRef = _rumboGps ?? _rumboMovimiento ?? _rumboImu;
+      double? mejor;
+      for (final id in salidas) {
+        if (id < 0 || id >= red.aristas.length) continue;
+        final cand = red.aristas[id];
+        if (cand.clave == actual.clave) continue;
+        final d = _proyectarEnArista(crudo, cand).$2;
+        final dif = rumboRef == null
+            ? 0.0
+            : diferenciaAngular(cand.rumbo, rumboRef);
+        final puntaje = d + dif * 0.25;
+        if (mejor == null || puntaje < mejor) {
+          mejor = puntaje;
+          pendiente = cand;
+        }
+      }
+    }
+    if (pendiente == null) return;
+
+    final cambioPendiente = _aristaPendiente?.clave != pendiente.clave;
+    if (!cambioPendiente && _aristaPendiente != null) return;
+    _aristaPendiente = pendiente;
+    final cadena = _cadena(actual, pendiente);
+    if (cadena.length < 2) return;
+    _ruta = List<LatLng>.unmodifiable(cadena);
+    _reconstruirAcumulado();
+    if (cambioPendiente && _s > 0) {
+      // Si cambio la rama candidata, se acota la proyeccion del fix al tramo
+      // ya recorrido: nunca salta de golpe al final de la cadena.
+      final sProy = _proyectarGlobal(crudo);
+      final tope = math.min(
+        _acumulado.last,
+        _s + _umbralEntrada(_sigmaLat),
+      );
+      _s = sProy.clamp(math.max(0.0, _s - 5.0), tope);
+      final (t, f) = tramoEnAvance(_s);
+      _tramo = t;
+      _fraccion = f;
+    }
+    _sSembrado = true;
   }
 
   bool _salioDelCruce(LatLng crudo, AristaTraza anterior, AristaTraza nueva) {

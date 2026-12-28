@@ -66,10 +66,10 @@ enum ZonaRuta { ciudad, carretera }
 /// serian cinco segundos de margen: un salto de esas magnitudes en una avenida
 /// sale mas probablemente de un fix malo que de un conductor.
 extension UmbralPorVelocidad on ZonaRuta {
-  static const double _baja = 60;
-  static const double _media = 150;
-  static const double _alta = 250;
-  static const double _autopista = 400;
+  static const double _baja = 40;
+  static const double _media = 80;
+  static const double _alta = 140;
+  static const double _autopista = 250;
 
   /// Velocidades en km/h que cortan cada tramo.
   static const double _corteBaja = 20;

@@ -221,12 +221,21 @@ def grafo_local(lat: float, lon: float, radio_m: float = 120.0,
     adyacencia: dict = {}
 
     def nodo(punto) -> int:
-        clave = (round(float(punto[0]), 5), round(float(punto[1]), 5))
+        # ID determinista por coordenada (5 decimales ~1,1 m). Antes el id era
+        # el indice de llegada y, al cambiar que calle quedaba mas cerca del
+        # punto de consulta, TODOS los nodos se renumeraban: el cliente perdia
+        # la arista actual en cada refresco del grafo justo al entrar a un
+        # cruce. Con el id derivado de la coordenada el mismo cruce conserva
+        # su id entre consultas.
+        lat5 = int(round(float(punto[0]) * 100000))
+        lon5 = int(round(float(punto[1]) * 100000))
+        clave = (lat5, lon5)
         idx = nodos.get(clave)
         if idx is None:
-            idx = len(lista_nodos)
+            idx = lat5 * 20000000 + (lon5 + 10000000)
             nodos[clave] = idx
-            lista_nodos.append({"id": idx, "lat": clave[0], "lon": clave[1]})
+            lista_nodos.append({"id": idx, "lat": lat5 / 100000.0,
+                                "lon": lon5 / 100000.0})
             adyacencia[idx] = []
         return idx
 
@@ -275,7 +284,7 @@ def grafo_local(lat: float, lon: float, radio_m: float = 120.0,
     return {
         "version": 1,
         "radio_m": float(radio_m),
-        "nodos": lista_nodos,
+        "nodos": sorted(lista_nodos, key=lambda n: n["id"]),
         "aristas": aristas,
         "adyacencia": adyacencia,
     }

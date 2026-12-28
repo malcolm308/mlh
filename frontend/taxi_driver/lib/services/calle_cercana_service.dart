@@ -92,11 +92,11 @@ class CalleCercanaService {
 
   static const int _cacheMax = 200;
   static const Duration _ttl = Duration(seconds: 60);
-  static const Duration _intervaloMinimo = Duration(seconds: 2);
+  static const Duration _intervaloMinimo = Duration(seconds: 1);
 
   /// Radio de búsqueda, en metros. Un GPS urbano rara vez se pasa de 60 m; 120 m
   /// dejan margen sin coger la calle de al lado.
-  static const double radioMetros = 120.0;
+  static const double radioMetros = 180.0;
 
   /// Devuelve el anclaje para [p], o `null` si no hay calle cercana o falla la
   /// red. Nunca lanza: es un adorno del marcador, no puede tumbar el GPS.

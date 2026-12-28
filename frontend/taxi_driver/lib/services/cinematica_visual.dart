@@ -89,7 +89,7 @@ class CinematicaVisual {
   static const double velocidadParadaMps = 0.25;
 
   /// Sin fix durante este tiempo, la velocidad decae en vez de extrapolar sin fin.
-  static const double gpsCaducadoS = 1.5;
+  static const double gpsCaducadoS = 1.3;
 
   /// Constante de tiempo de esa caducidad.
   static const double tauCaducidadS = 0.6;
@@ -97,6 +97,17 @@ class CinematicaVisual {
   /// Distancia a partir de la cual el fix es una discontinuidad real (arranque,
   /// cambio de ciudad) y se siembra sin interpolar.
   static const double saltoMaximoM = 120.0;
+
+  /// Tope de la extrapolacion recta en modo cruce (`_cruzaNodo`).
+  ///
+  /// Solo se usa como respaldo cuando se agoto la geometria y no hay arista
+  /// nueva (nodo sin salida en el grafo, final de ruta). Antes el vector
+  /// seguia indefinidamente y se iba de largo en el cruce.
+  static const double extraCruceMaximoM = 25.0;
+
+  /// Tope de lateral al cambiar de geometria (evita dibujar el coche 15-25 m
+  /// fuera de la calle nueva mientras converge; el objetivo sigue en 3 m).
+  static const double lateralCambioMaximoM = 5.0;
 
   LatLng? _posicion;
   double _v = 0;
@@ -253,7 +264,9 @@ class CinematicaVisual {
       // el punto que ya se dibujaba: cambiar de calle/ruta no mueve el marcador
       // en el frame del cambio. El objetivo sí va recortado, así el offset se
       // corrige poco a poco con el filtro lento en vez de saltar.
-      _lateral = proj.$2;
+      // El lateral se guarda acotado a 5 m: sin tope, tras un giro el marcador
+      // se dibujaba 15-25 m fuera de la calle nueva mientras convergia.
+      _lateral = proj.$2.clamp(-lateralCambioMaximoM, lateralCambioMaximoM);
       _lateralObjetivo = proj.$2.clamp(-lateralMaximoM, lateralMaximoM);
     } else {
       _s = 0;
@@ -287,7 +300,7 @@ class CinematicaVisual {
       // ella en vez de saltar al punto viejo.
       final proj = _proyectar(_posicion!);
       _s = proj.$1.clamp(0.0, _acum.last);
-      _lateral = proj.$2;
+      _lateral = proj.$2.clamp(-lateralCambioMaximoM, lateralCambioMaximoM);
       _lateralObjetivo = proj.$2.clamp(-lateralMaximoM, lateralMaximoM);
       _extraM = 0;
       _cruzaNodo = false;
@@ -347,9 +360,9 @@ class CinematicaVisual {
         // Un fix de hace uno o dos segundos está detrás de la predicción. Ese
         // retraso esperado NO se corrige hacia atrás: el marcador ya compensa la
         // latencia avanzando. Solo se frena si el pronóstico se pasa de largo.
-        final ventanaRetraso = math.min(2.5, math.max(1.0, intervalo) * 2.0);
+        final ventanaRetraso = math.min(1.2, math.max(0.7, intervalo));
         final esperado = -_v * ventanaRetraso;
-        final margen = math.max(3.0, _v * 0.4);
+        final margen = math.max(2.0, _v * 0.25);
         if (innov >= 0) {
           _correccionLong = math.min(innov, correccionMaximaM);
           _fixesAtras = 0;
@@ -387,9 +400,9 @@ class CinematicaVisual {
       _innovLong = rLong;
       _innovLat = rLat;
 
-      final ventanaRetraso = math.min(2.5, math.max(1.0, intervalo) * 2.0);
+      final ventanaRetraso = math.min(1.2, math.max(0.7, intervalo));
       final esperado = -_v * ventanaRetraso;
-      final margen = math.max(3.0, _v * 0.4);
+      final margen = math.max(2.0, _v * 0.25);
       if (rLong >= 0) {
         _correccionLong = math.min(rLong, correccionMaximaM);
         _fixesAtras = 0;
@@ -447,13 +460,15 @@ class CinematicaVisual {
         _acum.last > 0.01) {
       final paso = _pasoLongitudinal(pasoDt, _v * pasoDt);
       if (_cruzaNodo) {
-        // Cruzando el nodo: la pose sigue con el vector velocidad+rumbo (IMU
-        // proyectado o GPS) mientras el matcher confirma la nueva arista.
-        if (paso != 0) {
+        // Respaldo: solo se extrapola en recta cuando NO hay cadena/arista
+        // nueva (fin de ruta o nodo sin salida). Acotado a
+        // [extraCruceMaximoM] para no irse de largo en el cruce.
+        if (paso != 0 && _extraM < extraCruceMaximoM) {
+          final pasoCruce = math.min(paso, extraCruceMaximoM - _extraM);
           final rumboCruce = _rumbo ?? _rumboSegmento(_geom.length - 2);
           final (ux, uy) = _direccion(rumboCruce);
-          _posicion = _desplazarM(_posicion!, ux * paso, uy * paso);
-          _extraM += paso;
+          _posicion = _desplazarM(_posicion!, ux * pasoCruce, uy * pasoCruce);
+          _extraM += pasoCruce;
         }
       } else {
         final restante = _acum.last - _s;
@@ -467,7 +482,7 @@ class CinematicaVisual {
           // quedarse clavado. El excedente se recorre con el rumbo actual y se
           // marca `cruce` hasta que llegue la arista nueva.
           _s = _acum.last;
-          final excedente = paso - restante;
+          final excedente = math.min(paso - restante, extraCruceMaximoM);
           _cruzaNodo = true;
           _extraM = excedente;
           if (excedente > 0) {

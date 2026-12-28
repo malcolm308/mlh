@@ -501,20 +501,19 @@ void main() {
     // El margen crece con la velocidad: en ciudad el GPS es ruidoso y recalcular
     // de mas sale caro, y en carretera hace falta un margen mayor porque el
     // error del GPS pesa menos frente a lo lejos que se puede llegar.
-    test('los cuatro tramos dan 60 / 150 / 250 / 400 m', () {
-      // El tramo de baja velocidad baje de 100 a 60 m el 14/10: en un recorrido
-      // real el coche se vio 84 m fuera de la ruta durante minuto y medio sin
-      // que se disparara nada, con el mapa marcando un trayecto por el que no se
-      // iba. Los otros tres no se tocan: a 40 km/h, 60 m son cinco segundos de
-      // margen y un salto asi sale mas de un fix malo que de un conductor.
-      expect(UmbralPorVelocidad.paraVelocidadKmh(0), 60.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(19.9), 60.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(20), 150.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(39.9), 150.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(40), 250.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(59.9), 250.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(60), 400.0);
-      expect(UmbralPorVelocidad.paraVelocidadKmh(120), 400.0);
+    test('los cuatro tramos dan 40 / 80 / 140 / 250 m', () {
+      // Ajuste por anclaje en giros: los umbrales anteriores (60/150/250/400)
+      // dejaban el marcador pegado a la ruta vieja hasta 20 s despues de un
+      // giro real. Ahora 40/80/140/250 con las 3 muestras consecutivas de
+      // siempre: sigue filtrando el ruido pero suelta la ruta mucho antes.
+      expect(UmbralPorVelocidad.paraVelocidadKmh(0), 40.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(19.9), 40.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(20), 80.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(39.9), 80.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(40), 140.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(59.9), 140.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(60), 250.0);
+      expect(UmbralPorVelocidad.paraVelocidadKmh(120), 250.0);
     });
 
     test('el umbral nunca decrece al subir la velocidad', () {

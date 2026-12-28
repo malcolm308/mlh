@@ -100,6 +100,15 @@ class NavigationModeService {
   String? _ultimoMatchRegistrado;
   DateTime? _ultimaPeticionAnclaje;
 
+  /// Ultima posicion donde se PIDIO el anclaje a calle. Se usa para pedir el
+  /// siguiente por avance (>25 m) y no cada 2 s fijos: a 40 km/h el grafo
+  /// local podia quedar 25-30 m atras justo al llegar al cruce.
+  LatLng? _ultimaPosAnclajePedida;
+
+  /// El ultimo fix fue descartado por [FiltroGps] (precision/salto). Mientras
+  /// tanto no se extrapola el marcador con la velocidad vieja.
+  bool _ultimoFixDescartado = false;
+
   /// Posición visible cuando no hay ruta: la real si aún no llegó el anclaje,
   /// o el punto proyectado sobre la calle. La posición publicada al backend no
   /// se toca nunca.
@@ -811,12 +820,16 @@ class NavigationModeService {
     final nodos = grafo['nodos'];
     final nAristas = aristas is List ? aristas.length : 0;
     final nNodos = nodos is List ? nodos.length : 0;
-    var primero = '';
-    if (aristas is List && aristas.isNotEmpty && aristas.first is Map) {
-      final a = aristas.first as Map;
-      primero = '${a['calle_id']}|${a['nodo_inicio']}|${a['nodo_fin']}';
+    var acum = 0;
+    if (aristas is List) {
+      for (final a in aristas) {
+        if (a is Map) {
+          acum = Object.hash(acum, a['calle_id'], a['nodo_inicio'],
+              a['nodo_fin'], a['largo_m']);
+        }
+      }
     }
-    return '${grafo['version']}|$nAristas|$nNodos|$primero';
+    return '${grafo['version']}|$nAristas|$nNodos|$acum';
   }
 
   /// Escribe en la traza el diagnostico del matcher, una vez por encaje.
@@ -886,20 +899,29 @@ class NavigationModeService {
     if (!pedirAnclajeAutomatico) return;
     final ahora = DateTime.now();
     final ultima = _ultimaPeticionAnclaje;
-    // En marcha la calle que hay bajo el coche cambia rápido: 2 s. Parado o
-    // lento el barrido de edificios no justifica pedir más, y 4 s ahorra red.
-    final intervalo = _velocidadKmh >= 10
-        ? const Duration(seconds: 2)
-        : const Duration(seconds: 4);
-    if (ultima != null && ahora.difference(ultima) < intervalo) {
+    final ultimaPos = _ultimaPosAnclajePedida;
+    final avanzo = ultimaPos == null ||
+        LocationService.distanceBetween(ultimaPos, real) >= 25.0;
+    // Minimo 0.9 s entre peticiones. Si el coche no ha avanzado 25 m, se
+    // refresca igual cada 3 s (parado o muy lento). En marcha se pide en
+    // cuanto recorre 25 m: a 40 km/h ~ cada 2 s, pero justo al cruce el grafo
+    // ya esta actualizado.
+    if (ultima != null &&
+        ahora.difference(ultima) < const Duration(milliseconds: 900)) {
+      return;
+    }
+    if (!avanzo &&
+        ultima != null &&
+        ahora.difference(ultima) < const Duration(seconds: 3)) {
       return;
     }
     _ultimaPeticionAnclaje = ahora;
+    _ultimaPosAnclajePedida = real;
     unawaited(CalleCercanaService.de(real).then((anclaje) {
       if (anclaje == null) return;
       final actual = _posicionFiltrada;
       if (actual == null ||
-          LocationService.distanceBetween(real, actual) > 50.0) {
+          LocationService.distanceBetween(real, actual) > 80.0) {
         return;
       }
       informarAnclajeCalle(anclaje);
@@ -957,6 +979,12 @@ class NavigationModeService {
       accuracyMetros: fix.accuracy,
       velocidadKmh: fix.velocidadKmhSiHay,
     );
+    final diagFiltro = _filtroGps.ultimoDiagnostico;
+    // `dt` (mismo instante repetido) no es un GPS malo: no debe frenar el
+    // marcador. Solo cuenta como descartado real precision o salto.
+    _ultimoFixDescartado = diagFiltro != null &&
+        diagFiltro.descartado &&
+        (diagFiltro.motivo == 'precision' || diagFiltro.motivo == 'salto');
     _precisionMetros = _filtroGps.precisionMetros ?? fix.accuracy;
 
     // Sin ruta de viaje (chofer libre, o viaje aceptado al que aún no llegó el
@@ -1450,7 +1478,7 @@ class NavigationModeService {
     final lectura = _heading.leer();
     final seguir = _cinematica.avanzar(
       dt,
-      velocidadObjetivoMps: _velocidadMps,
+      velocidadObjetivoMps: _ultimoFixDescartado ? 0.0 : _velocidadMps,
       rumbo: lectura.rumbo ?? _rumboGps.rumbo ?? _rumbo,
     );
     if (seguir) notificar();
@@ -1481,7 +1509,7 @@ class NavigationModeService {
     final lectura = _heading.leer();
     final diagnostico = _cinematica.aplicarMedicion(
       medida: enRuta ? ajuste.posicion : posicionAnclada,
-      velocidadMps: _velocidadMps,
+      velocidadMps: _ultimoFixDescartado ? 0.0 : _velocidadMps,
       rumbo: lectura.rumbo ?? _rumbo ?? _rumboGps.rumbo,
       avance: avance,
       lateral: lateral,

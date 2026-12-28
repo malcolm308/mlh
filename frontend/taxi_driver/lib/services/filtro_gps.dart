@@ -64,7 +64,12 @@ class FiltroGps {
   final int maxPuntos;
 
   /// Con peor precision que esto el fix no mueve el marcador.
-  static const double precisionInservibleMetros = 20.0;
+  ///
+  /// Antes 20 m. En calles urbanas (Vedado, Centro Habana) muchos fixes
+  /// validos llegan con 22-32 m; al descartarlos se congelaba la posicion
+  /// mientras la velocidad seguia avanzando el marcador y en una esquina se
+  /// iba de largo. 35 m deja pasar el Kalman esos fixes sin aceptar basura.
+  static const double precisionInservibleMetros = 35.0;
 
   /// Precision asumida cuando el fix no declara `accuracy`.
   static const double _precisionPorDefectoMetros = 20.0;
