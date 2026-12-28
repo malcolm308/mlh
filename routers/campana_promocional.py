@@ -32,7 +32,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from db.Cliente.connection import cliente_db
-from routers.promociones import require_admin
+from routers.promociones import leer_promocion, require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -95,15 +95,34 @@ def _dinero(valor: Any) -> Decimal:
 # Reglas de la campana
 # --------------------------------------------------------------------------
 
-def campana_vigente(doc: Optional[dict],
-                    ahora: Optional[datetime] = None) -> bool:
-    """True si el cliente tiene campana y aun no ha vencido."""
+def campana_no_expirada(doc: Optional[dict],
+                        ahora: Optional[datetime] = None) -> bool:
+    """True si la campana del cliente aun no ha vencido.
+
+    NO mira la suspension: sirve para no borrar el saldo guardado mientras la
+    campana esta suspendida (ver `expirar_saldo_si_vencido`).
+    """
     if not doc:
         return False
     expira = a_utc_naive(doc.get("fecha_expiracion_promocional"))
     if expira is None:
         return False
     return (ahora or _ahora_utc()) <= expira
+
+
+def campana_vigente(doc: Optional[dict],
+                    ahora: Optional[datetime] = None) -> bool:
+    """True si el cliente tiene campana, no ha vencido y no esta suspendida.
+
+    La campana masiva se puede SUSPENDER desde el panel: mientras dure la
+    suspension el saldo no se gasta, el bono no se paga y la app no la
+    muestra, pero el saldo guardado se conserva para cuando se reanude.
+    """
+    if not doc:
+        return False
+    if doc.get("campana_suspendida"):
+        return False
+    return campana_no_expirada(doc, ahora)
 
 
 def saldo_promocional_vigente(doc: Optional[dict],
@@ -140,6 +159,50 @@ def bono_promocional(doc: Optional[dict],
         return Decimal("0.00")
 
 
+def factor_tope_saldo_promocional(distancia_km: Optional[float],
+                                  promo: Optional[dict] = None) -> Decimal:
+    """Fraccion maxima del precio que puede cubrir el saldo promocional.
+
+    Regla por distancia de la carrera (mismos tramos que los coeficientes):
+      * corta  (km <= coef_corto_km)  -> promo_tope_corto (0.50 = 50 %)
+      * media  (km <= coef_medio_km)  -> promo_tope_medio (0.80 = 80 %)
+      * larga  (km >  coef_medio_km)  -> promo_tope_largo (1.00 = 100 %)
+
+    Sin distancia (p. ej. llamadas antiguas que no la pasan) devuelve 1.00:
+    no se aplica tope. El resultado se acota a [0, 1].
+    """
+    if distancia_km is None:
+        return Decimal("1.00")
+    try:
+        km = float(distancia_km)
+    except (TypeError, ValueError):
+        return Decimal("1.00")
+    if km < 0:
+        km = 0.0
+    promo = promo or leer_promocion()
+    try:
+        corto_km = float(promo.get("coef_corto_km", 3.0))
+        medio_km = float(promo.get("coef_medio_km", 10.0))
+    except (TypeError, ValueError):
+        corto_km, medio_km = 3.0, 10.0
+    if corto_km <= 0 or medio_km <= corto_km:
+        # Tramos incoherentes: no se limita el saldo.
+        return Decimal("1.00")
+
+    def _pct(valor: Any, defecto: str) -> Decimal:
+        try:
+            v = Decimal(str(valor)) if valor is not None else Decimal(defecto)
+        except (TypeError, ValueError, ArithmeticError):
+            v = Decimal(defecto)
+        return max(Decimal("0"), min(Decimal("1"), v))
+
+    if km <= corto_km:
+        return _pct(promo.get("promo_tope_corto"), "0.50")
+    if km <= medio_km:
+        return _pct(promo.get("promo_tope_medio"), "0.80")
+    return _pct(promo.get("promo_tope_largo"), "1.00")
+
+
 def expirar_saldo_si_vencido(doc: Optional[dict]) -> Decimal:
     """Aplica la expiracion perezosa y deja el saldo guardado en 0.
 
@@ -149,9 +212,14 @@ def expirar_saldo_si_vencido(doc: Optional[dict]) -> Decimal:
     """
     if not doc:
         return Decimal("0.00")
-    saldo = saldo_promocional_vigente(doc)
-    if saldo > 0:
-        return saldo
+    # Si aun no vencio (aunque este SUSPENDIDA), no se limpia lo guardado:
+    # la suspension congela el saldo para reanudarlo despues.
+    if campana_no_expirada(doc):
+        try:
+            guardado = Decimal(str(doc.get("saldo_promocional") or 0))
+        except (TypeError, ValueError, ArithmeticError):
+            guardado = Decimal("0")
+        return _dinero(max(Decimal("0"), guardado))
     # Vencio (o ya estaba en 0). Si habia saldo guardado, limpiarlo.
     try:
         guardado = Decimal(str(doc.get("saldo_promocional") or 0))
@@ -181,6 +249,7 @@ def _campos_campana(campana: dict) -> dict:
         "titulo_promo": (
             (campana.get("titulo_promo") or "").strip()
             or TITULO_PROMO_POR_DEFECTO),
+        "campana_suspendida": False,
     }
 
 
@@ -199,6 +268,8 @@ def campos_campana_vigente(ahora: Optional[datetime] = None
         logger.exception("Campana: no se pudo leer la campana vigente")
         return None
     if not campana:
+        return None
+    if campana.get("suspendida"):
         return None
     expira = a_utc_naive(campana.get("fecha_expiracion"))
     if not expira or ahora > expira:
@@ -311,6 +382,7 @@ async def lanzar_promocion(datos: LanzarPromoIn,
                 "fecha_expiracion_promocional": expira,
                 "monto_bono_chofer_campana": float(bono),
                 "titulo_promo": titulo,
+                "campana_suspendida": False,
             }},
         )
     except Exception as exc:
@@ -330,6 +402,7 @@ async def lanzar_promocion(datos: LanzarPromoIn,
         "fecha_expiracion": expira,
         "lanzada_por": admin.get("email"),
         "clientes_afectados": int(resultado.matched_count or 0),
+        "suspendida": False,
     }
     try:
         _campanas.update_one(
@@ -368,7 +441,8 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
         logger.exception("Campana: no se pudo leer el resumen de la campana")
 
     expira = a_utc_naive((documento or {}).get("fecha_expiracion"))
-    activa = bool(expira and ahora <= expira)
+    suspendida = bool((documento or {}).get("suspendida"))
+    activa = bool(expira and ahora <= expira and not suspendida)
 
     afectados = 0
     con_saldo = 0
@@ -378,10 +452,14 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
             "saldo_promocional": 1,
             "fecha_expiracion_promocional": 1,
             "monto_bono_chofer_campana": 1,
+            "campana_suspendida": 1,
         }):
-            if campana_vigente(doc, ahora):
+            # Se cuentan tambien mientras esta suspendida (el saldo sigue
+            # guardado, solo congelado); `campana_promocional_activa` ya
+            # refleja la suspension.
+            if campana_no_expirada(doc, ahora):
                 afectados += 1
-                saldo = saldo_promocional_vigente(doc, ahora)
+                saldo = expirar_saldo_si_vencido(doc)
                 if saldo > 0:
                     con_saldo += 1
                     saldo_total += saldo
@@ -395,7 +473,9 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
             "fecha_expiracion": expira,
         }
 
-    if activa:
+    if suspendida:
+        mensaje = "Promocion masiva SUSPENDIDA"
+    elif activa:
         mensaje = "Promocion masiva vigente"
     elif expira:
         mensaje = "La promocion masiva ya expiro"
@@ -404,6 +484,7 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
 
     return {
         "campana_promocional_activa": activa,
+        "suspendida": suspendida,
         "mensaje": mensaje,
         "clientes_afectados": afectados,
         "clientes_con_saldo": con_saldo,
@@ -421,4 +502,213 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
             if (documento or {}).get("lanzada_at") else None),
         "fecha_expiracion": (expira.isoformat() + "Z") if expira else None,
         "lanzada_por": (documento or {}).get("lanzada_por"),
+        "editada_at": (
+            a_utc_naive((documento or {}).get("editada_at")).isoformat()
+            if (documento or {}).get("editada_at") else None),
+        "editada_por": (documento or {}).get("editada_por"),
     }
+
+
+# --------------------------------------------------------------------------
+# Edicion de la campana vigente: montos, caducidad y suspension
+# --------------------------------------------------------------------------
+
+class EditarPromoIn(BaseModel):
+    """Cambios parciales sobre la campana masiva vigente.
+
+    Todos los campos son opcionales: lo que no llegue no se toca.
+    """
+    monto_cliente: Optional[float] = Field(
+        default=None, gt=0,
+        description="Saldo promocional por cliente (CUP). Se ajusta a todos "
+                    "los clientes por la diferencia: lo ya gastado se respeta.")
+    monto_bono_chofer: Optional[float] = Field(
+        default=None, ge=0,
+        description="Bono extra por viaje al chofer (CUP).")
+    titulo_promo: Optional[str] = Field(
+        default=None, max_length=200,
+        description="Titulo/mensaje que muestra la app del cliente.")
+    horas_extension: Optional[float] = Field(
+        default=None, gt=0,
+        description="Horas a sumar a la caducidad actual (si ya vencio, "
+                    "cuenta desde ahora).")
+    nueva_expiracion: Optional[str] = Field(
+        default=None,
+        description="Fecha/hora ISO 8601 nueva de caducidad. Tiene prioridad "
+                    "sobre horas_extension.")
+    suspendida: Optional[bool] = Field(
+        default=None,
+        description="true = suspender la campana (el saldo se conserva, no "
+                    "se gasta y el bono no se paga); false = reanudar.")
+
+
+def _ahora_naive() -> datetime:
+    return _ahora_utc()
+
+
+@router.put("/editar")
+async def editar_promocion(datos: EditarPromoIn,
+                           admin: dict = Depends(require_admin)):
+    """Edita la campana masiva vigente sin relanzarla.
+
+    - monto_cliente: ajusta la bolsa de todos los clientes por la DIFERENCIA
+      respecto al monto anterior (lo gastado se respeta; nunca baja de 0).
+    - monto_bono_chofer / titulo_promo: se reemplazan en todos los clientes.
+    - horas_extension / nueva_expiracion: alarga (o fija) la caducidad.
+    - suspendida: congela o reanuda la campana (el saldo guardado se
+      conserva; mientras esta suspendida no se gasta ni paga bono).
+    """
+    try:
+        documento = _campanas.find_one({"_id": CAMPANA_ID})
+    except Exception:
+        logger.exception("Campana: no se pudo leer la campana para editarla")
+        raise HTTPException(status_code=500,
+                            detail="No se pudo leer la promo vigente")
+    if not documento:
+        raise HTTPException(
+            status_code=404,
+            detail="No hay promocion masiva lanzada para editar.")
+
+    ahora = _ahora_naive()
+    set_cliente: dict = {}
+    set_campana: dict = {}
+    unset_cliente: dict = {}
+
+    if datos.monto_cliente is not None:
+        nuevo = _dinero(datos.monto_cliente)
+        viejo = _dinero(documento.get("monto_cliente") or 0)
+        delta = nuevo - viejo
+        if delta != 0:
+            # Ajuste por diferencia: quien no ha gastado queda con `nuevo` y
+            # quien ya gasto conserva su gasto. Nunca por debajo de 0.
+            try:
+                _clientes.update_many(
+                    {},
+                    [{"$set": {"saldo_promocional": {
+                        "$max": [0.0, {"$add": [
+                            {"$ifNull": ["$saldo_promocional", 0]},
+                            float(delta),
+                        ]}],
+                    }}}],
+                )
+            except Exception as exc:
+                logger.exception("Campana: no se pudo ajustar el saldo")
+                raise HTTPException(
+                    status_code=500,
+                    detail="No se pudo ajustar el saldo de los clientes: %s"
+                           % exc)
+        set_campana["monto_cliente"] = float(nuevo)
+
+    if datos.monto_bono_chofer is not None:
+        bono = _dinero(datos.monto_bono_chofer)
+        set_cliente["monto_bono_chofer_campana"] = float(bono)
+        set_campana["monto_bono_chofer"] = float(bono)
+
+    if datos.titulo_promo is not None:
+        titulo = (datos.titulo_promo or "").strip() or TITULO_PROMO_POR_DEFECTO
+        set_cliente["titulo_promo"] = titulo
+        set_campana["titulo_promo"] = titulo
+
+    nueva_expira = None
+    if datos.nueva_expiracion:
+        nueva_expira = a_utc_naive(datos.nueva_expiracion)
+        if nueva_expira is None:
+            raise HTTPException(
+                status_code=422,
+                detail="nueva_expiracion no es una fecha valida (ISO 8601).")
+    elif datos.horas_extension is not None:
+        actual = a_utc_naive(documento.get("fecha_expiracion"))
+        base = actual if (actual and actual > ahora) else ahora
+        nueva_expira = base + timedelta(hours=float(datos.horas_extension))
+    if nueva_expira is not None:
+        if nueva_expira <= ahora:
+            raise HTTPException(
+                status_code=422,
+                detail="La nueva fecha de caducidad debe ser futura.")
+        set_cliente["fecha_expiracion_promocional"] = nueva_expira
+        set_campana["fecha_expiracion"] = nueva_expira
+        lanzada = a_utc_naive(documento.get("lanzada_at")) or ahora
+        set_campana["horas_expiracion"] = round(
+            max(0.0, (nueva_expira - lanzada).total_seconds() / 3600.0), 2)
+
+    if datos.suspendida is not None:
+        if datos.suspendida:
+            set_cliente["campana_suspendida"] = True
+            set_campana["suspendida"] = True
+        else:
+            unset_cliente["campana_suspendida"] = ""
+            set_campana["suspendida"] = False
+
+    if set_cliente or unset_cliente:
+        ops: dict = {}
+        if set_cliente:
+            ops["$set"] = set_cliente
+        if unset_cliente:
+            ops["$unset"] = unset_cliente
+        try:
+            _clientes.update_many({}, ops)
+        except Exception as exc:
+            logger.exception("Campana: no se pudo editar en los clientes")
+            raise HTTPException(
+                status_code=500,
+                detail="No se pudo actualizar la campana en los clientes: %s"
+                       % exc)
+
+    if set_campana:
+        set_campana["editada_at"] = ahora
+        set_campana["editada_por"] = admin.get("email")
+        try:
+            _campanas.update_one({"_id": CAMPANA_ID}, {"$set": set_campana})
+        except Exception:
+            logger.exception("Campana: no se pudo guardar la edicion")
+
+    logger.info("Campana editada por %s: %s",
+                admin.get("email"), sorted(set_campana.keys()))
+    return await estado_promocion(admin)
+
+
+async def _fijar_suspension(admin: dict, suspendida: bool) -> dict:
+    try:
+        documento = _campanas.find_one({"_id": CAMPANA_ID})
+    except Exception:
+        logger.exception("Campana: no se pudo leer la campana")
+        raise HTTPException(status_code=500,
+                            detail="No se pudo leer la promo vigente")
+    if not documento:
+        raise HTTPException(
+            status_code=404,
+            detail="No hay promocion masiva lanzada.")
+    try:
+        if suspendida:
+            _clientes.update_many({}, {"$set": {"campana_suspendida": True}})
+        else:
+            _clientes.update_many({}, {"$unset": {"campana_suspendida": ""}})
+        _campanas.update_one(
+            {"_id": CAMPANA_ID},
+            {"$set": {
+                "suspendida": suspendida,
+                "editada_at": _ahora_naive(),
+                "editada_por": admin.get("email"),
+            }},
+        )
+    except Exception as exc:
+        logger.exception("Campana: no se pudo cambiar la suspension")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo cambiar la suspension: %s" % exc)
+    logger.info("Campana %s por %s",
+                "suspendida" if suspendida else "reanudada",
+                admin.get("email"))
+    return await estado_promocion(admin)
+
+
+@router.post("/suspender")
+async def suspender_promocion(admin: dict = Depends(require_admin)):
+    """Suspende la campana: el saldo se conserva pero no se gasta."""
+    return await _fijar_suspension(admin, True)
+
+
+@router.post("/reanudar")
+async def reanudar_promocion(admin: dict = Depends(require_admin)):
+    """Reanuda una campana suspendida (si aun no vencio)."""
+    return await _fijar_suspension(admin, False)

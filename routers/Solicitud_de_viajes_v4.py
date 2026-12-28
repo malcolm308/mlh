@@ -33,7 +33,8 @@ except Exception:
     Polygon = None
 from routers.promociones import calcular_descuento_cliente, coeficiente_por_distancia, excedente_espera, leer_promocion  # noqa
 from routers.campana_promocional import (  # noqa
-    aplicar_campana_a_cliente, bono_promocional, saldo_promocional_vigente)
+    aplicar_campana_a_cliente, bono_promocional,
+    factor_tope_saldo_promocional, saldo_promocional_vigente)
 from routers.garaje import tipo_vehiculo_activo_de, vehiculo_activo_de
 from services.surge_zonas import multiplicador_zona_origen
 from services.telefono import formato_telefono
@@ -1371,11 +1372,16 @@ def _saldo_real_cliente(cliente_doc: Optional[dict]) -> Decimal:
 
 
 def calcular_pago_mixto(precio_final: float, cliente_doc: Optional[dict],
-                        metodo_pago: str = "Efectivo") -> dict:
+                        metodo_pago: str = "Efectivo",
+                        distancia_km: Optional[float] = None,
+                        promo: Optional[dict] = None) -> dict:
     """Desglose estricto del pago segun el metodo elegido por el cliente.
 
     Regla:
-        1. El saldo promocional se aplica siempre primero, hasta el precio.
+        1. El saldo promocional se aplica siempre primero, con un TOPE segun
+           la distancia de la carrera (ver `factor_tope_saldo_promocional`):
+           corta (<= coef_corto_km) cubre hasta 50 % del precio, media hasta
+           80 % y larga hasta 100 %. Sin `distancia_km` no hay tope (1.00).
         2. El resto (`monto_excedente`) se cobra SOLO con `metodo_pago`:
            - Efectivo / Transferencia: no se toca el saldo real del cliente;
              el importe queda como cobro externo al chofer.
@@ -1394,8 +1400,11 @@ def calcular_pago_mixto(precio_final: float, cliente_doc: Optional[dict],
         CENT, rounding=ROUND_HALF_UP)
     metodo = _normalizar_metodo_pago(metodo_pago)
 
-    # 1. La bolsa promocional manda siempre, sea cual sea el metodo.
-    promo_usado = min(promo_disp, precio).quantize(
+    # 1. La bolsa promocional manda siempre, sea cual sea el metodo, pero
+    #    limitada al porcentaje del precio que permite el tramo de distancia.
+    factor_tope = factor_tope_saldo_promocional(distancia_km, promo)
+    tope_promo = (precio * factor_tope).quantize(CENT, rounding=ROUND_HALF_UP)
+    promo_usado = min(promo_disp, tope_promo).quantize(
         CENT, rounding=ROUND_HALF_UP)
     resto = (precio - promo_usado).quantize(CENT, rounding=ROUND_HALF_UP)
 
@@ -1432,13 +1441,15 @@ def calcular_pago_mixto(precio_final: float, cliente_doc: Optional[dict],
         "bono_chofer_campana": float(bono),
         "monto_billetera_chofer": float(monto_billetera_chofer),
         "campana_promocional": promo_usado > 0,
+        "promo_tope_aplicado": float(factor_tope),
     }
 
 
 def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
                             precio_bruto, descuento_total,
                             payment_method: str, promo: dict,
-                            capturado_cents: int = 0) -> dict:
+                            capturado_cents: int = 0,
+                            distancia_km: Optional[float] = None) -> dict:
     """Reparto exacto del viaje, en `Decimal` y sin mover dinero.
 
     Se ejecuta **antes del COMMIT** para congelar los importes en el evento
@@ -1458,7 +1469,9 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
                    if client_oid else None)
         if cliente:
             aplicar_campana_a_cliente(cliente)
-        mixto = calcular_pago_mixto(total_fare, cliente, payment_method)
+        mixto = calcular_pago_mixto(
+            total_fare, cliente, payment_method,
+            distancia_km=distancia_km, promo=promo)
         promo_usado = Decimal(str(mixto["saldo_promocional_usado"])).quantize(
             CENT, rounding=ROUND_HALF_UP)
         saldo_real_usado = Decimal(str(mixto["saldo_real_usado"])).quantize(
@@ -1552,18 +1565,27 @@ def desglose_campana_cotizacion(
     precio_final: float,
     precio_transferencia: float,
     cliente_doc: Optional[dict],
+    distancia_km: Optional[float] = None,
+    promo: Optional[dict] = None,
 ) -> dict:
     """Desglose por metodo de pago, con la regla estricta de cobro.
 
-    La promo se aplica siempre primero. En Efectivo/Transferencia el resto es
+    La promo se aplica siempre primero, con el tope por distancia (corta
+    50 %, media 80 %, larga 100 %). En Efectivo/Transferencia el resto es
     excedente externo y el saldo real no se toca; solo en Billetera se descuenta
     el Fondo real. Mantiene las claves historicas para la app del cliente y las
     que consume la del chofer (monto_billetera_chofer, monto_excedente,
     metodo_pago_excedente).
     """
-    base = calcular_pago_mixto(precio_final, cliente_doc, "Efectivo")
-    transf = calcular_pago_mixto(precio_transferencia, cliente_doc, "Transferencia")
-    billetera = calcular_pago_mixto(precio_final, cliente_doc, "Billetera")
+    base = calcular_pago_mixto(
+        precio_final, cliente_doc, "Efectivo",
+        distancia_km=distancia_km, promo=promo)
+    transf = calcular_pago_mixto(
+        precio_transferencia, cliente_doc, "Transferencia",
+        distancia_km=distancia_km, promo=promo)
+    billetera = calcular_pago_mixto(
+        precio_final, cliente_doc, "Billetera",
+        distancia_km=distancia_km, promo=promo)
 
     # Compatibilidad cliente: campos "globales" alineados al caso Efectivo/Billetera
     # (precio sin recargo) y variantes de transferencia.
@@ -1629,7 +1651,8 @@ def estimate_trip_price(
     precio_transferencia = round(final * (1 + recargo_rate), 2)
     desglose["precio_transferencia"] = precio_transferencia
     desglose.update(desglose_campana_cotizacion(
-        final, precio_transferencia, cliente_doc))
+        final, precio_transferencia, cliente_doc,
+        distancia_km=distance_km, promo=promo))
     desglose["comision_billetera_porcentaje"] = float(
         promo["comision_billetera"])
     return desglose
@@ -1691,7 +1714,8 @@ def estimate_all_vehicles(
             porcentaje_global = float(descuentos["descuento_porcentaje"])
         precio_transferencia = round(final * (1 + recargo_rate), 2)
         campana = desglose_campana_cotizacion(
-            final, precio_transferencia, cliente_doc)
+            final, precio_transferencia, cliente_doc,
+            distancia_km=distance_km, promo=promo)
         if not campana_global:
             campana_global = dict(campana)
         vehicles.append({
@@ -1855,7 +1879,9 @@ def create_trip(
                 cliente_oid = to_mongo_id(client_id)
                 cliente_doc = (cliente_coleccion.find_one({"_id": cliente_oid})
                                if cliente_oid else None)
-                mixto = calcular_pago_mixto(precio_estimado, cliente_doc, "Billetera")
+                mixto = calcular_pago_mixto(
+                    precio_estimado, cliente_doc, "Billetera",
+                    distancia_km=distance_km, promo=promo)
                 if mixto["monto_excedente"] > 0.009:
                     raise ValueError(
                         "Saldo insuficiente en la billetera: el viaje cuesta "
@@ -2599,6 +2625,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                     payment_method=payment_method,
                     promo=promo,
                     capturado_cents=capturado_cents,
+                    distancia_km=distance_km,
                 )
                 wallet_service.acreditar_chofer_viaje(
                     conn,
@@ -2711,7 +2738,9 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                                    if client_oid else None)
                     if cliente_pago:
                         aplicar_campana_a_cliente(cliente_pago)
-                    mixto = calcular_pago_mixto(total_fare, cliente_pago, payment_method)
+                    mixto = calcular_pago_mixto(
+                        total_fare, cliente_pago, payment_method,
+                        distancia_km=distance_km, promo=promo)
 
                     promo_usado = Decimal(str(mixto["saldo_promocional_usado"])).quantize(
                         CENT, rounding=ROUND_HALF_UP)
@@ -4684,7 +4713,9 @@ async def api_get_requested_trips_nearby(
             entry["client_phone"] = _client_phone(client_doc)
             precio = float(trip.get("precio_estimado") or 0)
             metodo = _normalizar_metodo_pago(trip.get("payment_method"))
-            mixto = calcular_pago_mixto(precio, client_doc, metodo)
+            mixto = calcular_pago_mixto(
+                precio, client_doc, metodo,
+                distancia_km=trip.get("distance_km"))
             entry.update({
                 "campana_promocional": mixto["campana_promocional"],
                 "saldo_promocional_usado": mixto["saldo_promocional_usado"],
@@ -4794,7 +4825,9 @@ async def api_get_trip(trip_id: str):
                        or trip.get("precio_estimado") or 0)
         client_doc = (cliente_coleccion.find_one({"_id": to_mongo_id(trip["client_id"])})
                       if trip.get("client_id") else None)
-        mixto = calcular_pago_mixto(precio, client_doc, metodo)
+        mixto = calcular_pago_mixto(
+            precio, client_doc, metodo,
+            distancia_km=trip.get("distance_km"))
         trip.update({
             "campana_promocional": mixto["campana_promocional"],
             "saldo_promocional_usado": mixto["saldo_promocional_usado"],

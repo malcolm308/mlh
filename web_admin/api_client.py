@@ -619,6 +619,16 @@ class ApiClient:
             "titulo_promo": titulo_promo,
         })
 
+    def editar_promo(self, payload: dict) -> dict:
+        """Edita la campana vigente: montos, caducidad y suspension."""
+        return self._json("PUT", "/admin/promos/editar", json=payload)
+
+    def suspender_promo(self) -> dict:
+        return self._json("POST", "/admin/promos/suspender", json={})
+
+    def reanudar_promo(self) -> dict:
+        return self._json("POST", "/admin/promos/reanudar", json={})
+
     # ---------------- billetera ----------------
 
     def billetera_choferes(self, q: Optional[str] = None,

@@ -231,6 +231,32 @@ def _formulario(api, config: dict) -> None:
             format="%.2f", key="cfg_coef_largo",
         )
 
+        st.markdown("#### Saldo promocional: cobertura máxima por distancia")
+        st.caption(
+            "En las promociones masivas, el saldo promocional cubre como máximo "
+            "este porcentaje del precio del viaje según el tramo de distancia "
+            "(los mismos límites de km de arriba)."
+        )
+        p1, p2, p3 = st.columns(3)
+        tope_corto_pct = p1.number_input(
+            "Cobertura carreras cortas (%)",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=round(_flotante(config.get("promo_tope_corto"), 0.5) * 100, 2),
+            format="%.0f", key="cfg_promo_tope_corto",
+        )
+        tope_medio_pct = p2.number_input(
+            "Cobertura carreras medias (%)",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=round(_flotante(config.get("promo_tope_medio"), 0.8) * 100, 2),
+            format="%.0f", key="cfg_promo_tope_medio",
+        )
+        tope_largo_pct = p3.number_input(
+            "Cobertura carreras largas (%)",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=round(_flotante(config.get("promo_tope_largo"), 1.0) * 100, 2),
+            format="%.0f", key="cfg_promo_tope_largo",
+        )
+
         guardar = st.form_submit_button("💾 Guardar configuración",
                                         type="primary")
 
@@ -299,6 +325,9 @@ def _formulario(api, config: dict) -> None:
         "coef_medio_km": float(medio_km),
         "coef_medio_valor": float(coef_medio),
         "coef_largo_valor": float(coef_largo),
+        "promo_tope_corto": round(float(tope_corto_pct) / 100.0, 4),
+        "promo_tope_medio": round(float(tope_medio_pct) / 100.0, 4),
+        "promo_tope_largo": round(float(tope_largo_pct) / 100.0, 4),
         "tiempo_espera_cortesia_minutos": float(espera),
     }
 

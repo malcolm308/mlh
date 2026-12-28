@@ -105,6 +105,12 @@ DDL = """
         coef_medio_km NUMERIC(6,2) NOT NULL DEFAULT 10.0,
         coef_medio_valor NUMERIC(6,4) NOT NULL DEFAULT 0.6000,
         coef_largo_valor NUMERIC(6,4) NOT NULL DEFAULT 1.0000,
+        -- Tope del saldo promocional de campana segun el tramo de distancia:
+        -- corto (<= coef_corto_km) 50 %, medio (<= coef_medio_km) 80 %, largo 100 %.
+        -- Es la fraccion del precio del viaje que la bolsa promocional puede cubrir.
+        promo_tope_corto NUMERIC(5,4) NOT NULL DEFAULT 0.5000,
+        promo_tope_medio NUMERIC(5,4) NOT NULL DEFAULT 0.8000,
+        promo_tope_largo NUMERIC(5,4) NOT NULL DEFAULT 1.0000,
         -- Minutos de cortesia que espera el pasajero sin que se cobren. Solo
         -- cuenta lo que pase de aqui, y se suma a la duracion facturable.
         tiempo_espera_cortesia_minutos NUMERIC(6,2) NOT NULL DEFAULT 4.0,
@@ -195,6 +201,9 @@ ALTER_PROMOCIONES = """
             ADD COLUMN IF NOT EXISTS coef_medio_km NUMERIC(6,2) NOT NULL DEFAULT 10.0,
             ADD COLUMN IF NOT EXISTS coef_medio_valor NUMERIC(6,4) NOT NULL DEFAULT 0.6000,
             ADD COLUMN IF NOT EXISTS coef_largo_valor NUMERIC(6,4) NOT NULL DEFAULT 1.0000,
+            ADD COLUMN IF NOT EXISTS promo_tope_corto NUMERIC(5,4) NOT NULL DEFAULT 0.5000,
+            ADD COLUMN IF NOT EXISTS promo_tope_medio NUMERIC(5,4) NOT NULL DEFAULT 0.8000,
+            ADD COLUMN IF NOT EXISTS promo_tope_largo NUMERIC(5,4) NOT NULL DEFAULT 1.0000,
             ADD COLUMN IF NOT EXISTS tiempo_espera_cortesia_minutos NUMERIC(6,2) NOT NULL DEFAULT 4.0,
             ADD COLUMN IF NOT EXISTS precio_por_minuto NUMERIC(12,2) DEFAULT 5.00,
             ADD COLUMN IF NOT EXISTS precio_km_zona_basico NUMERIC(12,2) DEFAULT 1000.00,
@@ -275,6 +284,9 @@ def leer_promocion() -> Dict[str, Any]:
         "coef_medio_km": Decimal("10.0"),
         "coef_medio_valor": Decimal("0.6"),
         "coef_largo_valor": Decimal("1.0"),
+        "promo_tope_corto": Decimal("0.50"),
+        "promo_tope_medio": Decimal("0.80"),
+        "promo_tope_largo": Decimal("1.00"),
         "tiempo_espera_cortesia_minutos": Decimal("4.0"),
         "precio_por_minuto": Decimal("5.0"),
         "precio_km_zona_basico": Decimal("1000.0"),
@@ -327,6 +339,12 @@ def leer_promocion() -> Dict[str, Any]:
             "coef_medio_km": _a_decimal(fila.get("coef_medio_km"), Decimal("10.0")),
             "coef_medio_valor": _a_decimal(fila.get("coef_medio_valor"), Decimal("0.6")),
             "coef_largo_valor": _a_decimal(fila.get("coef_largo_valor"), Decimal("1.0")),
+            "promo_tope_corto": _a_decimal(
+                fila.get("promo_tope_corto"), Decimal("0.50")),
+            "promo_tope_medio": _a_decimal(
+                fila.get("promo_tope_medio"), Decimal("0.80")),
+            "promo_tope_largo": _a_decimal(
+                fila.get("promo_tope_largo"), Decimal("1.00")),
             "tiempo_espera_cortesia_minutos": _a_decimal(
                 fila.get("tiempo_espera_cortesia_minutos"), Decimal("4.0")),
             "precio_por_minuto": _a_decimal(fila.get("precio_por_minuto"), Decimal("5.0")),
@@ -511,6 +529,12 @@ class PromoIn(BaseModel):
     coef_medio_valor: Optional[float] = Field(0.6)
     coef_largo_valor: Optional[float] = Field(
         1.0, description="Por encima del tramo medio. Con 1.0 el precio es el de siempre.")
+    promo_tope_corto: Optional[float] = Field(
+        0.50, description="Fraccion del precio que cubre el saldo promocional en carreras cortas (0.50 = 50 %).")
+    promo_tope_medio: Optional[float] = Field(
+        0.80, description="Fraccion del precio que cubre el saldo promocional en carreras medias (0.80 = 80 %).")
+    promo_tope_largo: Optional[float] = Field(
+        1.00, description="Fraccion del precio que cubre el saldo promocional en carreras largas (1.00 = 100 %).")
     tiempo_espera_cortesia_minutos: Optional[float] = Field(
         4.0, description="Minutos gratis de espera. Lo que pase de ahi se paga al chofer.")
 
@@ -591,6 +615,9 @@ def _validar(datos: PromoIn) -> Dict[str, Any]:
         coef_corto_km=datos.coef_corto_km, coef_corto_valor=datos.coef_corto_valor,
         coef_medio_km=datos.coef_medio_km, coef_medio_valor=datos.coef_medio_valor,
         coef_largo_valor=datos.coef_largo_valor,
+        promo_tope_corto=datos.promo_tope_corto,
+        promo_tope_medio=datos.promo_tope_medio,
+        promo_tope_largo=datos.promo_tope_largo,
         tiempo_espera_cortesia_minutos=datos.tiempo_espera_cortesia_minutos))
 
     return {
@@ -777,7 +804,8 @@ async def guardar_promocion(datos: PromoIn, admin: dict = Depends(require_admin)
                 "bono_chofer_viajes_requeridos, descuento_cliente_activo, "
                 "descuento_cliente_porcentaje, referidos_activos, fecha_expiracion, "
                 "coef_corto_km, coef_corto_valor, coef_medio_km, coef_medio_valor, "
-                "coef_largo_valor, tiempo_espera_cortesia_minutos")
+                "coef_largo_valor, promo_tope_corto, promo_tope_medio, "
+                "promo_tope_largo, tiempo_espera_cortesia_minutos")
     asignaciones = ", ".join("%s = %%s" % c for c in columnas.split(", "))
     valores = tuple(limpio[c.strip()] for c in columnas.split(", "))
     # El id va al final en los dos UPDATE: es el que se repite.
@@ -825,6 +853,9 @@ class TarifasEsperaIn(BaseModel):
     coef_medio_valor: Optional[float] = Field(0.6)
     coef_largo_valor: Optional[float] = Field(
         1.0, description="Por encima del tramo medio. Con 1.0 es el precio de siempre.")
+    promo_tope_corto: Optional[float] = None
+    promo_tope_medio: Optional[float] = None
+    promo_tope_largo: Optional[float] = None
     tiempo_espera_cortesia_minutos: Optional[float] = Field(
         4.0, description="Minutos gratis de espera. Lo que pase de ahi se paga al chofer.")
     precio_por_minuto: Optional[float] = Field(5.0)
@@ -881,6 +912,23 @@ def _validar_tarifas(datos: "TarifasEsperaIn") -> Dict[str, Any]:
         "tiempo_espera_cortesia_minutos": espera,
         **coeficientes,
     }
+
+    # Tope del saldo promocional por tramo: solo se escribe si la llamada lo
+    # trae (igual que la zona especial), para no pisar la configuracion al
+    # guardar solo coeficientes desde el panel viejo.
+    for campo, nombre in (
+            ("promo_tope_corto", "la cobertura del saldo promocional en cortas"),
+            ("promo_tope_medio", "la cobertura del saldo promocional en medias"),
+            ("promo_tope_largo", "la cobertura del saldo promocional en largas")):
+        valor = getattr(datos, campo, None)
+        if valor is None:
+            continue
+        numero = _a_numero(valor, nombre)
+        if numero < 0 or numero > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="%s debe estar entre 0 y 1 (0.50 = 50 %%)." % nombre)
+        tarifas[campo] = numero
 
     # --- Zona especial del aeropuerto -------------------------------
     # Se valida y se GUARDA solo si la llamada la trae. Antes este formulario
@@ -951,6 +999,9 @@ async def obtener_tarifas_espera():
         "coef_medio_km": _a_dinero(promo["coef_medio_km"]),
         "coef_medio_valor": _a_dinero(promo["coef_medio_valor"]),
         "coef_largo_valor": _a_dinero(promo["coef_largo_valor"]),
+        "promo_tope_corto": _a_dinero(promo.get("promo_tope_corto", 0.5)),
+        "promo_tope_medio": _a_dinero(promo.get("promo_tope_medio", 0.8)),
+        "promo_tope_largo": _a_dinero(promo.get("promo_tope_largo", 1.0)),
         "tiempo_espera_cortesia_minutos": _a_dinero(promo["tiempo_espera_cortesia_minutos"]),
         "precio_por_minuto": _a_dinero(promo["precio_por_minuto"]),
         "precio_km_zona_basico": _a_dinero(promo["precio_km_zona_basico"]),
@@ -981,6 +1032,10 @@ async def guardar_tarifas_espera(datos: TarifasEsperaIn,
                 "coef_medio_valor", "coef_largo_valor",
                 "tiempo_espera_cortesia_minutos"]
     valores = [limpio[c] for c in columnas]
+    for campo in ("promo_tope_corto", "promo_tope_medio", "promo_tope_largo"):
+        if campo in limpio:
+            columnas.append(campo)
+            valores.append(limpio[campo])
     for campo in ("precio_km_zona_basico", "precio_km_zona_confort",
                   "precio_km_zona_triciclo", "precio_km_zona_moto",
                   "zona_especial_activa"):
@@ -1061,6 +1116,9 @@ def _a_json(promo: Dict[str, Any]) -> Dict[str, Any]:
         "coef_medio_km": float(promo["coef_medio_km"]),
         "coef_medio_valor": float(promo["coef_medio_valor"]),
         "coef_largo_valor": float(promo["coef_largo_valor"]),
+        "promo_tope_corto": float(promo.get("promo_tope_corto", 0.5)),
+        "promo_tope_medio": float(promo.get("promo_tope_medio", 0.8)),
+        "promo_tope_largo": float(promo.get("promo_tope_largo", 1.0)),
         "tiempo_espera_cortesia_minutos": float(promo["tiempo_espera_cortesia_minutos"]),
         "precio_km_zona_basico": float(promo["precio_km_zona_basico"]),
         "precio_km_zona_confort": float(promo["precio_km_zona_confort"]),
