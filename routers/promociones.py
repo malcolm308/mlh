@@ -1081,6 +1081,72 @@ async def guardar_tarifas_espera(datos: TarifasEsperaIn,
     return respuesta
 
 
+def guardar_topes_saldo_promocional(
+        promo_tope_corto: Any = None,
+        promo_tope_medio: Any = None,
+        promo_tope_largo: Any = None,
+        actualizado_por: Optional[str] = None) -> Dict[str, Any]:
+    """Actualiza SOLO la cobertura del saldo promocional por tramo de distancia.
+
+    Se usa desde la pestana de la campana masiva del panel, que edita los tres
+    porcentajes sin tocar comisiones, tarifas ni la vigencia de la promocion
+    comercial. Los campos que lleguen en None no se modifican. La fraccion se
+    guarda como 0..1 (0.50 = 50 %). Devuelve la configuracion ya leida, que es
+    la misma que usa `factor_tope_saldo_promocional` al cerrar cada viaje.
+    """
+    campos = (
+        ("promo_tope_corto", promo_tope_corto,
+         "la cobertura del saldo promocional en cortas"),
+        ("promo_tope_medio", promo_tope_medio,
+         "la cobertura del saldo promocional en medias"),
+        ("promo_tope_largo", promo_tope_largo,
+         "la cobertura del saldo promocional en largas"),
+    )
+    columnas = []
+    valores = []
+    for campo, valor, etiqueta in campos:
+        if valor is None:
+            continue
+        numero = _a_numero(valor, etiqueta)
+        if numero < 0 or numero > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="%s debe estar entre 0 y 1 (0.50 = 50 %%)." % etiqueta)
+        columnas.append(campo)
+        valores.append(round(numero, 4))
+    if not columnas:
+        return leer_promocion()
+
+    asignaciones = ", ".join("%s = %%s" % c for c in columnas)
+    with _conexion() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO promociones (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+        try:
+            cur.execute(
+                "UPDATE promociones SET %s, actualizado_at = NOW(), "
+                "actualizado_por = %%s WHERE id = 1" % asignaciones,
+                tuple(valores) + (actualizado_por,))
+            conn.commit()
+        except HTTPException:
+            raise
+        except Exception as e:
+            conn.rollback()
+            logger.exception(
+                "promociones: fallo el UPDATE de cobertura del saldo")
+            raise HTTPException(
+                status_code=500,
+                detail="No se pudo guardar la cobertura del saldo "
+                       "promocional: %r" % e)
+        finally:
+            cur.close()
+
+    logger.info(
+        "promociones: cobertura del saldo actualizada por %s -> %s",
+        actualizado_por, dict(zip(columnas, valores)))
+    return leer_promocion()
+
+
 def _a_json(promo: Dict[str, Any]) -> Dict[str, Any]:
     """Decimal no es serializable por JSON. Se pasan a float para que la respuesta
     sea la misma que espera la app y que el panel pueda pintar con `money()`."""

@@ -16,21 +16,46 @@ from api_client import ApiError, explicar_error
 TITULO_PROMO_POR_DEFECTO = "¡Hoy es sábado y el cuerpo lo sabe!"
 
 
+def _porcentaje(valor, defecto: float = 0.0) -> float:
+    """Fraccion 0..1 de la API -> porcentaje 0..100 para mostrar en el panel."""
+    if valor is None:
+        return defecto
+    try:
+        return round(float(valor) * 100.0, 2)
+    except (TypeError, ValueError):
+        return defecto
+
+
+def _numero(valor, defecto: float = 0.0) -> float:
+    try:
+        return float(valor)
+    except (TypeError, ValueError):
+        return defecto
+
+
 def render(api, admin_email: str = "") -> None:
     st.header("Gestion de Promociones")
-    st.caption(
-        "Campana 'Sabado de RapiTaxi': saldo promocional por cliente, con "
-        "expiracion y bono al chofer. El Fondo del cliente no se toca. "
-        "El saldo cubre como maximo el 50 % del precio en carreras cortas, "
-        "el 80 % en medias y el 100 % en largas (se configura en "
-        "Promociones y tarifas)."
-    )
 
     try:
         estado = api.promos_estado()
     except ApiError as exc:
         st.error(explicar_error(exc))
         estado = {}
+
+    tope_corto = _porcentaje(estado.get("promo_tope_corto"), 50.0)
+    tope_medio = _porcentaje(estado.get("promo_tope_medio"), 80.0)
+    tope_largo = _porcentaje(estado.get("promo_tope_largo"), 100.0)
+    km_corto = _numero(estado.get("coef_corto_km"), 3.0)
+    km_medio = _numero(estado.get("coef_medio_km"), 10.0)
+
+    st.caption(
+        "Campana 'Sabado de RapiTaxi': saldo promocional por cliente, con "
+        "expiracion y bono al chofer. El Fondo del cliente no se toca. "
+        "El saldo cubre como maximo el %.0f %% del precio en carreras cortas "
+        "(hasta %.1f km), el %.0f %% en medias (hasta %.1f km) y el %.0f %% "
+        "en largas. Esos porcentajes se editan abajo."
+        % (tope_corto, km_corto, tope_medio, km_medio, tope_largo)
+    )
 
     activa = bool(estado.get("campana_promocional_activa"))
     suspendida = bool(estado.get("suspendida"))
@@ -81,6 +106,52 @@ def render(api, admin_email: str = "") -> None:
                 "reciben automaticamente el saldo y el bono del chofer, sin "
                 "tener que lanzarla de nuevo."
             )
+
+    # ------------------------------------------------------------------
+    # Cobertura del saldo promocional segun la distancia del viaje
+    # ------------------------------------------------------------------
+    st.divider()
+    st.subheader("Cobertura del saldo promocional segun el viaje")
+    st.caption(
+        "Porcentaje maximo del precio del viaje que puede cubrir el saldo de "
+        "la promocion masiva segun la distancia. Los limites de km (%.1f km "
+        "para cortas, %.1f km para medias) se cambian en Promociones y "
+        "tarifas. Solo afecta al saldo promocional: la tarifa base, los km, "
+        "el tiempo y los descuentos no cambian."
+        % (km_corto, km_medio)
+    )
+    with st.form("form_topes_promo"):
+        tp1, tp2, tp3 = st.columns(3)
+        t_corto = tp1.number_input(
+            f"Carreras cortas (hasta {km_corto:.1f} km) %",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=float(tope_corto), format="%.1f",
+            key="tope_promo_corto")
+        t_medio = tp2.number_input(
+            f"Carreras medias (hasta {km_medio:.1f} km) %",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=float(tope_medio), format="%.1f",
+            key="tope_promo_medio")
+        t_largo = tp3.number_input(
+            f"Carreras largas (mas de {km_medio:.1f} km) %",
+            min_value=0.0, max_value=100.0, step=5.0,
+            value=float(tope_largo), format="%.1f",
+            key="tope_promo_largo")
+        guardar_topes = st.form_submit_button("Guardar porcentajes")
+
+    if guardar_topes:
+        try:
+            api.guardar_topes_promo({
+                "promo_tope_corto": round(float(t_corto) / 100.0, 4),
+                "promo_tope_medio": round(float(t_medio) / 100.0, 4),
+                "promo_tope_largo": round(float(t_largo) / 100.0, 4),
+            })
+        except ApiError as exc:
+            st.error(explicar_error(exc))
+        else:
+            ui.flash("success", "Cobertura del saldo actualizada.")
+            ui.invalidar("configuracion")
+            st.rerun()
 
     # ------------------------------------------------------------------
     # Editar la campana vigente (montos, titulo, caducidad y suspension)

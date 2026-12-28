@@ -623,6 +623,10 @@ class ApiClient:
         """Edita la campana vigente: montos, caducidad y suspension."""
         return self._json("PUT", "/admin/promos/editar", json=payload)
 
+    def guardar_topes_promo(self, payload: dict) -> dict:
+        """Edita la cobertura (%) del saldo promocional por tramo de viaje."""
+        return self._json("PUT", "/admin/promos/topes", json=payload)
+
     def suspender_promo(self) -> dict:
         return self._json("POST", "/admin/promos/suspender", json={})
 

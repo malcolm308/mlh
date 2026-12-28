@@ -16,6 +16,8 @@ un cron.
 Endpoints:
     POST /admin/promos/lanzar     lanza la campana a TODOS los clientes
     GET  /admin/promos/estado     estado vigente para el panel
+    PUT  /admin/promos/topes      edita la cobertura (%) del saldo por tramo
+    PUT  /admin/promos/editar     montos, caducidad y suspension de la campana
 
 Las funciones de calculo (`saldo_promocional_vigente`, `bono_promocional`) las
 usa `routers/Solicitud_de_viajes_v4.py` al crear y cerrar viajes.
@@ -32,7 +34,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from db.Cliente.connection import cliente_db
-from routers.promociones import leer_promocion, require_admin
+from routers.promociones import (guardar_topes_saldo_promocional,
+                                 leer_promocion, require_admin)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +92,16 @@ def _dinero(valor: Any) -> Decimal:
         return Decimal(str(valor)).quantize(CENT, rounding=ROUND_HALF_UP)
     except (TypeError, ValueError, ArithmeticError):
         return Decimal("0.00")
+
+
+def _numero_config(valor: Any, defecto: float) -> float:
+    """Numero de la configuracion con respaldo, sin confundir 0 con ausente."""
+    if valor is None:
+        return defecto
+    try:
+        return float(valor)
+    except (TypeError, ValueError):
+        return defecto
 
 
 # --------------------------------------------------------------------------
@@ -440,6 +453,15 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
     except Exception:
         logger.exception("Campana: no se pudo leer el resumen de la campana")
 
+    # Cobertura maxima del saldo promocional por tramo de distancia. Vive en
+    # la fila de configuracion (PostgreSQL) porque el cierre de viaje la lee
+    # de ahi; aqui solo se expone para editarla desde esta pestana.
+    try:
+        promo_cfg = leer_promocion()
+    except Exception:
+        logger.exception("Campana: no se pudo leer la cobertura del saldo")
+        promo_cfg = {}
+
     expira = a_utc_naive((documento or {}).get("fecha_expiracion"))
     suspendida = bool((documento or {}).get("suspendida"))
     activa = bool(expira and ahora <= expira and not suspendida)
@@ -506,7 +528,70 @@ async def estado_promocion(admin: dict = Depends(require_admin)):
             a_utc_naive((documento or {}).get("editada_at")).isoformat()
             if (documento or {}).get("editada_at") else None),
         "editada_por": (documento or {}).get("editada_por"),
+        # Porcentajes del precio que el saldo promocional puede cubrir como
+        # maximo en cada tramo (0..1) y los km que separan los tramos.
+        "promo_tope_corto": _numero_config(
+            promo_cfg.get("promo_tope_corto"), 0.50),
+        "promo_tope_medio": _numero_config(
+            promo_cfg.get("promo_tope_medio"), 0.80),
+        "promo_tope_largo": _numero_config(
+            promo_cfg.get("promo_tope_largo"), 1.00),
+        "coef_corto_km": _numero_config(promo_cfg.get("coef_corto_km"), 3.0),
+        "coef_medio_km": _numero_config(promo_cfg.get("coef_medio_km"), 10.0),
     }
+
+
+# --------------------------------------------------------------------------
+# Cobertura del saldo promocional segun la distancia del viaje
+# --------------------------------------------------------------------------
+
+class TopesSaldoPromoIn(BaseModel):
+    """Porcentaje maximo del precio que cubre el saldo de la campana masiva.
+
+    Fraccion 0..1 (0.50 = 50 %). Los campos que no lleguen (None) no se
+    modifican.
+    """
+    promo_tope_corto: Optional[float] = Field(
+        default=None, ge=0, le=1,
+        description="Carreras cortas (<= coef_corto_km): fraccion maxima "
+                    "del precio que puede cubrir el saldo promocional.")
+    promo_tope_medio: Optional[float] = Field(
+        default=None, ge=0, le=1,
+        description="Carreras medias (<= coef_medio_km): fraccion maxima "
+                    "del precio que puede cubrir el saldo promocional.")
+    promo_tope_largo: Optional[float] = Field(
+        default=None, ge=0, le=1,
+        description="Carreras largas (> coef_medio_km): fraccion maxima "
+                    "del precio que puede cubrir el saldo promocional.")
+
+
+@router.put("/topes")
+async def guardar_topes_promocion(datos: TopesSaldoPromoIn,
+                                  admin: dict = Depends(require_admin)):
+    """Edita los porcentajes de cobertura del saldo promocional en la campana.
+
+    Se guardan en la fila de configuracion de promociones (la misma que leen
+    las tarifas) para que el cierre de cada viaje los aplique sin reiniciar.
+    No toca comisiones, tarifas ni la campana vigente.
+    """
+    try:
+        guardar_topes_saldo_promocional(
+            promo_tope_corto=datos.promo_tope_corto,
+            promo_tope_medio=datos.promo_tope_medio,
+            promo_tope_largo=datos.promo_tope_largo,
+            actualizado_por=admin.get("email"))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Campana: no se pudieron guardar los topes del saldo")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo guardar la cobertura del saldo promocional.")
+    logger.info(
+        "Campana: cobertura del saldo editada por %s -> corto=%s medio=%s "
+        "largo=%s", admin.get("email"), datos.promo_tope_corto,
+        datos.promo_tope_medio, datos.promo_tope_largo)
+    return await estado_promocion(admin)
 
 
 # --------------------------------------------------------------------------
