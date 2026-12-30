@@ -1503,6 +1503,11 @@ class _TripScreenState extends State<TripScreen> {
                 'Descuento 1er Viaje',
                 '-${(t.descuentoPrimerViaje ?? 0).toStringAsFixed(2)} $moneda',
               ),
+            if ((t.descuentoBonoCliente ?? 0) > 0)
+              _row(
+                'Descuento bonificación',
+                '-${(t.descuentoBonoCliente ?? 0).toStringAsFixed(2)} $moneda',
+              ),
             if ((t.recargoReintento ?? 0) > 0)
               _row(
                 'Recargo reintento',

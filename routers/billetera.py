@@ -371,6 +371,62 @@ def acreditar_bono_referido(driver_identifier: str, monto: float, nota: str) -> 
         return False
 
 
+def acreditar_bono_cliente(
+    client_identifier: str,
+    monto: float,
+    nota: str,
+    referencia: Optional[str] = None,
+) -> bool:
+    """Acredita un bono al Fondo real de un pasajero sin pasar por el panel.
+
+    Se usa para la bonificacion al cliente cada N viajes (tipo billetera).
+    Devuelve True solo si el saldo y el movimiento quedaron guardados. Si el
+    libro falla se revierte el Fondo para no dejar dinero sin respaldo.
+    """
+    doc = _cliente_doc(client_identifier)
+    if not doc:
+        logger.warning("Bono de cliente: cliente %s no encontrado",
+                       client_identifier)
+        return False
+
+    monto = round(float(monto), 2)
+    if monto <= 0:
+        return False
+
+    client_id = str(doc["_id"])
+    anterior = _saldo(doc)
+    nuevo = round(anterior + monto, 2)
+    sistema = {"id": "sistema", "email": "sistema@rapitaxi"}
+
+    try:
+        cliente_coleccion.update_one(
+            {"_id": doc["_id"]}, {"$inc": {"Fondo": monto}})
+        with get_connection() as conn:
+            movement_id = _registrar_movimiento(
+                conn, client_id, sistema, "recarga", monto, anterior, nuevo,
+                "promocion", referencia or "BONO-CLIENTE", nota,
+                user_type="client",
+            )
+            _espejo_wallet(
+                conn, movement_id=movement_id, user_id=client_id,
+                user_type="client", tipo="recarga", monto=monto,
+                metodo="promocion", nota=nota)
+            conn.commit()
+        logger.info("Bono de cliente de %.2f CUP acreditado a %s",
+                    monto, client_id)
+        return True
+    except Exception:
+        try:
+            cliente_coleccion.update_one(
+                {"_id": doc["_id"]}, {"$inc": {"Fondo": -monto}})
+        except Exception:
+            logger.exception("No se pudo revertir el bono de cliente de %s",
+                             client_id)
+        logger.exception("No se pudo acreditar el bono de cliente a %s",
+                         client_id)
+        return False
+
+
 def _metodo_recarga(valor: Optional[str]) -> str:
     """Normaliza y valida el metodo de recarga."""
     metodo = (valor or "efectivo").strip().lower()

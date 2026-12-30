@@ -667,6 +667,9 @@ class CompletedTrip {
   /// Descuento automatico del 10 % del primer viaje del cliente. Va aparte
   /// para que el recibo del chofer muestre por que cobro menos.
   final double descuentoPrimerViaje;
+
+  /// Descuento de la bonificacion al cliente por viajes completados.
+  final double descuentoBonoCliente;
   final double recargoReintento;
   final double recargoTransferencia;
   final double montoCobrado;
@@ -704,6 +707,7 @@ class CompletedTrip {
     this.descuentoCliente = 0,
     this.descuentoReferido = 0,
     this.descuentoPrimerViaje = 0,
+    this.descuentoBonoCliente = 0,
     this.recargoReintento = 0,
     this.recargoTransferencia = 0,
     this.montoCobrado = 0,
@@ -745,6 +749,8 @@ class CompletedTrip {
         descuentoCliente: (j['descuento_cliente'] ?? 0).toDouble(),
         descuentoReferido: (j['descuento_referido'] ?? 0).toDouble(),
         descuentoPrimerViaje: (j['descuento_primer_viaje'] ?? 0).toDouble(),
+        descuentoBonoCliente:
+            (j['descuento_bono_cliente'] ?? 0).toDouble(),
         recargoReintento: (j['recargo_reintento'] ?? 0).toDouble(),
         recargoTransferencia: (j['recargo_transferencia'] ?? 0).toDouble(),
         montoCobrado: (j['monto_cobrado'] ?? j['total_fare'] ?? 0).toDouble(),

@@ -128,6 +128,9 @@ class ClientTrip {
   /// Descuento automatico del 10 % del primer viaje (cliente nuevo). El
   /// backend lo separa del de promocion/referido para mostrarlo en el recibo.
   final double? descuentoPrimerViaje;
+
+  /// Descuento de la bonificacion al cliente por viajes completados.
+  final double? descuentoBonoCliente;
   final double? recargoReintento;
   final double? recargoTransferencia;
   final double? montoCobrado;
@@ -200,6 +203,7 @@ class ClientTrip {
     this.descuentoCliente,
     this.descuentoReferido,
     this.descuentoPrimerViaje,
+    this.descuentoBonoCliente,
     this.recargoReintento,
     this.recargoTransferencia,
     this.montoCobrado,
@@ -247,6 +251,8 @@ class ClientTrip {
         descuentoReferido: (j['descuento_referido'] as num?)?.toDouble(),
         descuentoPrimerViaje:
             (j['descuento_primer_viaje'] as num?)?.toDouble(),
+        descuentoBonoCliente:
+            (j['descuento_bono_cliente'] as num?)?.toDouble(),
         recargoReintento: (j['recargo_reintento'] as num?)?.toDouble(),
         recargoTransferencia: (j['recargo_transferencia'] as num?)?.toDouble(),
         montoCobrado: (j['monto_cobrado'] as num?)?.toDouble(),

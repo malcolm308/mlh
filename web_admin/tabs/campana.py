@@ -206,30 +206,50 @@ def render(api, admin_email: str = "") -> None:
                 ui.invalidar("configuracion")
                 st.rerun()
 
-        col_s, col_r = st.columns(2)
-        if suspendida:
-            if col_s.button("Reanudar promocion", use_container_width=True):
-                try:
-                    api.reanudar_promo()
-                except ApiError as exc:
-                    st.error(explicar_error(exc))
-                else:
-                    ui.flash("success", "Promocion reanudada.")
-                    ui.invalidar("configuracion")
-                    st.rerun()
-        else:
-            if col_s.button("Suspender promocion", use_container_width=True):
-                try:
-                    api.suspender_promo()
-                except ApiError as exc:
-                    st.error(explicar_error(exc))
-                else:
-                    ui.flash(
-                        "success",
-                        "Promocion suspendida: el saldo se conserva y no se "
-                        "gasta hasta reanudar.")
-                    ui.invalidar("configuracion")
-                    st.rerun()
+        col_reanudar, col_suspender, col_cancelar = st.columns(3)
+        if col_reanudar.button(
+                "Reanudar promocion", use_container_width=True,
+                disabled=not suspendida):
+            try:
+                api.reanudar_promo()
+            except ApiError as exc:
+                st.error(explicar_error(exc))
+            else:
+                ui.flash("success", "Promocion reanudada.")
+                ui.invalidar("configuracion")
+                st.rerun()
+        if col_suspender.button(
+                "Suspender promocion", use_container_width=True,
+                disabled=suspendida):
+            try:
+                api.suspender_promo()
+            except ApiError as exc:
+                st.error(explicar_error(exc))
+            else:
+                ui.flash(
+                    "success",
+                    "Promocion suspendida: el saldo se conserva y no se "
+                    "gasta hasta reanudar.")
+                ui.invalidar("configuracion")
+                st.rerun()
+
+        confirmar_cancelar = col_cancelar.checkbox(
+            "Confirmo borrar el saldo promocional de todos los clientes",
+            key="confirmar_cancelar_promo",
+        )
+        if col_cancelar.button(
+                "Cancelar promocion", use_container_width=True,
+                disabled=not confirmar_cancelar):
+            try:
+                api.cancelar_promo()
+            except ApiError as exc:
+                st.error(explicar_error(exc))
+            else:
+                ui.flash(
+                    "success",
+                    "Promocion cancelada y saldo promocional borrado.")
+                ui.invalidar("configuracion")
+                st.rerun()
 
     st.divider()
     st.subheader("Lanzar Promocion Masiva")

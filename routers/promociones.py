@@ -114,6 +114,14 @@ DDL = """
         -- Minutos de cortesia que espera el pasajero sin que se cobren. Solo
         -- cuenta lo que pase de aqui, y se suma a la duracion facturable.
         tiempo_espera_cortesia_minutos NUMERIC(6,2) NOT NULL DEFAULT 4.0,
+        -- Bonificacion al cliente cada N viajes completados:
+        --   tipo 'billetera' -> abona monto CUP al Fondo real
+        --   tipo 'descuento' -> descuento por 24 h (se toma de la comision)
+        bono_cliente_activo BOOLEAN NOT NULL DEFAULT FALSE,
+        bono_cliente_tipo VARCHAR(20) NOT NULL DEFAULT 'billetera',
+        bono_cliente_viajes_requeridos INTEGER NOT NULL DEFAULT 0,
+        bono_cliente_monto NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        bono_cliente_descuento NUMERIC(5,4) NOT NULL DEFAULT 0.0000,
         actualizado_at TIMESTAMP DEFAULT NOW(),
         actualizado_por VARCHAR(200)
     );
@@ -205,6 +213,11 @@ ALTER_PROMOCIONES = """
             ADD COLUMN IF NOT EXISTS promo_tope_medio NUMERIC(5,4) NOT NULL DEFAULT 0.8000,
             ADD COLUMN IF NOT EXISTS promo_tope_largo NUMERIC(5,4) NOT NULL DEFAULT 1.0000,
             ADD COLUMN IF NOT EXISTS tiempo_espera_cortesia_minutos NUMERIC(6,2) NOT NULL DEFAULT 4.0,
+            ADD COLUMN IF NOT EXISTS bono_cliente_activo BOOLEAN NOT NULL DEFAULT FALSE,
+            ADD COLUMN IF NOT EXISTS bono_cliente_tipo VARCHAR(20) NOT NULL DEFAULT 'billetera',
+            ADD COLUMN IF NOT EXISTS bono_cliente_viajes_requeridos INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS bono_cliente_monto NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+            ADD COLUMN IF NOT EXISTS bono_cliente_descuento NUMERIC(5,4) NOT NULL DEFAULT 0.0000,
             ADD COLUMN IF NOT EXISTS precio_por_minuto NUMERIC(12,2) DEFAULT 5.00,
             ADD COLUMN IF NOT EXISTS precio_km_zona_basico NUMERIC(12,2) DEFAULT 1000.00,
             ADD COLUMN IF NOT EXISTS precio_km_zona_confort NUMERIC(12,2) DEFAULT 1200.00,
@@ -288,6 +301,11 @@ def leer_promocion() -> Dict[str, Any]:
         "promo_tope_medio": Decimal("0.80"),
         "promo_tope_largo": Decimal("1.00"),
         "tiempo_espera_cortesia_minutos": Decimal("4.0"),
+        "bono_cliente_activo": False,
+        "bono_cliente_tipo": "billetera",
+        "bono_cliente_viajes_requeridos": 0,
+        "bono_cliente_monto": Decimal("0.00"),
+        "bono_cliente_descuento": Decimal("0.0000"),
         "precio_por_minuto": Decimal("5.0"),
         "precio_km_zona_basico": Decimal("1000.0"),
         "precio_km_zona_confort": Decimal("1200.0"),
@@ -347,6 +365,15 @@ def leer_promocion() -> Dict[str, Any]:
                 fila.get("promo_tope_largo"), Decimal("1.00")),
             "tiempo_espera_cortesia_minutos": _a_decimal(
                 fila.get("tiempo_espera_cortesia_minutos"), Decimal("4.0")),
+            "bono_cliente_activo": bool(fila.get("bono_cliente_activo", False)),
+            "bono_cliente_tipo": str(
+                fila.get("bono_cliente_tipo") or "billetera").strip().lower(),
+            "bono_cliente_viajes_requeridos": int(
+                fila.get("bono_cliente_viajes_requeridos") or 0),
+            "bono_cliente_monto": _a_decimal(
+                fila.get("bono_cliente_monto"), Decimal("0.00")),
+            "bono_cliente_descuento": _a_decimal(
+                fila.get("bono_cliente_descuento"), Decimal("0.0000")),
             "precio_por_minuto": _a_decimal(fila.get("precio_por_minuto"), Decimal("5.0")),
             "precio_km_zona_basico": _a_decimal(fila.get("precio_km_zona_basico"), Decimal("1000.0")),
             "precio_km_zona_confort": _a_decimal(fila.get("precio_km_zona_confort"), Decimal("1200.0")),
@@ -515,6 +542,13 @@ class PromoIn(BaseModel):
     bono_chofer_activo: bool = True
     bono_chofer_monto: float = 0
     bono_chofer_viajes_requeridos: int = 0
+    # Bonificacion al cliente cada N viajes: un solo tipo a la vez
+    # ('billetera' abona al Fondo real; 'descuento' da un % por 24 h).
+    bono_cliente_activo: bool = False
+    bono_cliente_tipo: str = "billetera"
+    bono_cliente_viajes_requeridos: int = 0
+    bono_cliente_monto: float = 0
+    bono_cliente_descuento: float = 0
     descuento_cliente_activo: bool = False
     descuento_cliente_porcentaje: float = 0
     referidos_activos: bool = True
@@ -601,6 +635,51 @@ def _validar(datos: PromoIn) -> Dict[str, Any]:
         raise HTTPException(
             status_code=400, detail="Los viajes requeridos no pueden ser negativos.")
 
+    # --- Bonificacion al cliente cada N viajes ---
+    bono_cliente_activo = bool(datos.bono_cliente_activo)
+    bono_cliente_tipo = str(datos.bono_cliente_tipo or "billetera").strip().lower()
+    if bono_cliente_tipo not in ("billetera", "descuento"):
+        raise HTTPException(
+            status_code=400,
+            detail="El tipo de bonificacion al cliente debe ser 'billetera' o 'descuento'.")
+    bono_cliente_viajes = int(datos.bono_cliente_viajes_requeridos or 0)
+    if bono_cliente_viajes < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Los viajes requeridos para la bonificacion al cliente no pueden ser negativos.")
+    bono_cliente_monto = Decimal(str(datos.bono_cliente_monto or 0)).quantize(CENT)
+    if bono_cliente_monto < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="El monto de la bonificacion al cliente no puede ser negativo.")
+    bono_cliente_descuento = Decimal(
+        str(datos.bono_cliente_descuento or 0)).quantize(
+            Decimal("0.0001"))
+    if bono_cliente_descuento < 0 or bono_cliente_descuento > DESCUENTO_MAXIMO:
+        raise HTTPException(
+            status_code=400,
+            detail="El descuento de la bonificacion al cliente debe estar entre 0 y %s."
+                   % _porcentaje(DESCUENTO_MAXIMO))
+    if bono_cliente_descuento > comision:
+        raise HTTPException(
+            status_code=400,
+            detail="El descuento de la bonificacion (%s) no puede ser mayor que la "
+                   "comision (%s): se toma de la comision de la plataforma."
+                   % (_porcentaje(bono_cliente_descuento), _porcentaje(comision)))
+    if bono_cliente_activo:
+        if bono_cliente_viajes < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Para activar la bonificacion al cliente se requiere al menos 1 viaje.")
+        if bono_cliente_tipo == "billetera" and bono_cliente_monto <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El monto en CUP de la bonificacion al cliente debe ser mayor que cero.")
+        if bono_cliente_tipo == "descuento" and bono_cliente_descuento <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El porcentaje de descuento de la bonificacion debe ser mayor que cero.")
+
     expiracion = None
     if datos.fecha_expiracion:
         try:
@@ -627,6 +706,11 @@ def _validar(datos: PromoIn) -> Dict[str, Any]:
         "bono_chofer_activo": bool(datos.bono_chofer_activo),
         "bono_chofer_monto": monto_bono,
         "bono_chofer_viajes_requeridos": viajes,
+        "bono_cliente_activo": bono_cliente_activo,
+        "bono_cliente_tipo": bono_cliente_tipo,
+        "bono_cliente_viajes_requeridos": bono_cliente_viajes,
+        "bono_cliente_monto": bono_cliente_monto,
+        "bono_cliente_descuento": bono_cliente_descuento,
         "descuento_cliente_activo": descuento_activo,
         "descuento_cliente_porcentaje": descuento,
         "referidos_activos": bool(datos.referidos_activos),
@@ -704,6 +788,13 @@ async def promocion_vigente():
         "bono_chofer_activo": promo["bono_chofer_activo"],
         "bono_chofer_monto": float(promo["bono_chofer_monto"]),
         "bono_chofer_viajes_requeridos": promo["bono_chofer_viajes_requeridos"],
+        "bono_cliente_activo": bool(promo.get("bono_cliente_activo", False)),
+        "bono_cliente_tipo": promo.get("bono_cliente_tipo", "billetera"),
+        "bono_cliente_viajes_requeridos": int(
+            promo.get("bono_cliente_viajes_requeridos") or 0),
+        "bono_cliente_monto": float(promo.get("bono_cliente_monto", 0.0)),
+        "bono_cliente_descuento": float(
+            promo.get("bono_cliente_descuento", 0.0)),
         "expirada": promo["expirada"],
         "fecha_expiracion": (promo["fecha_expiracion"].isoformat()
                              if promo["fecha_expiracion"] else None),
@@ -801,7 +892,9 @@ async def guardar_promocion(datos: PromoIn, admin: dict = Depends(require_admin)
     limpio = _validar(datos)
     columnas = ("comision_porcentaje, comision_billetera, "
                 "recargo_transferencia, bono_chofer_activo, bono_chofer_monto, "
-                "bono_chofer_viajes_requeridos, descuento_cliente_activo, "
+                "bono_chofer_viajes_requeridos, bono_cliente_activo, "
+                "bono_cliente_tipo, bono_cliente_viajes_requeridos, "
+                "bono_cliente_monto, bono_cliente_descuento, descuento_cliente_activo, "
                 "descuento_cliente_porcentaje, referidos_activos, fecha_expiracion, "
                 "coef_corto_km, coef_corto_valor, coef_medio_km, coef_medio_valor, "
                 "coef_largo_valor, promo_tope_corto, promo_tope_medio, "
@@ -1166,6 +1259,13 @@ def _a_json(promo: Dict[str, Any]) -> Dict[str, Any]:
         "bono_chofer_activo": promo["bono_chofer_activo"],
         "bono_chofer_monto": float(promo["bono_chofer_monto"]),
         "bono_chofer_viajes_requeridos": promo["bono_chofer_viajes_requeridos"],
+        "bono_cliente_activo": bool(promo.get("bono_cliente_activo", False)),
+        "bono_cliente_tipo": promo.get("bono_cliente_tipo", "billetera"),
+        "bono_cliente_viajes_requeridos": int(
+            promo.get("bono_cliente_viajes_requeridos") or 0),
+        "bono_cliente_monto": float(promo.get("bono_cliente_monto", 0.0)),
+        "bono_cliente_descuento": float(
+            promo.get("bono_cliente_descuento", 0.0)),
         "descuento_cliente_activo": promo["descuento_cliente_activo"],
         "descuento_cliente_porcentaje": float(promo["descuento_cliente_porcentaje"]),
         "descuento_cliente_porcentaje_texto":

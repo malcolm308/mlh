@@ -697,6 +697,9 @@ def init_db():
             -- separado para poder auditarlo; quien lo absorbe lo decide la
             -- regla hibrida de comisiones.
             ADD COLUMN IF NOT EXISTS descuento_primer_viaje NUMERIC(12,2) DEFAULT 0,
+            -- Descuento de la bonificacion al cliente (cada N viajes). Se
+            -- mantiene separado de los otros descuentos para el recibo.
+            ADD COLUMN IF NOT EXISTS descuento_bono_cliente NUMERIC(12,2) DEFAULT 0,
             ADD COLUMN IF NOT EXISTS comision_nominal NUMERIC(12,2),
             ADD COLUMN IF NOT EXISTS hora_llegada TIMESTAMP,
             ADD COLUMN IF NOT EXISTS espera_secs INTEGER DEFAULT 0,
@@ -1135,6 +1138,46 @@ def _datos_cliente_descuento(client_id: Optional[str]) -> Optional[dict]:
         return None
 
 
+def _bono_descuento_cliente_vigente(
+    cliente_doc: Optional[dict],
+    ahora: Optional[datetime] = None,
+) -> Decimal:
+    """Porcentaje (fraccion) del descuento de bonificacion al cliente, si sigue vigente.
+
+    El cliente guarda `bono_descuento_porcentaje` al ganar la bonificacion y
+    `bono_descuento_expira` (24 h UTC). Pasado ese plazo el descuento caduca y
+    no se aplica. Devuelve Decimal(0) si no hay descuento activo.
+    """
+    if not cliente_doc:
+        return Decimal("0")
+    try:
+        tasa = Decimal(str(cliente_doc.get("bono_descuento_porcentaje") or 0))
+    except (TypeError, ValueError, ArithmeticError):
+        return Decimal("0")
+    if tasa <= 0:
+        return Decimal("0")
+    expira = cliente_doc.get("bono_descuento_expira")
+    if expira is None:
+        return Decimal("0")
+    if isinstance(expira, str):
+        try:
+            expira = datetime.fromisoformat(expira.replace("Z", "+00:00"))
+        except ValueError:
+            return Decimal("0")
+    if not isinstance(expira, datetime):
+        return Decimal("0")
+    if expira.tzinfo is not None:
+        expira = expira.astimezone(timezone.utc).replace(tzinfo=None)
+    referencia = ahora or datetime.now(timezone.utc).replace(tzinfo=None)
+    if referencia.tzinfo is not None:
+        referencia = referencia.astimezone(timezone.utc).replace(tzinfo=None)
+    if expira <= referencia:
+        return Decimal("0")
+    if tasa > Decimal("1"):
+        tasa = Decimal("1")
+    return tasa
+
+
 def calcular_descuentos_cotizacion(
     precio: float,
     cliente_doc: Optional[dict],
@@ -1145,9 +1188,11 @@ def calcular_descuentos_cotizacion(
     Reglas (identicas al cierre del viaje), UN solo descuento por viaje y en
     este orden de prioridad:
       1. Cliente nuevo: 10 % de primer viaje. Siempre gana.
-      2. 10 % por referido si le quedan `descuentos_disponibles`.
-      3. Promocion comercial del panel, solo si no hay referido.
-    La promocion es independiente y no se acumula con las otras dos.
+      2. Descuento de bonificacion al cliente (24 h) si sigue vigente.
+      3. 10 % por referido si le quedan `descuentos_disponibles`.
+      4. Promocion comercial del panel, solo si no hay otro descuento.
+    Nunca se suman. El descuento de bonificacion se toma de la comision como
+    el descuento comercial; su porcentaje lo configura el panel.
 
     Asi el precio que ve el pasajero en la estimacion, el que se guarda al
     pedir el viaje y el que se cobra al cerrarlo son el mismo.
@@ -1167,25 +1212,34 @@ def calcular_descuentos_cotizacion(
     descuento_primer = Decimal("0")
     descuento_promo = Decimal("0")
     descuento_referido = Decimal("0")
+    descuento_bono = Decimal("0")
+    tasa_bono = Decimal("0")
 
     if es_primer_viaje:
         descuento_primer = (
             bruto * PRIMER_VIAJE_DISCOUNT_RATE).quantize(
                 CENT, rounding=ROUND_HALF_UP)
-    elif referidos_activos and disponibles > 0:
-        descuento_referido = (
-            bruto * REFERRAL_DISCOUNT_RATE).quantize(
-                CENT, rounding=ROUND_HALF_UP)
     else:
-        descuento_promo = calcular_descuento_cliente(bruto, promo)
+        tasa_bono = _bono_descuento_cliente_vigente(cliente_doc)
+        if tasa_bono > 0:
+            descuento_bono = (bruto * tasa_bono).quantize(
+                CENT, rounding=ROUND_HALF_UP)
+        elif referidos_activos and disponibles > 0:
+            descuento_referido = (
+                bruto * REFERRAL_DISCOUNT_RATE).quantize(
+                    CENT, rounding=ROUND_HALF_UP)
+        else:
+            descuento_promo = calcular_descuento_cliente(bruto, promo)
 
     descuento_total = (
-        descuento_primer + descuento_promo + descuento_referido).quantize(
-            CENT, rounding=ROUND_HALF_UP)
+        descuento_primer + descuento_bono + descuento_promo
+        + descuento_referido).quantize(CENT, rounding=ROUND_HALF_UP)
     final = (bruto - descuento_total).quantize(CENT, rounding=ROUND_HALF_UP)
 
     if descuento_primer > 0:
         porcentaje = float(PRIMER_VIAJE_DISCOUNT_RATE)
+    elif descuento_bono > 0:
+        porcentaje = float(tasa_bono)
     elif descuento_referido > 0:
         porcentaje = float(REFERRAL_DISCOUNT_RATE)
     elif descuento_promo > 0:
@@ -1195,6 +1249,8 @@ def calcular_descuentos_cotizacion(
 
     if descuento_primer > 0:
         tipo_descuento = "primer_viaje"
+    elif descuento_bono > 0:
+        tipo_descuento = "bono_cliente"
     elif descuento_referido > 0:
         tipo_descuento = "referido"
     elif descuento_promo > 0:
@@ -1207,13 +1263,15 @@ def calcular_descuentos_cotizacion(
         "precio_final": float(final),
         "descuento_total": float(descuento_total),
         "descuento_primer_viaje": float(descuento_primer),
+        "descuento_bono_cliente": float(descuento_bono),
+        "descuento_bono_cliente_aplicado": descuento_bono > 0,
         "descuento_cliente": float(descuento_promo),
         "descuento_referido": float(descuento_referido),
         "descuento_referido_aplicado": descuento_referido > 0,
         "descuento_aplicado": descuento_total > 0,
         "descuento_porcentaje": porcentaje,
         # Tipo del UNICO descuento aplicado, para que la app lo etiquete bien:
-        # 'primer_viaje', 'referido', 'promocion' o 'ninguno'.
+        # 'primer_viaje', 'bono_cliente', 'referido', 'promocion' o 'ninguno'.
         "tipo_descuento": tipo_descuento,
     }
 
@@ -1386,7 +1444,7 @@ def calcular_pago_mixto(precio_final: float, cliente_doc: Optional[dict],
            - Efectivo / Transferencia: no se toca el saldo real del cliente;
              el importe queda como cobro externo al chofer.
            - Billetera: se descuenta del saldo real; si no alcanza, el resto
-             queda como excedente sin metodo externo.
+             queda como excedente que se cobra en efectivo.
         3. `monto_billetera_chofer` es la parte virtual que se abona al chofer
            (promo + saldo real usado) mas el bono de campana.
 
@@ -1415,7 +1473,8 @@ def calcular_pago_mixto(precio_final: float, cliente_doc: Optional[dict],
             CENT, rounding=ROUND_HALF_UP)
         monto_excedente = (resto - real_usado).quantize(
             CENT, rounding=ROUND_HALF_UP)
-        metodo_excedente = None
+        # Si el Fondo/promo no alcanzan, el resto se cobra en efectivo.
+        metodo_excedente = "Efectivo" if monto_excedente > 0 else None
     else:
         real_usado = Decimal("0.00")
         monto_excedente = resto
@@ -1500,7 +1559,7 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
             CENT, rounding=ROUND_HALF_UP)
         metodo_excedente = (payment_method
                             if payment_method in ("Efectivo", "Transferencia")
-                            else None)
+                            else ("Efectivo" if excedente > 0 else None))
         bono = Decimal("0.00")
         chofer_credito = billetera_total
 
@@ -1546,7 +1605,7 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
         "saldo": saldo_real_usado,
         "billetera": billetera_total,
         "excedente": excedente,
-        "efectivo": (excedente if payment_method == "Efectivo"
+        "efectivo": (excedente if metodo_excedente == "Efectivo"
                      else Decimal("0.00")),
         "metodo_excedente": metodo_excedente,
         "bono": bono,
@@ -1641,6 +1700,10 @@ def estimate_trip_price(
     desglose["precio_estimado"] = final
     desglose["descuento_aplicado"] = descuentos["descuento_aplicado"]
     desglose["descuento_primer_viaje"] = descuentos["descuento_primer_viaje"]
+    desglose["descuento_bono_cliente"] = descuentos.get(
+        "descuento_bono_cliente", 0.0)
+    desglose["descuento_bono_cliente_aplicado"] = descuentos.get(
+        "descuento_bono_cliente_aplicado", False)
     desglose["descuento_cliente"] = descuentos["descuento_cliente"]
     desglose["descuento_referido"] = descuentos["descuento_referido"]
     desglose["descuento_referido_aplicado"] = descuentos[
@@ -1686,6 +1749,7 @@ def estimate_all_vehicles(
     cliente_doc = _datos_cliente_descuento(client_id)
     descuento_global = Decimal("0")
     primer_viaje_global = Decimal("0")
+    bono_cliente_global = Decimal("0")
     referido_global = Decimal("0")
     descuento_cliente_global = Decimal("0")
     porcentaje_global = 0.0
@@ -1702,6 +1766,9 @@ def estimate_all_vehicles(
         primer_viaje_global = max(
             primer_viaje_global,
             Decimal(str(descuentos["descuento_primer_viaje"])))
+        bono_cliente_global = max(
+            bono_cliente_global,
+            Decimal(str(descuentos.get("descuento_bono_cliente", 0))))
         referido_global = max(
             referido_global, Decimal(str(descuentos["descuento_referido"])))
         descuento_cliente_global = max(
@@ -1726,6 +1793,10 @@ def estimate_all_vehicles(
             "precio_final_con_descuento": round(final, 2),
             "descuento_aplicado": descuentos["descuento_aplicado"],
             "descuento_primer_viaje": descuentos["descuento_primer_viaje"],
+            "descuento_bono_cliente": descuentos.get(
+                "descuento_bono_cliente", 0.0),
+            "descuento_bono_cliente_aplicado": descuentos.get(
+                "descuento_bono_cliente_aplicado", False),
             "descuento_cliente": descuentos["descuento_cliente"],
             "descuento_referido": descuentos["descuento_referido"],
             "descuento_referido_aplicado": descuentos[
@@ -1751,6 +1822,8 @@ def estimate_all_vehicles(
         "descuento_referido_aplicado": referido_global > 0,
         "descuento_total": float(descuento_global),
         "descuento_primer_viaje": float(primer_viaje_global),
+        "descuento_bono_cliente": float(bono_cliente_global),
+        "descuento_bono_cliente_aplicado": bono_cliente_global > 0,
         "descuento_cliente": float(descuento_cliente_global),
         "descuento_referido": float(referido_global),
         "descuento_porcentaje": porcentaje_global,
@@ -1866,31 +1939,10 @@ def create_trip(
                         CENT, rounding=ROUND_HALF_UP))
             precio_estimado = round(float(precio_base) + recargo, 2)
 
-            # La billetera se valida al pedir el viaje contra el total virtual
-            # disponible (saldo promocional + saldo real). El sistema descuenta
-            # primero la promo y, si no alcanza, el saldo real; si el metodo es
-            # Billetera no hay excedente externo, asi que el virtual debe cubrir
-            # el precio completo.
-            #
-            # Con WALLET_ENFORCE_HOLD la decision de cobro la toma PostgreSQL
-            # (reservar_hold, mas abajo) y NO se lee Mongo para decidir saldo.
-            # Mientras el flag este apagado se mantiene la validacion legacy.
-            if payment_method == "Billetera" and not wallet_flags.WALLET_ENFORCE_HOLD:
-                cliente_oid = to_mongo_id(client_id)
-                cliente_doc = (cliente_coleccion.find_one({"_id": cliente_oid})
-                               if cliente_oid else None)
-                mixto = calcular_pago_mixto(
-                    precio_estimado, cliente_doc, "Billetera",
-                    distancia_km=distance_km, promo=promo)
-                if mixto["monto_excedente"] > 0.009:
-                    raise ValueError(
-                        "Saldo insuficiente en la billetera: el viaje cuesta "
-                        "%.2f CUP, tu saldo disponible (promo %.2f + fondo %.2f) "
-                        "cubre %.2f CUP."
-                        % (precio_estimado,
-                           mixto["saldo_promocional_disponible"],
-                           mixto["saldo_real_disponible"],
-                           mixto["pago_billetera_total"]))
+            # La billetera NO exige saldo suficiente al pedir el viaje: si el
+            # cliente elige Billetera y su saldo (promocional + Fondo) no
+            # alcanza, el resto se cobra en efectivo al cerrar el viaje. Antes
+            # se rechazaba el viaje con "Saldo insuficiente".
 
             # Si hay driver_id, el estado es 'accepted'; si no, queda 'requested' sin chofer
             initial_status = "accepted" if driver_id else "requested"
@@ -1946,14 +1998,28 @@ def create_trip(
                         trip_id=trip_id,
                         monto_cents=a_cents(precio_estimado),
                     )
-                except SaldoInsuficiente:
-                    if wallet_flags.WALLET_ENFORCE_HOLD:
-                        raise
-                    # Dual-write sin enforcement: la app sigue leyendo Mongo,
-                    # asi que un fallo aqui no debe tumbar el viaje.
-                    logger.warning(
-                        "Billetera: sin saldo Postgres para reservar el "
-                        "viaje %s; se continua en modo legacy", trip_id)
+                except SaldoInsuficiente as exc:
+                    # Billetera con saldo insuficiente: se permite el viaje y
+                    # el excedente se cobra en efectivo. Se reserva solo lo
+                    # disponible (si hay algo) para no bloquear el pedido.
+                    logger.info(
+                        "Billetera: saldo insuficiente para reservar el viaje "
+                        "%s completo (disponible %s cents); se reserva lo "
+                        "disponible y el resto sera efectivo",
+                        trip_id, exc.disponible_cents)
+                    if exc.disponible_cents > 0:
+                        try:
+                            wallet_service.reservar_hold(
+                                conn,
+                                user_id=client_id,
+                                trip_id=trip_id,
+                                monto_cents=int(exc.disponible_cents),
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Billetera: no se pudo reservar el saldo "
+                                "parcial del viaje %s", trip_id,
+                                exc_info=True)
 
             if wallet_flags.WALLET_DUAL_WRITE:
                 encolar(
@@ -1985,6 +2051,10 @@ def create_trip(
                 "descuento_aplicado": descuentos["descuento_aplicado"],
                 "descuento_primer_viaje": descuentos[
                     "descuento_primer_viaje"],
+                "descuento_bono_cliente": descuentos.get(
+                    "descuento_bono_cliente", 0.0),
+                "descuento_bono_cliente_aplicado": descuentos.get(
+                    "descuento_bono_cliente_aplicado", False),
                 "descuento_referido": descuentos["descuento_referido"],
                 "descuento_referido_aplicado": descuentos[
                     "descuento_referido_aplicado"],
@@ -2010,6 +2080,7 @@ def create_trip(
 def _con_descuento_aplicado(row: dict) -> dict:
     """Agrega `descuento_aplicado` al viaje segun los descuentos guardados."""
     total = (float(row.get("descuento_cliente") or 0)
+             + float(row.get("descuento_bono_cliente") or 0)
              + float(row.get("descuento_referido") or 0)
              + float(row.get("descuento_primer_viaje") or 0))
     row["descuento_aplicado"] = total > 0
@@ -2035,7 +2106,8 @@ def get_trip(trip_id: str) -> Optional[dict]:
                 distance_km, duration_secs,
                 base_fare, distance_fare, tip, total_fare,
                 currency, payment_method,
-                descuento_cliente, descuento_referido, descuento_primer_viaje,
+                descuento_cliente, descuento_bono_cliente,
+                descuento_referido, descuento_primer_viaje,
                 comision_nominal,
                 comision_cobrada, recargo_transferencia, recargo_reintento,
                 comision_billetera, monto_cobrado,
@@ -2459,26 +2531,33 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             descuento_cliente = Decimal("0")
             descuento_referido = Decimal("0")
             descuento_primer_viaje = Decimal("0")
+            descuento_bono_cliente = Decimal("0")
             aplicar_descuento_referido = False
+            aplicar_bono_descuento = False
 
             if es_primer_viaje:
                 descuento_primer_viaje = (
                     base_descuento * PRIMER_VIAJE_DISCOUNT_RATE
                 ).quantize(CENT, rounding=ROUND_HALF_UP)
             else:
-                descuentos_disponibles = (
-                    int(cliente_doc.get("descuentos_disponibles", 0) or 0)
-                    if (cliente_doc and referidos_activos) else 0
-                )
-                if referidos_activos and descuentos_disponibles > 0:
-                    # El referido gana a la promocion: el pasajero no acumula
-                    # los dos, y el descuento del referido ya lo gano.
-                    descuento_referido = (
-                        base_descuento * REFERRAL_DISCOUNT_RATE
+                tasa_bono = _bono_descuento_cliente_vigente(cliente_doc)
+                if tasa_bono > 0:
+                    descuento_bono_cliente = (
+                        base_descuento * tasa_bono
                     ).quantize(CENT, rounding=ROUND_HALF_UP)
-                    aplicar_descuento_referido = True
+                    aplicar_bono_descuento = True
                 else:
-                    descuento_cliente = descuento_promo
+                    descuentos_disponibles = (
+                        int(cliente_doc.get("descuentos_disponibles", 0) or 0)
+                        if (cliente_doc and referidos_activos) else 0
+                    )
+                    if referidos_activos and descuentos_disponibles > 0:
+                        descuento_referido = (
+                            base_descuento * REFERRAL_DISCOUNT_RATE
+                        ).quantize(CENT, rounding=ROUND_HALF_UP)
+                        aplicar_descuento_referido = True
+                    else:
+                        descuento_cliente = descuento_promo
 
             # Lo que paga el pasajero. El descuento se le resta al total y
             # `liquidar_comision` decide quien lo absorbe con la regla hibrida
@@ -2487,6 +2566,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             # chofer. El primer viaje no agrega ningun subsidio aparte.
             descuento_total = (
                 Decimal(str(descuento_cliente))
+                + Decimal(str(descuento_bono_cliente))
                 + Decimal(str(descuento_referido))
                 + Decimal(str(descuento_primer_viaje))).quantize(
                     CENT, rounding=ROUND_HALF_UP)
@@ -2519,6 +2599,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 "tip": str(tip),
                 "total_fare": str(total_fare),
                 "descuento_cliente": str(descuento_cliente),
+                "descuento_bono_cliente": str(descuento_bono_cliente),
                 "descuento_referido": str(descuento_referido),
                 "descuento_primer_viaje": str(descuento_primer_viaje),
                 "recargo_transferencia": str(recargo_transferencia),
@@ -2543,6 +2624,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                     tip = %s,
                     total_fare = %s,
                     descuento_cliente = %s,
+                    descuento_bono_cliente = %s,
                     descuento_referido = %s,
                     descuento_primer_viaje = %s,
                     comision_nominal = %s,
@@ -2563,7 +2645,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 dropoff_lng, dropoff_lat, now.replace(tzinfo=None),
                 distance_km, duracion_facturable,
                 base_fare, distance_fare, tip, total_fare,
-                float(descuento_cliente), float(descuento_referido),
+                float(descuento_cliente), float(descuento_bono_cliente),
+                float(descuento_referido),
                 float(descuento_primer_viaje), None,
                 espera_secs, excedente_secs, float(coeficiente),
                 payment_method, recargo_transferencia,
@@ -2815,8 +2898,9 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                             comision.get("discount_date"),
                         )
 
-                # Excedente cobrado fuera (efectivo o transferencia).
-                if monto_excedente > 0 and payment_method == "Efectivo":
+                # Excedente cobrado fuera en efectivo (tambien cuando el
+                # cliente eligio Billetera y el saldo no alcanzo).
+                if monto_excedente > 0 and metodo_pago_excedente_res == "Efectivo":
                     efectivo_cliente = monto_excedente
 
                 # monto_cobrado = excedente externo (lo que cobra/recibe fuera).
@@ -2911,12 +2995,26 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 logger.exception(
                     "complete_trip: fallo al liquidar pago mixto del viaje %s", trip_id)
 
-            # 11. Sistema de referidos
+            # 11. Sistema de referidos y bonificacion al cliente
             try:
                 client_oid = to_mongo_id(updated_trip.get("client_id") or "")
                 cliente_doc = cliente_coleccion.find_one({"_id": client_oid})
                 if cliente_doc:
-                    # A. Si se aplicó descuento de referido en este viaje, restar 1 del contador
+                    # A0. Si se aplico el descuento de bonificacion en este
+                    # viaje, se consume (es de un solo uso).
+                    if aplicar_bono_descuento:
+                        cliente_coleccion.update_one(
+                            {"_id": client_oid},
+                            {"$unset": {
+                                "bono_descuento_porcentaje": "",
+                                "bono_descuento_expira": "",
+                            }},
+                        )
+                        logger.info(
+                            "Descuento de bonificacion consumido por cliente %s",
+                            updated_trip.get("client_id"))
+
+                    # A. Si se aplico descuento de referido en este viaje, restar 1 del contador
                     if aplicar_descuento_referido:
                         cliente_coleccion.update_one(
                             {"_id": client_oid},
@@ -2924,7 +3022,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                         )
                         logger.info("Descuento de referido aplicado a cliente %s, contador restado",
                                   updated_trip.get("client_id"))
-                    
+
                     # B. Si es el primer viaje del cliente y fue referido, otorgar
                     # descuento al referidor. Si el sistema esta apagado, no se otorga.
                     primer_viaje = (cliente_doc.get("viajes_completados") or 0) == 0
@@ -2933,21 +3031,73 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                         referidor_doc = cliente_coleccion.find_one({"_id": to_mongo_id(referido_por)})
                         if referidor_doc:
                             descuentos_actuales = referidor_doc.get("descuentos_disponibles", 0)
-                            if descuentos_actuales < 10:  # Máximo 10 descuentos
+                            if descuentos_actuales < 10:  # Maximo 10 descuentos
                                 cliente_coleccion.update_one(
                                     {"_id": to_mongo_id(referido_por)},
                                     {"$inc": {"descuentos_disponibles": 1}}
                                 )
-                                logger.info("Referido %s completó primer viaje, descuento otorgado a %s",
+                                logger.info("Referido %s completo primer viaje, descuento otorgado a %s",
                                           updated_trip.get("client_id"), referido_por)
-                    
+
                     # C. Incrementar contador de viajes completados
+                    viajes_previos = int(
+                        cliente_doc.get("viajes_completados") or 0)
                     cliente_coleccion.update_one(
                         {"_id": client_oid},
                         {"$inc": {"viajes_completados": 1}}
                     )
+
+                    # D. Bonificacion al cliente cada N viajes. Un solo tipo a
+                    # la vez: billetera (Fondo real) o descuento (24 h).
+                    bono_activo = bool(promo.get("bono_cliente_activo"))
+                    bono_viajes = int(
+                        promo.get("bono_cliente_viajes_requeridos") or 0)
+                    bono_tipo = str(
+                        promo.get("bono_cliente_tipo") or "billetera").lower()
+                    nuevo_total = viajes_previos + 1
+                    if (bono_activo and bono_viajes > 0
+                            and nuevo_total % bono_viajes == 0
+                            and cliente_doc.get("ultimo_bono_cliente_viaje")
+                            != updated_trip.get("trip_id")):
+                        if bono_tipo == "billetera":
+                            monto_bono_cliente = float(
+                                promo.get("bono_cliente_monto") or 0)
+                            if monto_bono_cliente > 0:
+                                from routers import billetera
+                                if billetera.acreditar_bono_cliente(
+                                        str(updated_trip.get("client_id")),
+                                        monto_bono_cliente,
+                                        "Bonificacion por %s viajes completados"
+                                        % nuevo_total,
+                                        referencia="BONO-CLIENTE-%s" % trip_id):
+                                    cliente_coleccion.update_one(
+                                        {"_id": client_oid},
+                                        {"$set": {
+                                            "ultimo_bono_cliente_viaje": updated_trip.get("trip_id"),
+                                        }, "$inc": {
+                                            "bonos_cliente_recibidos": 1,
+                                        }},
+                                    )
+                        elif bono_tipo == "descuento":
+                            porcentaje = float(
+                                promo.get("bono_cliente_descuento") or 0)
+                            if porcentaje > 0:
+                                expira = (
+                                    datetime.now(timezone.utc)
+                                    + timedelta(hours=24)
+                                ).replace(tzinfo=None)
+                                cliente_coleccion.update_one(
+                                    {"_id": client_oid},
+                                    {"$set": {
+                                        "bono_descuento_porcentaje": porcentaje,
+                                        "bono_descuento_expira": expira,
+                                        "ultimo_bono_cliente_viaje": updated_trip.get("trip_id"),
+                                    }, "$inc": {
+                                        "bonos_cliente_recibidos": 1,
+                                    }},
+                                )
             except Exception as e:
-                logger.warning("Error en lógica de referidos: %s", e)
+                logger.warning("Error en logica de referidos/bono cliente: %s", e)
 
             # 11-b. Referidos de choferes: cuando un chofer invitado completa su
             # primer viaje, el chofer que lo refirió recibe 500 CUP en su fondo.
@@ -3042,6 +3192,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 "precio_bruto": round(float(precio_bruto), 2),
                 "precio_final": float(updated_trip.get("total_fare") or 0),
                 "descuento_cliente": float(descuento_cliente),
+                "descuento_bono_cliente": float(descuento_bono_cliente),
+                "descuento_bono_cliente_aplicado": bool(descuento_bono_cliente > 0),
                 "descuento_referido": float(descuento_referido),
                 "descuento_primer_viaje": float(descuento_primer_viaje),
                 "descuento_aplicado": bool(descuento_total > 0),
@@ -3148,7 +3300,8 @@ def get_trips_by_client(client_id: str, limit: int = 50) -> list[dict]:
                 distance_km,
                 base_fare, distance_fare, tip, total_fare,
                 currency, payment_method,
-                descuento_cliente, descuento_referido, descuento_primer_viaje,
+                descuento_cliente, descuento_bono_cliente,
+                descuento_referido, descuento_primer_viaje,
                 recargo_reintento,
                 recargo_transferencia, comision_cobrada, monto_cobrado,
                 saldo_promocional_usado, efectivo_cliente,
@@ -4963,6 +5116,7 @@ async def api_get_trip_receipt(trip_id: str):
     descuento = float(trip.get("descuento_cliente") or 0)
     descuento_ref = float(trip.get("descuento_referido") or 0)
     descuento_primer = float(trip.get("descuento_primer_viaje") or 0)
+    descuento_bono = float(trip.get("descuento_bono_cliente") or 0)
     recargo_reintento = float(trip.get("recargo_reintento") or 0)
     recargo_transferencia = float(trip.get("recargo_transferencia") or 0)
     # El tiempo no se guarda como columna propia: se reconstruye del total.
@@ -4971,12 +5125,13 @@ async def api_get_trip_receipt(trip_id: str):
     # reintento, transferencia o referido.
     tiempo = max(0.0, total - base - distancia - propina
                  - recargo_reintento - recargo_transferencia
-                 + descuento + descuento_ref + descuento_primer)
+                 + descuento + descuento_bono + descuento_ref
+                 + descuento_primer)
 
     metodo = _normalizar_metodo_pago(trip.get("payment_method"))
     nominal = float(trip.get("comision_nominal") or 0)
     cobrada = trip.get("comision_cobrada")
-    descuento_total = descuento + descuento_ref + descuento_primer
+    descuento_total = descuento + descuento_bono + descuento_ref + descuento_primer
     precio_bruto = max(0.0, total + descuento_total - recargo_transferencia)
     if cobrada is not None:
         # Viajes cerrados con la regla hibrida: lo retenido esta guardado.
@@ -4995,7 +5150,13 @@ async def api_get_trip_receipt(trip_id: str):
     efectivo_cliente = round(float(trip.get("efectivo_cliente") or 0), 2)
     pago_billetera_total = round(max(0.0, total - monto_excedente), 2)
     monto_billetera_chofer = round(pago_billetera_total + bono, 2)
-    metodo_pago_excedente = (metodo if monto_excedente > 0 and metodo in ("Efectivo", "Transferencia") else None)
+    if monto_excedente > 0:
+        metodo_pago_excedente = (
+            "Efectivo" if metodo == "Billetera" else metodo)
+        if metodo_pago_excedente not in ("Efectivo", "Transferencia"):
+            metodo_pago_excedente = None
+    else:
+        metodo_pago_excedente = None
     neto = round(monto_excedente + monto_billetera_chofer - commission, 2)
     return {
         "trip_id": trip_id,
@@ -5011,6 +5172,8 @@ async def api_get_trip_receipt(trip_id: str):
         "commission_label": _etiqueta_tasa(tasa_comision),
         "commission_discount": False,
         "descuento_cliente": round(descuento, 2),
+        "descuento_bono_cliente": round(descuento_bono, 2),
+        "descuento_bono_cliente_aplicado": descuento_bono > 0,
         "descuento_referido": round(descuento_ref, 2),
         "descuento_primer_viaje": round(descuento_primer, 2),
         "descuento_aplicado": (
@@ -5974,7 +6137,8 @@ async def api_driver_commission_history(
         cur.execute(
             """
             SELECT trip_id, client_id, completed_at, total_fare,
-                   descuento_cliente, descuento_referido,
+                   descuento_cliente, descuento_bono_cliente,
+                   descuento_referido,
                    descuento_primer_viaje, comision_nominal,
                    comision_cobrada, comision_billetera,
                    recargo_transferencia, payment_method, currency
@@ -6006,6 +6170,7 @@ async def api_driver_commission_history(
         nominal = float(fila.get("comision_nominal") or 0)
         cobrada = fila.get("comision_cobrada")
         descuento = float(fila.get("descuento_cliente") or 0)
+        descuento_bono = float(fila.get("descuento_bono_cliente") or 0)
         descuento_ref = float(fila.get("descuento_referido") or 0)
         descuento_primer = float(fila.get("descuento_primer_viaje") or 0)
         if cobrada is not None:
@@ -6019,7 +6184,7 @@ async def api_driver_commission_history(
         else:
             # Viajes anteriores a `comision_cobrada`: se reconstruye con la
             # regla vieja (la plataforma absorbia los descuentos).
-            comision = max(0.0, nominal - descuento - descuento_ref)
+            comision = max(0.0, nominal - descuento - descuento_bono - descuento_ref)
         monto = float(fila.get("total_fare") or 0)
         cliente = clientes.get(str(fila.get("client_id") or ""), {})
         completado = fila.get("completed_at")
@@ -6034,6 +6199,7 @@ async def api_driver_commission_history(
             "comision": round(comision, 2),
             "comision_nominal": round(nominal, 2),
             "descuento_cliente": round(descuento, 2),
+            "descuento_bono_cliente": round(descuento_bono, 2),
             "descuento_referido": round(descuento_ref, 2),
             "descuento_primer_viaje": round(descuento_primer, 2),
             "recargo_transferencia": round(

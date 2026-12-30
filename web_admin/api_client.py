@@ -633,6 +633,10 @@ class ApiClient:
     def reanudar_promo(self) -> dict:
         return self._json("POST", "/admin/promos/reanudar", json={})
 
+    def cancelar_promo(self) -> dict:
+        """Cancela la campana masiva y borra su saldo promocional."""
+        return self._json("POST", "/admin/promos/cancelar", json={})
+
     # ---------------- billetera ----------------
 
     def billetera_choferes(self, q: Optional[str] = None,

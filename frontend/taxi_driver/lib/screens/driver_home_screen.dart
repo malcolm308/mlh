@@ -3576,6 +3576,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
                 'Descuento 1er Viaje',
                 '-${t.descuentoPrimerViaje.toStringAsFixed(2)} ${t.currency}',
               ),
+            if (t.descuentoBonoCliente > 0)
+              _row(
+                'Descuento bonificación',
+                '-${t.descuentoBonoCliente.toStringAsFixed(2)} ${t.currency}',
+              ),
             if (t.recargoReintento > 0)
               _row(
                 'Recargo reintento',

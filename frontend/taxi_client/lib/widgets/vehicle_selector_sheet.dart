@@ -149,6 +149,8 @@ class VehicleOption {
         return 'Descuento por promoción';
       case 'primer_viaje':
         return 'Descuento 1er viaje';
+      case 'bono_cliente':
+        return 'Descuento por bonificación';
     }
     // Respaldo si el backend no manda `tipo_descuento` (app vieja).
     if (descuentoReferidoAplicado || descuentoReferido > 0) {
@@ -186,6 +188,9 @@ class VehicleOption {
         (tipoDescuento == 'ninguno' && descuentoPromocion > 0);
     final esReferido = tipoDescuento == 'referido' ||
         (tipoDescuento == 'ninguno' && descuentoReferido > 0);
+    if (tipoDescuento == 'bono_cliente') {
+      return '¡${sufijo}Dcto. por bonificación aplicado!';
+    }
     if (esPromo) {
       return '¡${sufijo}Dcto. por Promoción aplicado!';
     }

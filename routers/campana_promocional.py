@@ -18,6 +18,7 @@ Endpoints:
     GET  /admin/promos/estado     estado vigente para el panel
     PUT  /admin/promos/topes      edita la cobertura (%) del saldo por tramo
     PUT  /admin/promos/editar     montos, caducidad y suspension de la campana
+    POST /admin/promos/cancelar   cancela la campana y borra su saldo promocional
 
 Las funciones de calculo (`saldo_promocional_vigente`, `bono_promocional`) las
 usa `routers/Solicitud_de_viajes_v4.py` al crear y cerrar viajes.
@@ -797,3 +798,35 @@ async def suspender_promocion(admin: dict = Depends(require_admin)):
 async def reanudar_promocion(admin: dict = Depends(require_admin)):
     """Reanuda una campana suspendida (si aun no vencio)."""
     return await _fijar_suspension(admin, False)
+
+
+@router.post("/cancelar")
+async def cancelar_promocion(admin: dict = Depends(require_admin)):
+    """Cancela la campana masiva vigente o suspendida y borra su saldo.
+
+    Deja a todos los clientes sin saldo promocional de campana y elimina el
+    documento de la campana. Los viajes ya cerrados conservan su historial.
+    """
+    try:
+        _clientes.update_many(
+            {},
+            {"$set": {"saldo_promocional": 0.0},
+             "$unset": {
+                 "fecha_expiracion_promocional": "",
+                 "monto_bono_chofer_campana": "",
+                 "titulo_promo": "",
+                 "campana_suspendida": "",
+             }},
+        )
+        eliminada = _campanas.delete_one({"_id": CAMPANA_ID})
+    except Exception as exc:
+        logger.exception("Campana: no se pudo cancelar la promocion masiva")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo cancelar la promocion: %s" % exc)
+    logger.info(
+        "Campana cancelada por %s: documento eliminado=%s",
+        admin.get("email"), getattr(eliminada, "deleted_count", 0))
+    estado = await estado_promocion(admin)
+    estado["message"] = "Promocion masiva cancelada y saldo borrado"
+    return estado
