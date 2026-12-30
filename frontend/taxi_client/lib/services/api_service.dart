@@ -225,8 +225,12 @@ class ApiService {
     });
   }
 
+  Future<Map<String, dynamic>> getTripRaw(String tripId) async {
+    return _map('GET', '/trips/$tripId');
+  }
+
   Future<ClientTrip> getTrip(String tripId) async {
-    final j = await _map('GET', '/trips/$tripId');
+    final j = await getTripRaw(tripId);
     return ClientTrip.fromJson(j);
   }
 

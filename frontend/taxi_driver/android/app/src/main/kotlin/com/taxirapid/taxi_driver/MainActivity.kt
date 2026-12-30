@@ -1,8 +1,18 @@
 package com.taxirapid.taxi_driver
 
 import android.Manifest
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Environment
+import android.provider.Settings
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -107,6 +117,9 @@ class MainActivity : FlutterActivity() {
         /** Canal para ampliar la cache nativa del mapa. */
         const val TUNING_CHANNEL = "taxirapid/map_tuning"
 
+        /** Canal OTA: descarga el APK con DownloadManager y abre el instalador. */
+        const val OTA_CHANNEL = "taxirapid/ota"
+
         /**
          * Tamano maximo de la cache ambiental de MapLibre.
          *
@@ -120,6 +133,8 @@ class MainActivity : FlutterActivity() {
 
     private var channel: MethodChannel? = null
     private var tuningChannel: MethodChannel? = null
+    private var otaChannel: MethodChannel? = null
+    private var otaReceiver: BroadcastReceiver? = null
     private var pendingPermission: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastFix = AtomicReference<Location?>(null)
@@ -223,7 +238,102 @@ class MainActivity : FlutterActivity() {
         try {
             flutterEngine.plugins.add(OfferOverlayPlugin())
         } catch (_: Throwable) {}
+        otaChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, OTA_CHANNEL).apply {
+                setMethodCallHandler { call, result ->
+                    if (call.method == "descargarApk") {
+                        val url = call.argument<String>("url")?.trim().orEmpty()
+                        if (!url.startsWith("https://")) {
+                            result.error("OTA_URL", "URL de APK invalida", null)
+                        } else {
+                            try {
+                                descargarEInstalarApk(url)
+                                result.success(true)
+                            } catch (e: Exception) {
+                                result.error("OTA_ERROR", e.message, null)
+                            }
+                        }
+                    } else {
+                        result.notImplemented()
+                    }
+                }
+            }
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    }
+
+    private fun descargarEInstalarApk(url: String) {
+        val ctx = applicationContext
+        otaReceiver?.let { try { ctx.unregisterReceiver(it) } catch (_: Exception) {} }
+        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val archivo = File(
+            ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+            "RapiTaxi_Chofer.apk",
+        )
+        if (archivo.exists()) archivo.delete()
+        val req = DownloadManager.Request(Uri.parse(url))
+            .setTitle("RapiTaxi Chofer")
+            .setDescription("Descargando actualizacion...")
+            .setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalFilesDir(
+                ctx, Environment.DIRECTORY_DOWNLOADS, "RapiTaxi_Chofer.apk")
+            .setMimeType("application/vnd.android.package-archive")
+        val descargaId = dm.enqueue(req)
+        val receptor = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                if (id != descargaId) return
+                try { ctx.unregisterReceiver(this) } catch (_: Exception) {}
+                otaReceiver = null
+                val cursor = dm.query(DownloadManager.Query().setFilterById(descargaId))
+                val ok = cursor.moveToFirst() && cursor.getInt(
+                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+                ) == DownloadManager.STATUS_SUCCESSFUL
+                cursor.close()
+                if (!ok) {
+                    Toast.makeText(ctx, "No se pudo descargar la actualizacion",
+                        Toast.LENGTH_LONG).show()
+                    return
+                }
+                try {
+                    instalarApk(archivo)
+                } catch (e: Exception) {
+                    Toast.makeText(ctx, "No se pudo abrir el instalador: ${e.message}",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        otaReceiver = receptor
+        val filtro = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= 33) {
+            ctx.registerReceiver(receptor, filtro, Context.RECEIVER_EXPORTED)
+        } else {
+            ctx.registerReceiver(receptor, filtro)
+        }
+    }
+
+    private fun instalarApk(archivo: File) {
+        val ctx = applicationContext
+        if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(
+                ctx,
+                "Activa 'Instalar apps desconocidas' para RapiTaxi y vuelve a intentarlo",
+                Toast.LENGTH_LONG,
+            ).show()
+            val ajustes = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${ctx.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(ajustes)
+            return
+        }
+        val uri = FileProvider.getUriForFile(
+            ctx, "${ctx.packageName}.fileprovider", archivo)
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -235,6 +345,8 @@ class MainActivity : FlutterActivity() {
         channel = null
         tuningChannel?.setMethodCallHandler(null)
         tuningChannel = null
+        otaChannel?.setMethodCallHandler(null)
+        otaChannel = null
         sensorManager = null
         super.cleanUpFlutterEngine(flutterEngine)
     }

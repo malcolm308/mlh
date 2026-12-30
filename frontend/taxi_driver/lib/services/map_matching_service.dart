@@ -190,6 +190,9 @@ class DiagnosticoMatch {
 /// movimiento entre fixes: nunca un yaw absoluto de la IMU ni el bearing de la
 /// calle que ya se esta aplicando (eso confirmaba la calle equivocada).
 class MapMatchingService {
+
+  /// Correcciones de navegacion en validacion de campo (solo build de prueba).
+  static bool correccionesPrueba = false;
   // ---------------- umbrales de entrada/salida ----------------
 
   /// Distancia máxima para ENTRAR en la ruta, en metros.
@@ -844,7 +847,9 @@ class MapMatchingService {
       _ventana,
       claveActual: _aristaActual?.clave,
     );
-    final decision = _decisionRetardada(resultados);
+    final decision = (correccionesPrueba && resultados.isNotEmpty)
+        ? resultados.last
+        : _decisionRetardada(resultados);
 
     final entrada = _umbralEntrada(sigma);
     final salida = _umbralSalida(sigma);
@@ -862,7 +867,19 @@ class MapMatchingService {
         motivo = 'arista inicial del grafo';
       } else if (elegida.clave != _aristaActual!.clave) {
         final salio = _salioDelCruce(crudo, _aristaActual!, elegida);
-        final confirma = (decision.posterior >= posteriorConfirmacion &&
+        final rumboRef = _rumboGps ?? _rumboMovimiento ?? _rumboImu;
+        final rumboOk = rumboRef == null ||
+            diferenciaAngular(elegida.rumbo, rumboRef) <= 110.0;
+        final mismaCalle = _aristaActual!.calleId != null &&
+            _aristaActual!.calleId == elegida.calleId;
+        final confirmaPrueba = correccionesPrueba &&
+            salio &&
+            velocidadMps >= velocidadRumboGpsMetrosPorSegundo &&
+            sigma < precisionMalaMetros * 1.5 &&
+            rumboOk &&
+            (mismaCalle || decision.posterior >= 0.10);
+        final confirma = confirmaPrueba ||
+            (decision.posterior >= posteriorConfirmacion &&
                 !decision.ambiguo &&
                 salio) ||
             _confirmaEnCruce(decision, salio,
@@ -909,7 +926,8 @@ class MapMatchingService {
 
     final punto = puntoEnAvance(_s);
     final dReal = distanciaMetros(crudo, punto);
-    _actualizarEnRuta(dReal, sProyectado, entrada, salida);
+    final dGlobal = distanciaMetros(crudo, puntoEnAvance(sProyectado));
+    _actualizarEnRuta(dReal, dGlobal, entrada, salida);
 
     _publicarDiagnostico(
       crudo: crudo,
@@ -1100,6 +1118,10 @@ class MapMatchingService {
   /// actual), asi que el marcador entra al giro siguiendo la geometria de la
   /// calle nueva aunque el matcher aun no haya confirmado la arista logica.
   void _componerCadenaCruce(LatLng crudo, MatchTraza decision) {
+    if (correccionesPrueba) {
+      _componerCadenaPrueba(crudo);
+      return;
+    }
     final actual = _aristaActual;
     final red = _red;
     if (actual == null || red == null) return;
@@ -1151,15 +1173,86 @@ class MapMatchingService {
       // Si cambio la rama candidata, se acota la proyeccion del fix al tramo
       // ya recorrido: nunca salta de golpe al final de la cadena.
       final sProy = _proyectarGlobal(crudo);
-      final tope = math.min(
-        _acumulado.last,
-        _s + _umbralEntrada(_sigmaLat),
+      final piso = math.min(math.max(0.0, _s - 5.0), _acumulado.last);
+      final tope = math.max(
+        piso,
+        math.min(_acumulado.last, _s + _umbralEntrada(_sigmaLat)),
       );
-      _s = sProy.clamp(math.max(0.0, _s - 5.0), tope);
+      _s = sProy.clamp(piso, tope);
       final (t, f) = tramoEnAvance(_s);
       _tramo = t;
       _fraccion = f;
     }
+    _sSembrado = true;
+  }
+
+  /// Cadena de dibujo multiarista para el build de prueba: cubre 80-120 m
+  /// hacia adelante siguiendo la adyacencia y el rumbo, sin retroceder ni
+  /// quedarse en una arista corta de OSM.
+  void _componerCadenaPrueba(LatLng crudo) {
+    final actual = _aristaActual;
+    final red = _red;
+    if (actual == null || red == null) return;
+    final rumboRef = _rumboGps ?? _rumboMovimiento ?? _rumboImu;
+    bool esReversa(AristaTraza prev, AristaTraza cand) {
+      if (cand.nodoFin != prev.nodoInicio) return false;
+      if (diferenciaAngular(cand.rumbo, prev.rumbo) <= 120.0) return false;
+      return cand.calleId == prev.calleId;
+    }
+
+    final elegidas = <AristaTraza>[actual];
+    var ultima = actual;
+    var largoTotal = actual.largo;
+    for (var paso = 0; paso < 10 && largoTotal < 100.0; paso++) {
+      final salidas = red.salientes[ultima.nodoFin] ?? const <int>[];
+      AristaTraza? mejor;
+      double? mejorScore;
+      for (final id in salidas) {
+        if (id < 0 || id >= red.aristas.length) continue;
+        final cand = red.aristas[id];
+        if (cand.clave == ultima.clave) continue;
+        if (esReversa(ultima, cand)) continue;
+        final (_, d) = _proyectarEnArista(crudo, cand);
+        final dif = rumboRef == null
+            ? 0.0
+            : diferenciaAngular(cand.rumbo, rumboRef);
+        if (rumboRef != null && dif > 125.0) continue;
+        final mismaCalle = cand.calleId != null &&
+            cand.calleId == ultima.calleId;
+        final score = d * 0.6 + dif * 0.35 + (mismaCalle ? -8.0 : 0.0);
+        if (mejorScore == null || score < mejorScore) {
+          mejorScore = score;
+          mejor = cand;
+        }
+      }
+      if (mejor == null) break;
+      elegidas.add(mejor);
+      ultima = mejor;
+      largoTotal += mejor.largo;
+    }
+    if (elegidas.length < 2) return;
+    final geom = <LatLng>[...actual.geometria];
+    for (final e in elegidas.skip(1)) {
+      if (distanciaMetros(geom.last, e.inicio) <= unionMaximaMetros) {
+        geom.addAll(e.geometria.skip(1));
+      } else {
+        geom.addAll(e.geometria);
+      }
+    }
+    if (_mismaRuta(_ruta, geom)) return;
+    _aristaPendiente = elegidas[1];
+    _ruta = List<LatLng>.unmodifiable(geom);
+    _reconstruirAcumulado();
+    final sProy = _proyectarGlobal(crudo);
+    final piso = math.min(math.max(0.0, _s - 5.0), _acumulado.last);
+    final techo = math.max(
+      piso,
+      math.min(_acumulado.last, _s + _umbralEntrada(_sigmaLat)),
+    );
+    _s = sProy.clamp(piso, techo);
+    final (t, f) = tramoEnAvance(_s);
+    _tramo = t;
+    _fraccion = f;
     _sSembrado = true;
   }
 

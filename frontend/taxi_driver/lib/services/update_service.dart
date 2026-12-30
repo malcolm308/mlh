@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:flutter_patcher/flutter_patcher.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
@@ -387,14 +389,33 @@ class UpdateService {
     });
   }
 
+  static const MethodChannel _otaChannel = MethodChannel('taxirapid/ota');
+
   Future<void> _abrirDescarga(BuildContext context, String url) async {
-    final uri = Uri.tryParse(url);
+    // Descarga e instalacion interna: evita que Chrome/Google intercepten el
+    // enlace y manden al chofer a una pagina de soporte.
+    var destino = url.trim();
+    if (!destino.toLowerCase().startsWith('https://')) {
+      destino = ApiConfig.driverDownloadUrl;
+    }
+    try {
+      final ok = await _otaChannel.invokeMethod<bool>(
+        'descargarApk',
+        {'url': destino},
+      );
+      if (ok == true) return;
+    } on MissingPluginException {
+      // Build antiguo o plataforma sin canal: se intenta el navegador.
+    } on PlatformException {
+      // Si el canal nativo falla, se conserva el respaldo del navegador.
+    }
+    final uri = Uri.tryParse(destino);
     if (uri == null) return;
     final abierto = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!abierto && context.mounted) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
-          content: Text('No se pudo abrir el navegador. Descarga: $url'),
+          content: Text('No se pudo abrir la descarga. Enlace: $destino'),
         ),
       );
     }

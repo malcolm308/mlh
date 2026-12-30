@@ -11,7 +11,7 @@ class _ApiQueFalla extends ApiService {
   int llamadas = 0;
 
   @override
-  Future<ClientTrip> getTrip(String tripId) async {
+  Future<Map<String, dynamic>> getTripRaw(String tripId) async {
     llamadas++;
     throw Exception('HTTP 500');
   }

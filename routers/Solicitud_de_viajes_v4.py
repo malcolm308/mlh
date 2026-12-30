@@ -700,6 +700,10 @@ def init_db():
             -- Descuento de la bonificacion al cliente (cada N viajes). Se
             -- mantiene separado de los otros descuentos para el recibo.
             ADD COLUMN IF NOT EXISTS descuento_bono_cliente NUMERIC(12,2) DEFAULT 0,
+            -- Contrato tarifario congelado al iniciar el viaje; permite el
+            -- cierre offline con el mismo precio definitivo que confirma el
+            -- servidor al sincronizar.
+            ADD COLUMN IF NOT EXISTS fare_contract JSONB,
             ADD COLUMN IF NOT EXISTS comision_nominal NUMERIC(12,2),
             ADD COLUMN IF NOT EXISTS hora_llegada TIMESTAMP,
             ADD COLUMN IF NOT EXISTS espera_secs INTEGER DEFAULT 0,
@@ -1421,6 +1425,223 @@ def _precio_en_curso(trip: dict, ahora: Optional[datetime] = None) -> dict:
     return resultado
 
 
+def _promo_desde_contrato(datos: Optional[dict]) -> dict:
+    """Reconstruye el dict de promocion congelado en `fare_contract`."""
+    p = dict(datos or {})
+    decimales = (
+        "comision_porcentaje", "comision_billetera", "recargo_transferencia",
+        "descuento_cliente_porcentaje", "coef_corto_km", "coef_corto_valor",
+        "coef_medio_km", "coef_medio_valor", "coef_largo_valor",
+        "promo_tope_corto", "promo_tope_medio", "promo_tope_largo",
+        "tiempo_espera_cortesia_minutos", "precio_por_minuto",
+        "precio_km_zona_basico", "precio_km_zona_confort",
+        "precio_km_zona_triciclo", "precio_km_zona_moto",
+    )
+    for k in decimales:
+        if k in p and p[k] is not None:
+            try:
+                p[k] = Decimal(str(p[k]))
+            except Exception:
+                pass
+    p["descuento_aplicando"] = bool(p.get("descuento_aplicando", False))
+    p["descuento_cliente_activo"] = bool(p.get("descuento_cliente_activo", False))
+    p["referidos_activos"] = bool(p.get("referidos_activos", True))
+    p["zona_especial_activa"] = bool(p.get("zona_especial_activa", True))
+    return p
+
+
+def _cliente_desde_contrato(live_doc: Optional[dict],
+                            snapshot: Optional[dict]) -> Optional[dict]:
+    """Documento de cliente con los campos congelados del contrato.
+
+    Se conserva `_id` y los campos actuales para las actualizaciones; solo los
+    datos que afectan al precio (Fondo, saldos, descuentos, campana) salen del
+    snapshot del inicio del viaje.
+    """
+    if not live_doc and not snapshot:
+        return live_doc
+    base = dict(live_doc or {})
+    if snapshot:
+        base.update(snapshot)
+    return base
+
+
+def _construir_contrato_tarifario(trip_id: str) -> Optional[dict]:
+    """Foto congelada de tarifas/reglas/saldos para cerrar el viaje sin red.
+
+    El movil del chofer la recibe en `GET /trips/{id}` y calcula con ella el
+    recibo definitivo; al sincronizar, `complete_trip` usa los mismos valores
+    para que el precio mostrado y el cobrado coincidan.
+    """
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(
+                """
+                SELECT t.*,
+                       ST_Y(COALESCE(pickup_location, request_location)::geometry) AS _pickup_lat,
+                       ST_X(COALESCE(pickup_location, request_location)::geometry) AS _pickup_lng,
+                       ST_Y(dropoff_location::geometry) AS _dropoff_lat,
+                       ST_X(dropoff_location::geometry) AS _dropoff_lng
+                  FROM trips t WHERE t.trip_id = %s
+                """,
+                (trip_id,),
+            )
+            trip = cur.fetchone()
+            cur.close()
+        if not trip:
+            return None
+        driver = chofer_coleccion.find_one(
+            {"_id": to_mongo_id(trip.get("driver_id") or "")})
+        if not driver:
+            return None
+        vehicle_type = _driver_vehicle_type(driver) or "basico"
+        tariff = get_tariff(vehicle_type)
+        if not tariff:
+            return None
+        promo = leer_promocion()
+        time_rule = get_applicable_time_rule(vehicle_type, _hora_cuba())
+        base_fare = float(tariff["base_fare"])
+        price_per_km = float(tariff["price_per_km"])
+        price_per_minute = float(tariff["price_per_minute"])
+        applied_rule_desc = None
+        if time_rule:
+            base_fare *= float(time_rule["base_fare_multiplier"])
+            price_per_km *= float(time_rule["price_per_km_multiplier"])
+            price_per_minute *= float(time_rule["price_per_minute_multiplier"])
+            applied_rule_desc = time_rule.get("description")
+        ppm = promo.get("precio_por_minuto")
+        if ppm is not None:
+            price_per_minute = float(ppm)
+            if time_rule:
+                price_per_minute *= float(
+                    time_rule["price_per_minute_multiplier"])
+        try:
+            surge = float(trip.get("surge_multiplier_applied") or 1.0)
+        except (TypeError, ValueError):
+            surge = 1.0
+        base_fare *= surge
+
+        pickup_lat = trip.get("_pickup_lat")
+        pickup_lng = trip.get("_pickup_lng")
+        dropoff_lat = trip.get("_dropoff_lat")
+        dropoff_lng = trip.get("_dropoff_lng")
+        zona_precio = _zona_especial_precio(
+            promo, vehicle_type,
+            dropoff_lat=(float(dropoff_lat) if dropoff_lat is not None else None),
+            dropoff_lng=(float(dropoff_lng) if dropoff_lng is not None else None),
+            pickup_lat=(float(pickup_lat) if pickup_lat is not None else None),
+            pickup_lng=(float(pickup_lng) if pickup_lng is not None else None),
+        )
+        zona_aplicada = zona_precio is not None
+        if zona_aplicada:
+            price_per_km = float(zona_precio)
+
+        cliente_doc = (cliente_coleccion.find_one(
+            {"_id": to_mongo_id(trip.get("client_id") or "")})
+            if trip.get("client_id") else None)
+        if cliente_doc:
+            try:
+                aplicar_campana_a_cliente(cliente_doc)
+            except Exception:
+                pass
+        cliente_snap = {}
+        if cliente_doc:
+            def _iso(v):
+                try:
+                    return v.isoformat() if isinstance(v, datetime) else (
+                        str(v) if v is not None else None)
+                except Exception:
+                    return None
+            cliente_snap = {
+                "viajes_completados": int(
+                    cliente_doc.get("viajes_completados") or 0),
+                "descuentos_disponibles": int(
+                    cliente_doc.get("descuentos_disponibles") or 0),
+                "Fondo": float(cliente_doc.get("Fondo") or 0),
+                "saldo_promocional": float(
+                    cliente_doc.get("saldo_promocional") or 0),
+                "fecha_expiracion_promocional": _iso(
+                    cliente_doc.get("fecha_expiracion_promocional")),
+                "monto_bono_chofer_campana": float(
+                    cliente_doc.get("monto_bono_chofer_campana") or 0),
+                "campana_suspendida": bool(
+                    cliente_doc.get("campana_suspendida")),
+                "bono_descuento_porcentaje": float(
+                    cliente_doc.get("bono_descuento_porcentaje") or 0),
+                "bono_descuento_expira": _iso(
+                    cliente_doc.get("bono_descuento_expira")),
+            }
+        promo_snap = {}
+        for k in (
+            "comision_porcentaje", "comision_billetera",
+            "recargo_transferencia", "descuento_cliente_activo",
+            "descuento_cliente_porcentaje", "descuento_aplicando",
+            "referidos_activos", "coef_corto_km", "coef_corto_valor",
+            "coef_medio_km", "coef_medio_valor", "coef_largo_valor",
+            "promo_tope_corto", "promo_tope_medio", "promo_tope_largo",
+            "tiempo_espera_cortesia_minutos", "precio_por_minuto",
+            "precio_km_zona_basico", "precio_km_zona_confort",
+            "precio_km_zona_triciclo", "precio_km_zona_moto",
+            "zona_especial_activa",
+        ):
+            if k in promo:
+                v = promo[k]
+                promo_snap[k] = str(v) if isinstance(v, Decimal) else v
+        return {
+            "version": 1,
+            "creado_at": datetime.now(timezone.utc).isoformat(),
+            "vehicle_type": vehicle_type,
+            "base_fare": base_fare,
+            "price_per_km": price_per_km,
+            "price_per_minute": price_per_minute,
+            "applied_rule": applied_rule_desc,
+            "surge_multiplier": surge,
+            "is_retry": bool(trip.get("is_retry")),
+            "recargo_reintento_rate": (
+                float(RETRY_SURCHARGE_RATE) if trip.get("is_retry") else 0.0),
+            "payment_method": _normalizar_metodo_pago(
+                trip.get("payment_method")),
+            "cortesia_min": float(
+                promo.get("tiempo_espera_cortesia_minutos") or 4.0),
+            "coef_corto_km": float(promo.get("coef_corto_km") or 3.0),
+            "coef_corto_valor": float(promo.get("coef_corto_valor") or 0.5),
+            "coef_medio_km": float(promo.get("coef_medio_km") or 10.0),
+            "coef_medio_valor": float(promo.get("coef_medio_valor") or 0.6),
+            "coef_largo_valor": float(promo.get("coef_largo_valor") or 1.0),
+            "zona_especial_aplicada": zona_aplicada,
+            "zona_especial_precio_km": (
+                float(price_per_km) if zona_aplicada else None),
+            "promo": promo_snap,
+            "cliente": cliente_snap,
+        }
+    except Exception:
+        logger.exception("No se pudo construir contrato tarifario de %s",
+                         trip_id)
+        return None
+
+
+def _guardar_contrato_tarifario(trip_id: str) -> Optional[dict]:
+    contrato = _construir_contrato_tarifario(trip_id)
+    if not contrato:
+        return None
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE trips SET fare_contract = %s::jsonb WHERE trip_id = %s",
+                (json.dumps(contrato, ensure_ascii=False, default=str),
+                 trip_id),
+            )
+            conn.commit()
+            cur.close()
+    except Exception:
+        logger.exception("No se pudo guardar contrato tarifario de %s",
+                         trip_id)
+        return None
+    return contrato
+
+
 def _saldo_real_cliente(cliente_doc: Optional[dict]) -> Decimal:
     """Fondo real (recargado) del cliente, nunca negativo."""
     try:
@@ -1508,7 +1729,8 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
                             precio_bruto, descuento_total,
                             payment_method: str, promo: dict,
                             capturado_cents: int = 0,
-                            distancia_km: Optional[float] = None) -> dict:
+                            distancia_km: Optional[float] = None,
+                            cliente_override: Optional[dict] = None) -> dict:
     """Reparto exacto del viaje, en `Decimal` y sin mover dinero.
 
     Se ejecuta **antes del COMMIT** para congelar los importes en el evento
@@ -1524,9 +1746,13 @@ def _calcular_reparto_viaje(*, trip: dict, total_fare: float,
 
     try:
         client_oid = to_mongo_id(trip.get("client_id") or "")
-        cliente = (cliente_coleccion.find_one({"_id": client_oid})
-                   if client_oid else None)
-        if cliente:
+        cliente = (cliente_override if cliente_override is not None
+                   else (cliente_coleccion.find_one({"_id": client_oid})
+                         if client_oid else None))
+        if cliente and cliente_override is None:
+            # Con contrato congelado los datos del cliente (campana, saldo,
+            # Fondo) son los del inicio del viaje: no se reaplica campana ni
+            # se toca Mongo aqui.
             aplicar_campana_a_cliente(cliente)
         mixto = calcular_pago_mixto(
             total_fare, cliente, payment_method,
@@ -2108,6 +2334,7 @@ def get_trip(trip_id: str) -> Optional[dict]:
                 currency, payment_method,
                 descuento_cliente, descuento_bono_cliente,
                 descuento_referido, descuento_primer_viaje,
+                fare_contract,
                 comision_nominal,
                 comision_cobrada, recargo_transferencia, recargo_reintento,
                 comision_billetera, monto_cobrado,
@@ -2250,7 +2477,9 @@ ON CONFLICT (dia) DO UPDATE SET
 
 def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                   tip: float = 0.0,
-                  traveled_km: Optional[float] = None) -> dict:
+                  traveled_km: Optional[float] = None,
+                  completed_at: Optional[datetime] = None,
+                  idempotency_key: Optional[str] = None) -> dict:
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
@@ -2287,6 +2516,35 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             # atras en el historial. Se toma un solo instante para la duracion
             # y el cierre.
             now = datetime.now(timezone.utc)
+            # Cierre offline: la app envia la hora real de cierre. Se valida
+            # contra el inicio y contra la hora del servidor; nunca se acepta
+            # una fecha futura ni anterior al inicio del viaje.
+            contrato_tarifa = trip.get("fare_contract")
+            if not isinstance(contrato_tarifa, dict):
+                contrato_tarifa = None
+            if completed_at is not None:
+                try:
+                    propuesta = completed_at
+                    if propuesta.tzinfo is None:
+                        propuesta = propuesta.replace(tzinfo=timezone.utc)
+                    propuesta = propuesta.astimezone(timezone.utc)
+                    inicio_viaje = trip.get("started_at") or trip.get("requested_at")
+                    if inicio_viaje is not None:
+                        if getattr(inicio_viaje, "tzinfo", None) is None:
+                            inicio_viaje = inicio_viaje.replace(tzinfo=timezone.utc)
+                        else:
+                            inicio_viaje = inicio_viaje.astimezone(timezone.utc)
+                        if propuesta < inicio_viaje:
+                            propuesta = inicio_viaje
+                    if propuesta > now + timedelta(minutes=5):
+                        propuesta = now
+                    if (now - propuesta) > timedelta(hours=72):
+                        propuesta = now
+                    now = propuesta
+                except Exception:
+                    logger.warning(
+                        "complete_trip: completed_at invalido %r para %s",
+                        completed_at, trip_id, exc_info=True)
 
             # 5. Calcular tarifas base con multiplicadores horarios
             base_fare = float(tariff["base_fare"])
@@ -2310,6 +2568,20 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 surge_frozen = 1.0
             if surge_frozen != 1.0:
                 base_fare *= surge_frozen
+
+            # Si el viaje tiene contrato congelado (iniciado en la app nueva),
+            # mandan sus tarifas y reglas; el calculo local del chofer sin red
+            # y este cierre dan exactamente el mismo resultado.
+            if contrato_tarifa:
+                base_fare = float(contrato_tarifa.get("base_fare", base_fare))
+                price_per_km = float(
+                    contrato_tarifa.get("price_per_km", price_per_km))
+                price_per_minute = float(
+                    contrato_tarifa.get("price_per_minute", price_per_minute))
+                applied_rule_desc = contrato_tarifa.get(
+                    "applied_rule", applied_rule_desc)
+                # Evita volver a aplicar el multiplicador horario en el paso 8.
+                time_rule = None
 
             # 6. Distancia real facturable.
             #    Prioridad:
@@ -2408,7 +2680,10 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             # mezclaba dos tipos y salia un desfase de horas: el chofer
             # acababa cobrando 5 horas de espera que no habian ocurrido.
             # Postgres conoce los dos tipos y los resta bien.
-            cortesia_min = _cortesia_minutos_actual()
+            cortesia_min = (
+                float(contrato_tarifa.get("cortesia_min", _cortesia_minutos_actual()))
+                if contrato_tarifa else _cortesia_minutos_actual()
+            )
             espera_secs = 0
             if started is not None:
                 cur2 = conn.cursor()
@@ -2437,8 +2712,10 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             # dos lineas mas abajo, despues de haber calculado el precio, y el
             # coeficiente que se aplica ahora necesita de ella.
             promo = leer_promocion()
+            if contrato_tarifa and isinstance(contrato_tarifa.get("promo"), dict):
+                promo = _promo_desde_contrato(contrato_tarifa["promo"])
 
-            # Precio por minuto desde configuración global (id=1)
+            # Precio por minuto desde configuracion global (id=1)
             try:
                 ppm = promo.get("precio_por_minuto")
                 if ppm is not None:
@@ -2447,32 +2724,32 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                         price_per_minute = price_per_minute * float(time_rule["price_per_minute_multiplier"])
             except Exception:
                 pass
+            if contrato_tarifa:
+                price_per_minute = float(contrato_tarifa.get(
+                    "price_per_minute", price_per_minute))
 
-            # Zona especial: DESTINO o RECOGIDA dentro del polígono (aeropuerto
-            # hacia y desde la ciudad).
-            # Zona especial: DESTINO o RECOGIDA dentro del poligono (aeropuerto
-            # hacia y desde la ciudad).
-            # Con RealDictCursor: el cursor base devuelve TUPLAS y
-            # `punto_recogida["lat"]` reventaba con
-            # "tuple indices must be integers, not str" — ese es el 500 que
-            # impedia COMPLETAR el viaje después del deploy de la zona.
-            cur_x = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur_x.execute("""
-                SELECT ST_Y(COALESCE(pickup_location, request_location)::geometry) AS lat,
-                       ST_X(COALESCE(pickup_location, request_location)::geometry) AS lng
-                FROM trips WHERE trip_id = %s
-            """, (trip_id,))
-            punto_recogida = cur_x.fetchone()
-            cur_x.close()
-
-            precio_km_aplicable_zona, _lado_zona = _zona_especial_precio(
-                promo, vehicle_type,
-                dropoff_lat=dropoff_lat, dropoff_lng=dropoff_lng,
-                pickup_lat=(float(punto_recogida["lat"])
-                            if punto_recogida and punto_recogida["lat"] is not None else None),
-                pickup_lng=(float(punto_recogida["lng"])
-                            if punto_recogida and punto_recogida["lng"] is not None else None),
-            )
+            # Zona especial: DESTINO o RECOGIDA dentro del poligono (aeropuerto).
+            if contrato_tarifa is not None:
+                precio_km_aplicable_zona = (
+                    float(contrato_tarifa.get("zona_especial_precio_km"))
+                    if contrato_tarifa.get("zona_especial_aplicada") else None)
+            else:
+                cur_x = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                cur_x.execute("""
+                    SELECT ST_Y(COALESCE(pickup_location, request_location)::geometry) AS lat,
+                           ST_X(COALESCE(pickup_location, request_location)::geometry) AS lng
+                    FROM trips WHERE trip_id = %s
+                """, (trip_id,))
+                punto_recogida = cur_x.fetchone()
+                cur_x.close()
+                precio_km_aplicable_zona, _lado_zona = _zona_especial_precio(
+                    promo, vehicle_type,
+                    dropoff_lat=dropoff_lat, dropoff_lng=dropoff_lng,
+                    pickup_lat=(float(punto_recogida["lat"])
+                                if punto_recogida and punto_recogida["lat"] is not None else None),
+                    pickup_lng=(float(punto_recogida["lng"])
+                                if punto_recogida and punto_recogida["lng"] is not None else None),
+                )
             if precio_km_aplicable_zona is not None:
                 price_per_km = float(precio_km_aplicable_zona)
 
@@ -2525,8 +2802,13 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
             referidos_activos = bool(promo.get("referidos_activos", True))
             cliente_oid = to_mongo_id(trip.get("client_id") or "")
             cliente_doc = cliente_coleccion.find_one({"_id": cliente_oid}) if cliente_oid else None
-            es_primer_viaje = bool(cliente_doc) and int(
-                cliente_doc.get("viajes_completados", 0) or 0) == 0
+            cliente_calc = (
+                _cliente_desde_contrato(
+                    cliente_doc,
+                    contrato_tarifa.get("cliente") if contrato_tarifa else None)
+                if contrato_tarifa else cliente_doc)
+            es_primer_viaje = bool(cliente_calc) and int(
+                cliente_calc.get("viajes_completados", 0) or 0) == 0
 
             descuento_cliente = Decimal("0")
             descuento_referido = Decimal("0")
@@ -2540,7 +2822,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                     base_descuento * PRIMER_VIAJE_DISCOUNT_RATE
                 ).quantize(CENT, rounding=ROUND_HALF_UP)
             else:
-                tasa_bono = _bono_descuento_cliente_vigente(cliente_doc)
+                tasa_bono = _bono_descuento_cliente_vigente(
+                    cliente_calc, ahora=now)
                 if tasa_bono > 0:
                     descuento_bono_cliente = (
                         base_descuento * tasa_bono
@@ -2548,8 +2831,8 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                     aplicar_bono_descuento = True
                 else:
                     descuentos_disponibles = (
-                        int(cliente_doc.get("descuentos_disponibles", 0) or 0)
-                        if (cliente_doc and referidos_activos) else 0
+                        int(cliente_calc.get("descuentos_disponibles", 0) or 0)
+                        if (cliente_calc and referidos_activos) else 0
                     )
                     if referidos_activos and descuentos_disponibles > 0:
                         descuento_referido = (
@@ -2709,6 +2992,7 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                     promo=promo,
                     capturado_cents=capturado_cents,
                     distancia_km=distance_km,
+                    cliente_override=cliente_calc if contrato_tarifa else None,
                 )
                 wallet_service.acreditar_chofer_viaje(
                     conn,
@@ -2819,8 +3103,11 @@ def complete_trip(trip_id: str, dropoff_lat: float, dropoff_lng: float,
                 else:
                     cliente_pago = (cliente_coleccion.find_one({"_id": client_oid})
                                    if client_oid else None)
-                    if cliente_pago:
+                    if cliente_pago and not contrato_tarifa:
                         aplicar_campana_a_cliente(cliente_pago)
+                    if contrato_tarifa:
+                        cliente_pago = _cliente_desde_contrato(
+                            cliente_pago, contrato_tarifa.get("cliente"))
                     mixto = calcular_pago_mixto(
                         total_fare, cliente_pago, payment_method,
                         distancia_km=distance_km, promo=promo)
@@ -4543,6 +4830,8 @@ class TripComplete(BaseModel):
     # Campos legacy: se ignoran en el backend, se mantienen por compatibilidad
     distance_km: Optional[float] = None
     duration_secs: Optional[int] = None
+    completed_at: Optional[str] = None
+    idempotency_key: Optional[str] = None
     base_fare: Optional[float] = None
     distance_fare: Optional[float] = None
     total_fare: Optional[float] = None
@@ -4924,6 +5213,15 @@ async def api_get_trip(trip_id: str):
         await _expire_trip_now(trip_id)
         trip = get_trip(trip_id) or trip
 
+    # Contrato tarifario congelado para el cierre sin conexion: se crea una
+    # sola vez al entrar el viaje en curso y se entrega a la app del chofer.
+    if (trip.get("status") in (
+            "accepted", "driver_on_the_way", "driver_arrived", "in_progress")
+            and not trip.get("fare_contract")):
+        contrato = _guardar_contrato_tarifario(trip_id)
+        if contrato:
+            trip["fare_contract"] = contrato
+
     # Enriquecer con datos del pasajero desde MongoDB (nombre y telefono).
     trip["client_name"] = None
     trip["client_phone"] = None
@@ -5249,6 +5547,12 @@ async def api_update_trip_status(trip_id: str, body: TripStatusUpdate):
 
         # Obtener driver_id para actualizar Garnet (puede ser None si viaje sin chofer asignado)
         trip = get_trip(trip_id)
+        if (trip and body.status in (
+                "driver_arrived", "in_progress")
+                and not trip.get("fare_contract")):
+            contrato = _guardar_contrato_tarifario(trip_id)
+            if contrato:
+                trip["fare_contract"] = contrato
         driver_id = (trip or {}).get("driver_id")
 
         if trip:
@@ -5501,6 +5805,27 @@ async def api_set_dropoff(trip_id: str, body: DropoffLocation):
 
 @router.put("/trips/{trip_id}/complete")
 async def api_complete_trip(trip_id: str, body: TripComplete, background: BackgroundTasks):
+    # Idempotencia del cierre offline: si el viaje ya esta completado, se
+    # devuelve el mismo recibo (el telefono pudo cerrar sin red y reintentar el
+    # envio). Si fue cancelado/cerrado por el admin, no se sobrescribe.
+    previo = get_trip(trip_id)
+    if previo:
+        if previo.get("status") == "completed":
+            return await api_get_trip_receipt(trip_id)
+        if previo.get("status") in ("cancelled", "expired"):
+            raise HTTPException(
+                status_code=409,
+                detail="El viaje ya no esta activo (estado: %s)."
+                       % previo.get("status"))
+    completed_dt = None
+    if body.completed_at:
+        try:
+            texto = body.completed_at.strip().replace("Z", "+00:00")
+            completed_dt = datetime.fromisoformat(texto)
+            if completed_dt.tzinfo is None:
+                completed_dt = completed_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            completed_dt = None
     try:
         result = complete_trip(
             trip_id=trip_id,
@@ -5508,8 +5833,15 @@ async def api_complete_trip(trip_id: str, body: TripComplete, background: Backgr
             dropoff_lng=body.dropoff_lng,
             tip=body.tip,
             traveled_km=body.traveled_km,
+            completed_at=completed_dt,
+            idempotency_key=body.idempotency_key,
         )
     except ValueError as e:
+        # Si otro reintento gano la carrera y ya quedo completado, devolver
+        # el recibo en vez de un error al chofer.
+        actual = get_trip(trip_id)
+        if actual and actual.get("status") == "completed":
+            return await api_get_trip_receipt(trip_id)
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise

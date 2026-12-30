@@ -27,7 +27,10 @@ import '../services/vehicle_types_service.dart';
 import '../services/location_service.dart';
 import '../services/map_matching_service.dart';
 import '../services/navigation_mode_service.dart';
+import '../services/offline_fare_service.dart';
+import '../services/offline_trip_store.dart';
 import '../services/osrm_service.dart';
+import '../models/estado_red.dart';
 import '../models/geo_fix.dart';
 import '../services/route_recalculation_service.dart';
 import '../services/trip_notification_service.dart';
@@ -648,6 +651,12 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // Viaje en curso a mitad de carrera: si la app se reinicia con uno vivo
     // en el backend, se recupera aqui para que el panel vuelva a aparecer.
     _restaurarViajeActivo();
+    unawaited(_sincronizarCierresPendientes());
+    _syncPendientesTimer?.cancel();
+    _syncPendientesTimer = Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => unawaited(_sincronizarCierresPendientes()),
+    );
 
     // OTA: consulta inicial. Si `_restaurarViajeActivo` levanta un viaje, el
     // `build` marca `viajeActivo` y el aviso obligatorio no lo interrumpe.
@@ -906,6 +915,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _ultimoFixRecorrido = pos;
     if (metros < 3 || metros > 500) return;
     _viajeKmRecorridos += metros / 1000.0;
+    unawaited(OfflineTripStore.guardarKm(trip.tripId, _viajeKmRecorridos));
   }
 
   void _alFixGps() {
@@ -1181,6 +1191,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     // minimizada, se monta ahora. El WS de la UI pudo perderse el evento si
     // el isolate estaba congelado.
     unawaited(_recuperarAsignacionPendiente());
+    unawaited(_sincronizarCierresPendientes());
   }
 
   /// Consulta la version al backend y, si toca, muestra el aviso bloqueante.
@@ -1214,6 +1225,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     _ticker?.cancel();
     _tripPoller?.cancel();
     _earningsTimer?.cancel();
+    _syncPendientesTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _offerTimer?.cancel();
     _esperaTimer?.cancel();
@@ -1251,9 +1263,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         // en el panel: el conductor ya dijo que no las quiere.
         await _notif.shutdown();
         _ofertaCache.clear();
-        // El chofer se desconecta: la pantalla se puede apagar y el servicio
-        // en primer plano ya no tiene nada que custodiar.
-        unawaited(WakelockPlus.disable());
+        // El chofer se desconecta: la pantalla se puede apagar salvo que
+        // quede un viaje activo (el wakelock se recalcula abajo).
         unawaited(_bg.detener());
         _ws.detener();
         if (!mounted) return;
@@ -1264,6 +1275,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
           _lostOffer = null;
           _lostCountdown = 0;
         });
+        _sincronizarWakelock();
         _refreshRoutes();
         // El ticker de ofertas se detuvo; la barra de saldo sigue visible en
         // pausado, asi que se lee una vez mas por si quedo un cobro pendiente.
@@ -1314,7 +1326,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         });
         // Pantalla encendida mientras el chofer esta disponible: un turno de
         // trabajo se pierde a telefonos bloqueados.
-        unawaited(WakelockPlus.enable());
+        _sincronizarWakelock();
         // Servicio en primer plano: notificacion persistente + relevo del
         // sondeo si la app pasa a segundo plano o se cierra.
         await _bg.arrancar(
@@ -2670,7 +2682,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       vivos.sort(
         (a, b) => (b.requestedAt ?? '').compareTo(a.requestedAt ?? ''),
       );
-      final viaje = await widget.api.getTrip(vivos.first.tripId);
+      final rawViaje = await widget.api.getTripRaw(vivos.first.tripId);
+      final viaje = TripOffer.fromJson(rawViaje);
+      unawaited(OfflineTripStore.guardarViajeRaw(rawViaje));
       if (!mounted || _activeTrip != null) return;
       // Entre consultas el viaje pudo terminar: si ya no está vivo, no se
       // monta el panel de un viaje que el backend dio por cerrado.
@@ -2714,9 +2728,35 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       _cancelacion.cargar(driverId: widget.driverId);
       _refreshRoutes();
     } catch (_) {
-      // Silencioso: ver doc del método. Sin red no hay nada que restaurar; el
-      // marcador se conserva para reintentar en el próximo arranque y el
-      // chofer queda disponible (idle), que es la consecuencia más segura.
+      // Sin red: si hay snapshot local del viaje activo se restaura para que
+      // el chofer pueda seguir viendolo y cerrarlo sin conexion.
+      final raw = await OfflineTripStore.leerViajeRaw();
+      if (raw == null || !mounted || _activeTrip != null) return;
+      try {
+        final viaje = TripOffer.fromJson(raw);
+        if (!estadosViajeVivos.contains(viaje.status)) return;
+        setState(() {
+          _activeTrip = viaje;
+          _route = [];
+          _rutaEsRecalculada = false;
+          _rutaRecogidaEsRecalculada = false;
+          _faseEncuadre = null;
+        });
+        _recorridoTripId = viaje.tripId;
+        _viajeKmRecorridos = await OfflineTripStore.leerKm(viaje.tripId);
+        _ultimoFixRecorrido = null;
+        _startTripPoller();
+        _cancelacion.cargar(driverId: widget.driverId);
+        _refreshRoutes();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                  'Sin conexion: viaje restaurado desde este telefono'),
+            ),
+          );
+        }
+      } catch (_) {}
     }
   }
 
@@ -2735,6 +2775,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_prefViajeTrip);
     await prefs.remove(_prefViajeTs);
+    await OfflineTripStore.limpiarViaje();
   }
 
   /// Dice si un viaje 'accepted' es obsoleto: lleva más de
@@ -2799,6 +2840,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
   /// Vuelca el estado de la sonda en el widget flotante de red.
   void _alCambiarRed() {
     _flotante.actualizarRed(_conectividad.estado);
+    if (_conectividad.estado == EstadoRed.buena) {
+      unawaited(_sincronizarCierresPendientes());
+    }
   }
 
   Future<void> _refrescarSaldo() async {
@@ -3290,9 +3334,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
     final trip = _activeTrip;
     if (trip == null) return;
     // Distancia realmente recorrida. Se captura ANTES de limpiar el viaje,
-    // porque [_alPerderElViaje] vacía `_activeTrip` y reinicia el contador.
-    final kmRecorridos =
-        _viajeKmRecorridos > 0.01 ? _viajeKmRecorridos : null;
+    // porque [_alPerderElViaje] vacia `_activeTrip` y reinicia el contador.
+    final kmRecorridos = _viajeKmRecorridos;
+    final idempotencyKey =
+        '${trip.tripId}-${DateTime.now().millisecondsSinceEpoch}';
+    final completado = widget.api.ahoraUtc;
     _silenciarAumentoSaldoHasta = DateTime.now().add(const Duration(minutes: 2));
     setState(() {
       _loading = true;
@@ -3303,7 +3349,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
         trip.tripId,
         dropoffLat: _driverPos.latitude,
         dropoffLng: _driverPos.longitude,
-        traveledKm: kmRecorridos,
+        traveledKm: kmRecorridos > 0.01 ? kmRecorridos : null,
+        completedAt: completado.toIso8601String(),
+        idempotencyKey: idempotencyKey,
       );
       await widget.api.setDriverStatus(widget.driverId, 'available');
       await widget.api.setDriverLocation(
@@ -3320,6 +3368,7 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // backend tarda un tick en reflejar el 'completed'.
       _declinedTripIds.add(trip.tripId);
       _ofertaCache.remove(trip.tripId);
+      await OfflineTripStore.limpiarKm(trip.tripId);
       if (!mounted) return;
       // Unico camino al recibo: [_mostrarReciboDeViaje] tiene la guardia
       // `_recibosMostrados`. Antes se abria aqui en directo y, al llegar casi
@@ -3343,9 +3392,136 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       await _refrescarSaldo();
       _programarRefrescoSaldo();
     } catch (e) {
+      final sinRed = e is ApiException && e.statusCode == null;
+      if (sinRed) {
+        final cerrado = await _cerrarViajeSinConexion(
+          trip: trip,
+          kmRecorridos: kmRecorridos,
+          completedAtUtc: completado,
+          idempotencyKey: idempotencyKey,
+        );
+        if (cerrado) return;
+      }
       if (!mounted) return;
       setState(() => _loading = false);
       _showError('$e');
+    }
+  }
+
+  /// Cierra el viaje en el movil sin red: calcula el precio definitivo con el
+  /// contrato congelado, lo guarda en cola y libera la pantalla al mapa.
+  Future<bool> _cerrarViajeSinConexion({
+    required TripOffer trip,
+    required double kmRecorridos,
+    required DateTime completedAtUtc,
+    required String idempotencyKey,
+  }) async {
+    final raw = await OfflineTripStore.leerViajeRaw();
+    final contrato = raw?['fare_contract'];
+    final receipt = OfflineFareService.calcular(
+      contrato: contrato is Map ? Map<String, dynamic>.from(contrato) : null,
+      viaje: raw ?? {'trip_id': trip.tripId},
+      traveledKm: kmRecorridos,
+      completedAtUtc: completedAtUtc,
+    );
+    if (receipt == null) return false;
+    final payload = <String, dynamic>{
+      'idempotency_key': idempotencyKey,
+      'trip_id': trip.tripId,
+      'dropoff_lat': _driverPos.latitude,
+      'dropoff_lng': _driverPos.longitude,
+      'traveled_km': kmRecorridos,
+      'tip': 0.0,
+      'completed_at': completedAtUtc.toIso8601String(),
+      'receipt': receipt,
+    };
+    await OfflineTripStore.encolarCierre(payload);
+    await _alPerderElViaje('', mostrarAviso: false);
+    _declinedTripIds.add(trip.tripId);
+    _ofertaCache.remove(trip.tripId);
+    await OfflineTripStore.limpiarKm(trip.tripId);
+    if (!mounted) return true;
+    setState(() => _loading = false);
+    final nHoy = await _incrementarViajesHoy();
+    final shortId = trip.tripId.length > 6
+        ? trip.tripId.substring(trip.tripId.length - 6).toUpperCase()
+        : trip.tripId.toUpperCase();
+    unawaited(_pushLocalNotif(
+      id: 'trip_completed_${trip.tripId}',
+      type: 'trip_completed',
+      title: 'Viaje completado #$shortId',
+      body:
+          'Completaste el viaje #$shortId sin conexion. Precio definitivo: '
+          '${receipt['total_fare']} CUP. Se sincronizara al volver la red.',
+      data: {'tripId': trip.tripId, 'shortId': shortId, 'countToday': nHoy},
+      once: true,
+    ));
+    // El vale muestra el precio definitivo local; al dar OK se libera la
+    // pantalla y queda el mapa libre para navegar.
+    await _showCompleted(CompletedTrip.fromJson(receipt));
+    unawaited(_sincronizarCierresPendientes());
+    return true;
+  }
+
+  bool _sincronizandoCierres = false;
+  Timer? _syncPendientesTimer;
+
+  /// Envia los cierres guardados sin conexion. Idempotente: el backend
+  /// devuelve el mismo recibo si un cierre ya se habia sincronizado.
+  Future<void> _sincronizarCierresPendientes() async {
+    if (_sincronizandoCierres) return;
+    _sincronizandoCierres = true;
+    try {
+      final pendientes = await OfflineTripStore.leerCierres();
+      if (pendientes.isEmpty) return;
+      var sincronizoAlguno = false;
+      for (final c in List<Map<String, dynamic>>.from(pendientes)) {
+        final key = c['idempotency_key']?.toString() ?? '';
+        final tripId = c['trip_id']?.toString() ?? '';
+        if (key.isEmpty || tripId.isEmpty) {
+          await OfflineTripStore.quitarCierre(key);
+          continue;
+        }
+        try {
+          await widget.api.completeTrip(
+            tripId,
+            dropoffLat: (c['dropoff_lat'] as num?)?.toDouble() ?? 0.0,
+            dropoffLng: (c['dropoff_lng'] as num?)?.toDouble() ?? 0.0,
+            tip: (c['tip'] as num?)?.toDouble() ?? 0.0,
+            traveledKm: (c['traveled_km'] as num?)?.toDouble(),
+            completedAt: c['completed_at']?.toString(),
+            idempotencyKey: key,
+          );
+          await OfflineTripStore.quitarCierre(key);
+          sincronizoAlguno = true;
+        } catch (e) {
+          if (e is ApiException && e.statusCode != null) {
+            // Error definitivo del servidor: no reintentar en bucle.
+            await OfflineTripStore.quitarCierre(key);
+            if (mounted) {
+              _showError('No se pudo sincronizar un viaje: $e');
+            }
+          } else {
+            break; // sigue sin red; se reintenta luego
+          }
+        }
+      }
+      if (sincronizoAlguno) {
+        try {
+          await widget.api.setDriverStatus(widget.driverId, 'available');
+        } catch (_) {}
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Viaje sincronizado con el servidor'),
+            ),
+          );
+        }
+        unawaited(_loadTodayEarnings());
+        unawaited(_refrescarSaldo());
+      }
+    } finally {
+      _sincronizandoCierres = false;
     }
   }
 
@@ -3416,7 +3592,9 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       // 4 s es lo que hace que cuando el PASAJERO cancela desde su app, el
       // chofer se entere y se le quite el layout de viaje en curso, sin tener que
       // reiniciar la suya.
-      final actual = await widget.api.getTrip(trip.tripId);
+      final rawActual = await widget.api.getTripRaw(trip.tripId);
+      final actual = TripOffer.fromJson(rawActual);
+      unawaited(OfflineTripStore.guardarViajeRaw(rawActual));
       if (!mounted) return;
       _mantenerRelojes(actual);
 
@@ -3788,8 +3966,20 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
 
   // ---------------- UI ----------------
 
+  bool _wakelockActivo = false;
+
+  /// Pantalla encendida mientras el chofer esta en linea O tiene un viaje
+  /// activo; se apaga sola al quedar libre y desconectado.
+  void _sincronizarWakelock() {
+    final debe = _online || _activeTrip != null;
+    if (debe == _wakelockActivo) return;
+    _wakelockActivo = debe;
+    unawaited(debe ? WakelockPlus.enable() : WakelockPlus.disable());
+  }
+
   @override
   Widget build(BuildContext context) {
+    _sincronizarWakelock();
     // Demanda dinamica (solo build de prueba): arranca/para el sondeo segun
     // haya viaje activo y como este el interruptor. Redundante = no-op.
     _sincronizarDemanda();

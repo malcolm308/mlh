@@ -2,6 +2,8 @@
     xmlns:tools="http://schemas.android.com/tools">
     <!-- Red: API, WebSocket y teselas del mapa, siempre por HTTPS. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- OTA propio: descargar e instalar el APK actualizado sin navegador. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 
     <!-- GPS: el chofer comparte su posicion real para que el cliente lo vea
          en el mapa y para que el backend le asigne viajes cercanos. -->
@@ -110,6 +112,16 @@
         <receiver
             android:name="id.flutter.flutter_background_service.BootReceiver"
             tools:node="remove"/>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"/>
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -427,10 +427,10 @@ def _respuesta_version(
     if umbral == 0 and indice is None and parche is None:
         return {**comun, "tipo_actualizacion": "none", "url": None}
 
-    if parche is not None and (
-            indice is None
-            or indice <= _MAX_PATCH_DISTANCE
-            or bool(parche.get("acumulativo"))):
+    # Un parche solo se aplica a su versionCode base EXACTO, asi que es seguro
+    # servirlo aunque la version haya quedado fuera del historial reciente:
+    # evita que telefonos atrasados (p.ej. 1.0.60/6070) caigan al APK completo.
+    if parche is not None:
         return _respuesta_parche(request, comun, parche)
 
     # Sin parche compatible (instalacion anterior al sistema OTA) o salto

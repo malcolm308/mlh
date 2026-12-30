@@ -284,6 +284,22 @@ async def rate_limit_middleware(request: Request, call_next):
             _rate_limit_hits.pop(k, None)
     return await call_next(request)
 
+@app.middleware("http")
+async def apk_descarga_headers_middleware(request: Request, call_next):
+    """Fuerza descarga del APK (no navegacion) en navegadores moviles.
+
+    Chrome en Android trataba el .apk como una pagina y terminaba mostrando
+    avisos/soporte de Google en vez de descargarlo. Con Content-Disposition
+    attachment el navegador lo guarda directamente.
+    """
+    response = await call_next(request)
+    if request.url.path.lower().endswith(".apk"):
+        response.headers["Content-Disposition"] = (
+            'attachment; filename="RapiTaxi_Chofer.apk"')
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # ---- Routers ----
 # El panel de administracion va antes que CRUD_MONGODB: si no, el GET /admin/{id}
 # se traga las rutas /admin/choferes, /admin/trips, etc.

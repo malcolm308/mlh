@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../api_config.dart';
 import '../models/models.dart';
 import '../models/tariff.dart';
+import '../services/active_trip_store.dart';
 import '../services/address_service.dart';
 import '../services/api_client.dart';
 import '../services/api_service.dart';
@@ -327,6 +328,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_geocodificarCentro());
+      if (mounted) unawaited(_restaurarViajeActivo());
     });
   }
 
@@ -351,6 +353,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       unawaited(_reanudarGps());
       // Al volver del segundo plano pudo publicarse una version nueva.
       unawaited(_revisarActualizacion());
+      unawaited(_restaurarViajeActivo());
     }
   }
 
@@ -1336,6 +1339,137 @@ class _ClientHomeScreenState extends State<ClientHomeScreen>
       // El usuario cerró el panel sin confirmar → volver a Paso 1
       _resetTripState();
     });
+  }
+
+  /// Recupera el viaje activo o el recibo pendiente al abrir el home o volver
+  /// del segundo plano. Si no hay red usa el snapshot local; si el cliente
+  /// cerro la pantalla sin conexion no lo reabre a la fuerza.
+  Future<void> _restaurarViajeActivo() async {
+    if (_viajeEnPantalla) return;
+    final cache = await ActiveTripStore.leer();
+    Map<String, dynamic>? elegido;
+
+    if (cache != null && cache['cliente_cerro_local'] == true) {
+      // El pasajero salio de la pantalla sin conexion. Al volver la red se
+      // intenta sincronizar: si el chofer ya cerro, se abre el recibo; si el
+      // viaje sigue vivo (o no hay red), se ofrece recuperarlo con un aviso.
+      final tid = cache['trip_id']?.toString() ?? '';
+      try {
+        final lista = await widget.api.getTripsByClient(
+            widget.clientId, limit: 5);
+        final vivos = lista
+            .where((t) => ActiveTripStore.esVivo(t.status))
+            .toList();
+        if (vivos.isEmpty && tid.isNotEmpty) {
+          final raw = await widget.api.getTripRaw(tid);
+          final estado = raw['status']?.toString() ?? '';
+          if (estado == 'completed' || estado == 'cancelled' ||
+              estado == 'expired') {
+            ActiveTripStore.guardar(raw);
+            if (estado == 'completed') {
+              await _abrirViajeRestaurado(raw);
+            } else {
+              await ActiveTripStore.limpiar();
+            }
+            return;
+          }
+        }
+        if (vivos.isNotEmpty) {
+          final raw = await widget.api.getTripRaw(vivos.first.tripId);
+          await ActiveTripStore.guardar(raw);
+          cache['trip_id'] = raw['trip_id'];
+          cache['status'] = raw['status'];
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      if (tid.isNotEmpty && ActiveTripStore.esVivo(
+          cache['status']?.toString() ?? '')) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('Tienes un viaje en curso sin confirmar'),
+            duration: const Duration(seconds: 8),
+            action: SnackBarAction(
+              label: 'Ver viaje',
+              onPressed: () => _abrirViajeRestaurado(cache),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (cache != null) {
+      final statusCache = cache['status']?.toString() ?? '';
+      if (ActiveTripStore.esVivo(statusCache) || statusCache == 'completed') {
+        elegido = cache;
+      }
+    }
+
+    try {
+      final lista = await widget.api.getTripsByClient(
+          widget.clientId, limit: 5);
+      final vivos = lista
+          .where((t) => ActiveTripStore.esVivo(t.status))
+          .toList();
+      if (vivos.isNotEmpty) {
+        final raw = await widget.api.getTripRaw(vivos.first.tripId);
+        elegido = raw;
+      } else if (elegido != null &&
+          ActiveTripStore.esVivo(elegido['status']?.toString() ?? '')) {
+        final tid = elegido['trip_id']?.toString() ?? '';
+        if (tid.isNotEmpty) {
+          try {
+            elegido = await widget.api.getTripRaw(tid);
+          } catch (_) {
+            // Sin red: se conserva el snapshot local para abrirlo tal cual.
+          }
+        }
+      }
+    } catch (_) {
+      // Sin conexion: se usa el snapshot local si existe.
+    }
+
+    if (elegido == null || !mounted || _viajeEnPantalla) return;
+    final tid = elegido['trip_id']?.toString() ?? '';
+    if (tid.isEmpty) return;
+    if (!ActiveTripStore.esVivo(elegido['status']?.toString() ?? '') &&
+        elegido['status']?.toString() != 'completed') {
+      await ActiveTripStore.limpiar();
+      return;
+    }
+    await _abrirViajeRestaurado(elegido);
+  }
+
+  Future<void> _abrirViajeRestaurado(Map<String, dynamic> raw) async {
+    if (_viajeEnPantalla || !mounted) return;
+    final tripId = raw['trip_id']?.toString() ?? '';
+    if (tripId.isEmpty) return;
+    _viajeEnPantalla = true;
+    UpdateService.instance.viajeActivo = true;
+    await ActiveTripStore.guardar(raw);
+    if (!mounted) {
+      _viajeEnPantalla = false;
+      UpdateService.instance.viajeActivo = false;
+      return;
+    }
+    final estimate =
+        double.tryParse(raw['precio_estimado']?.toString() ?? '') ?? 0.0;
+    final result = await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => TripScreen(
+        api: widget.api,
+        clientId: widget.clientId,
+        tripId: tripId,
+        initialEstimate: estimate,
+        initialTripJson: raw,
+      ),
+    ));
+    _viajeEnPantalla = false;
+    UpdateService.instance.viajeActivo = false;
+    if (!mounted) return;
+    if (result == 'cancelled' || result == 'completed' || result == null) {
+      _resetTripState();
+    }
+    unawaited(_revisarActualizacion());
   }
 
   Future<void> _requestTrip({bool isRetry = false}) async {

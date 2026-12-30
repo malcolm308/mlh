@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../api_config.dart';
 import '../models/models.dart';
 import 'api_client.dart';
+import 'offline_trip_store.dart';
 import 'token_store.dart';
 
 export 'api_client.dart' show ApiException;
@@ -494,8 +495,16 @@ class ApiService {
     await _map('POST', '/trips/$tripId/cancel', body: const {});
   }
 
+  Future<Map<String, dynamic>> getTripRaw(String tripId) async {
+    final raw = await _map('GET', '/trips/$tripId');
+    // Cada lectura del viaje deja snapshot local (incluye `fare_contract`):
+    // si se pierde la red justo despues se puede cerrar sin conexion.
+    await OfflineTripStore.guardarViajeRaw(raw);
+    return raw;
+  }
+
   Future<TripOffer> getTrip(String tripId) async {
-    final j = await _map('GET', '/trips/$tripId');
+    final j = await getTripRaw(tripId);
     return TripOffer.fromJson(j);
   }
 
@@ -539,6 +548,8 @@ class ApiService {
     required double dropoffLng,
     double tip = 0,
     double? traveledKm,
+    String? completedAt,
+    String? idempotencyKey,
   }) async {
     final body = <String, dynamic>{
       'dropoff_lat': dropoffLat,
@@ -546,6 +557,8 @@ class ApiService {
       'tip': tip,
     };
     if (traveledKm != null) body['traveled_km'] = traveledKm;
+    if (completedAt != null) body['completed_at'] = completedAt;
+    if (idempotencyKey != null) body['idempotency_key'] = idempotencyKey;
     final j = await _map('PUT', '/trips/$tripId/complete', body: body);
     return CompletedTrip.fromJson(j);
   }

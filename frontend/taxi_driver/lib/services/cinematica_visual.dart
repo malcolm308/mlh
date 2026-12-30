@@ -60,6 +60,9 @@ class DiagnosticoCinematica {
 ///    fix retrasado. Sin geometría sí se permite una corrección hacia atrás
 ///    cuando la incoherencia persiste varios ciclos.
 class CinematicaVisual {
+  /// Correcciones de navegacion solo para el build de prueba.
+  static bool correccionesPrueba = false;
+
   /// Constante de tiempo con la que la velocidad se acerca a la del GPS.
   static const double tauAceleracionS = 0.45;
 
@@ -360,9 +363,11 @@ class CinematicaVisual {
         // Un fix de hace uno o dos segundos está detrás de la predicción. Ese
         // retraso esperado NO se corrige hacia atrás: el marcador ya compensa la
         // latencia avanzando. Solo se frena si el pronóstico se pasa de largo.
-        final ventanaRetraso = math.min(1.2, math.max(0.7, intervalo));
+        final ventanaRetraso = correccionesPrueba
+            ? math.min(2.5, math.max(1.0, intervalo) * 2.0)
+            : math.min(1.2, math.max(0.7, intervalo));
         final esperado = -_v * ventanaRetraso;
-        final margen = math.max(2.0, _v * 0.25);
+        final margen = math.max(correccionesPrueba ? 3.0 : 2.0, _v * 0.25);
         if (innov >= 0) {
           _correccionLong = math.min(innov, correccionMaximaM);
           _fixesAtras = 0;
@@ -400,9 +405,11 @@ class CinematicaVisual {
       _innovLong = rLong;
       _innovLat = rLat;
 
-      final ventanaRetraso = math.min(1.2, math.max(0.7, intervalo));
+      final ventanaRetraso = correccionesPrueba
+          ? math.min(2.5, math.max(1.0, intervalo) * 2.0)
+          : math.min(1.2, math.max(0.7, intervalo));
       final esperado = -_v * ventanaRetraso;
-      final margen = math.max(2.0, _v * 0.25);
+      final margen = math.max(correccionesPrueba ? 3.0 : 2.0, _v * 0.25);
       if (rLong >= 0) {
         _correccionLong = math.min(rLong, correccionMaximaM);
         _fixesAtras = 0;

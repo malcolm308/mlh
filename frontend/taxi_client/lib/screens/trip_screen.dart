@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../api_config.dart';
 import '../models/models.dart';
+import '../services/active_trip_store.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
 import '../services/navegacion_geo.dart';
@@ -24,6 +25,7 @@ class TripScreen extends StatefulWidget {
   final String clientId;
   final String tripId;
   final double initialEstimate;
+  final Map<String, dynamic>? initialTripJson;
 
   const TripScreen({
     super.key,
@@ -31,6 +33,7 @@ class TripScreen extends StatefulWidget {
     required this.clientId,
     required this.tripId,
     this.initialEstimate = 0,
+    this.initialTripJson,
   });
 
   @override
@@ -142,6 +145,16 @@ class _TripScreenState extends State<TripScreen> {
   @override
   void initState() {
     super.initState();
+    final inicial = widget.initialTripJson;
+    if (inicial != null) {
+      try {
+        _trip = ClientTrip.fromJson(inicial);
+        if (_trip?.status == 'requested') {
+          _busquedaRestante =
+              _trip?.busquedaExpiraEnSecs ?? _busquedaRespaldoSecs;
+        }
+      } catch (_) {}
+    }
     _refresh();
     _poll = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
     _busquedaTimer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -235,8 +248,12 @@ class _TripScreenState extends State<TripScreen> {
     }
     _refrescando = true;
     try {
-      final t = await widget.api.getTrip(widget.tripId);
+      final raw = await widget.api.getTripRaw(widget.tripId);
+      final t = ClientTrip.fromJson(raw);
       if (!mounted || _popped) return;
+      // Cache local del viaje (tambien del recibo) para no perderlo si la app
+      // se reinicia o se queda sin conexion.
+      unawaited(ActiveTripStore.guardar(raw));
       final estadoAnterior = _trip?.status;
       setState(() {
         _trip = t;
@@ -637,6 +654,7 @@ class _TripScreenState extends State<TripScreen> {
       await widget.api.cancelTrip(widget.tripId);
       if (!mounted || _popped) return;
       _poll?.cancel();
+      unawaited(ActiveTripStore.limpiar());
 
       // Marcar como popped para evitar double pop
       _popped = true;
@@ -666,6 +684,34 @@ class _TripScreenState extends State<TripScreen> {
     } catch (e) {
       if (!mounted || _popped) return;
       setState(() => _cancelling = false);
+      final salirSinRed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('No se pudo cancelar'),
+          content: Text(
+            '$e\n\nSi no tienes conexión puedes salir de la pantalla: el '
+            'viaje seguirá activo y podrás recuperarlo cuando vuelva la red.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Seguir en el viaje'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Salir de la pantalla'),
+            ),
+          ],
+        ),
+      );
+      if (salirSinRed == true && mounted && !_popped) {
+        _popped = true;
+        _poll?.cancel();
+        await ActiveTripStore.marcarCerradoLocal();
+        if (mounted) Navigator.of(context).pop('cancelled');
+        return;
+      }
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('$e'),
@@ -694,6 +740,14 @@ class _TripScreenState extends State<TripScreen> {
     if (!sigueVivo) {
       _popped = true;
       _poll?.cancel();
+      if (status == null) {
+        // Pantalla aun sin datos (carga fallida): intentar cancelar en el
+        // servidor para no dejar un viaje huerfano al salir.
+        try {
+          await widget.api.cancelTrip(widget.tripId);
+        } catch (_) {}
+      }
+      unawaited(ActiveTripStore.limpiar());
       // `expired` debe devolver 'retry', lo mismo que el boton visible:
       // asi el home reabre el formulario con la misma recogida/destino.
       Navigator.of(context).pop(
@@ -775,11 +829,7 @@ class _TripScreenState extends State<TripScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       TextButton(
-                        onPressed: () {
-                          _popped = true;
-                          _poll?.cancel();
-                          Navigator.of(context).pop('cancelled');
-                        },
+                        onPressed: () => unawaited(_salirDelViaje()),
                         child: const Text('Volver'),
                       ),
                       const SizedBox(width: 8),
@@ -1626,6 +1676,7 @@ class _TripScreenState extends State<TripScreen> {
     if (_popped) return;
     _popped = true;
     _poll?.cancel();
+    unawaited(ActiveTripStore.limpiar());
     Navigator.of(context).pop('completed');
   }
 

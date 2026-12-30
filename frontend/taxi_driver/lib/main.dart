@@ -12,6 +12,9 @@ import 'package:maplibre_gl/maplibre_gl.dart' show MapLibreMap;
 
 import 'api_config.dart';
 import 'services/ofertas_background_service.dart';
+import 'services/map_matching_service.dart';
+import 'services/navigation_mode_service.dart';
+import 'services/cinematica_visual.dart';
 import 'services/api_client.dart';
 import 'screens/login_screen.dart';
 import 'theme/app_theme.dart';
@@ -37,6 +40,11 @@ Future<void> main() async {
   // encuentra el canal. Defensa extra: onStartOfertas tambien lo crea por si
   // el isolate del servicio corre primero.
   WidgetsFlutterBinding.ensureInitialized();
+  // Correcciones de navegacion en validacion de campo: solo build
+  // de prueba. Produccion conserva la navegacion actual.
+  MapMatchingService.correccionesPrueba = ApiConfig.choferPrueba;
+  NavigationModeService.correccionesPrueba = ApiConfig.choferPrueba;
+  CinematicaVisual.correccionesPrueba = ApiConfig.choferPrueba;
 
   // OTA: instala el cargador del parche ANTES de crear la app. Si no hay
   // parche (o no es Android) es una operacion nula. Cualquier fallo aqui no

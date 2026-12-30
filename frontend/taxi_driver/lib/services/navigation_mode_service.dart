@@ -44,6 +44,9 @@ enum ModoNavegacion {
 ///  * hay que arbitrar los gestos del usuario: si el chofer toca el mapa, el
 ///    servicio suelta la camara y espera al boton de recentrar.
 class NavigationModeService {
+  /// Correcciones de navegacion solo para el build de prueba.
+  static bool correccionesPrueba = false;
+
   NavigationModeService({
     required TickerProvider vsync,
     HeadingProvider? heading,
@@ -824,8 +827,10 @@ class NavigationModeService {
     if (aristas is List) {
       for (final a in aristas) {
         if (a is Map) {
-          acum = Object.hash(acum, a['calle_id'], a['nodo_inicio'],
-              a['nodo_fin'], a['largo_m']);
+          acum = (acum +
+                  Object.hash(a['calle_id'], a['nodo_inicio'],
+                      a['nodo_fin'], a['largo_m'])) &
+              0x3fffffff;
         }
       }
     }
@@ -1478,7 +1483,7 @@ class NavigationModeService {
     final lectura = _heading.leer();
     final seguir = _cinematica.avanzar(
       dt,
-      velocidadObjetivoMps: _ultimoFixDescartado ? 0.0 : _velocidadMps,
+      velocidadObjetivoMps: (_ultimoFixDescartado && !correccionesPrueba) ? 0.0 : _velocidadMps,
       rumbo: lectura.rumbo ?? _rumboGps.rumbo ?? _rumbo,
     );
     if (seguir) notificar();
@@ -1509,7 +1514,7 @@ class NavigationModeService {
     final lectura = _heading.leer();
     final diagnostico = _cinematica.aplicarMedicion(
       medida: enRuta ? ajuste.posicion : posicionAnclada,
-      velocidadMps: _ultimoFixDescartado ? 0.0 : _velocidadMps,
+      velocidadMps: (_ultimoFixDescartado && !correccionesPrueba) ? 0.0 : _velocidadMps,
       rumbo: lectura.rumbo ?? _rumbo ?? _rumboGps.rumbo,
       avance: avance,
       lateral: lateral,
