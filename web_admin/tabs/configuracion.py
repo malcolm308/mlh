@@ -176,9 +176,10 @@ def _formulario(api, config: dict) -> None:
             "se le otorga una bonificación. Se elige un solo tipo a la vez: "
             "monto en CUP al Fondo real (billetera) o un descuento porcentual "
             "válido durante 24 horas. El descuento se toma de la comisión de "
-            "la plataforma, no se acumula con otros descuentos y, después del "
-            "descuento del primer viaje, tiene prioridad sobre referidos y "
-            "promociones."
+            "la plataforma; si supera la comisión, el excedente se descuenta "
+            "del dinero del chofer en ese viaje. No se acumula con otros "
+            "descuentos y, después del descuento del primer viaje, tiene "
+            "prioridad sobre referidos y promociones."
         )
         bc1, bc2, bc3 = st.columns(3)
         bono_cliente_activo = bc1.checkbox(
@@ -211,11 +212,13 @@ def _formulario(api, config: dict) -> None:
         )
         bono_cliente_descuento_pct = bc5.number_input(
             "Descuento de bonificación (%)",
-            min_value=0.0, max_value=float(max_descuento), step=0.5,
+            min_value=0.0, max_value=100.0, step=0.5,
             value=round(_flotante(config.get("bono_cliente_descuento")) * 100, 2),
             format="%.2f", key="cfg_bono_cliente_descuento",
-            help="Se toma de la comisión. Válido 24 h para el próximo viaje "
-                 "del cliente; no se suma con otros descuentos.",
+            help="Sin límite fijo: se toma de la comisión y, si supera la "
+                 "comisión, el excedente se descuenta del dinero del chofer "
+                 "en ese viaje. Válido 24 h para el próximo viaje; no se "
+                 "suma con otros descuentos.",
         )
 
         st.markdown("#### Referidos y vigencia")
@@ -335,13 +338,6 @@ def _formulario(api, config: dict) -> None:
             pct_bc = round(float(bono_cliente_descuento_pct) / 100.0, 4)
             if pct_bc <= 0:
                 st.error("El descuento de bonificación debe ser mayor que cero.")
-                return
-            if pct_bc > round(float(comision) / 100.0, 4) + 1e-9:
-                st.error(
-                    "El descuento de bonificación (%.2f %%) no puede ser mayor "
-                    "que la comisión (%.2f %%): se toma de la comisión."
-                    % (float(bono_cliente_descuento_pct), float(comision))
-                )
                 return
 
     comision_fraccion = round(comision / 100.0, 4)

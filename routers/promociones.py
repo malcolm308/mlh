@@ -655,17 +655,13 @@ def _validar(datos: PromoIn) -> Dict[str, Any]:
     bono_cliente_descuento = Decimal(
         str(datos.bono_cliente_descuento or 0)).quantize(
             Decimal("0.0001"))
-    if bono_cliente_descuento < 0 or bono_cliente_descuento > DESCUENTO_MAXIMO:
+    # Sin tope fijo: puede superar la comision. La regla hibrida de
+    # `liquidar_comision` absorbe hasta la comision y el excedente se toma del
+    # dinero del chofer en ese viaje. Solo se limita a 100 % del precio.
+    if bono_cliente_descuento < 0 or bono_cliente_descuento > Decimal("1"):
         raise HTTPException(
             status_code=400,
-            detail="El descuento de la bonificacion al cliente debe estar entre 0 y %s."
-                   % _porcentaje(DESCUENTO_MAXIMO))
-    if bono_cliente_descuento > comision:
-        raise HTTPException(
-            status_code=400,
-            detail="El descuento de la bonificacion (%s) no puede ser mayor que la "
-                   "comision (%s): se toma de la comision de la plataforma."
-                   % (_porcentaje(bono_cliente_descuento), _porcentaje(comision)))
+            detail="El descuento de la bonificacion al cliente debe estar entre 0 y 100 %%.")
     if bono_cliente_activo:
         if bono_cliente_viajes < 1:
             raise HTTPException(

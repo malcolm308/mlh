@@ -137,13 +137,31 @@ class TestConfigBonificacionCliente(unittest.TestCase):
         with self.assertRaises(HTTPException):
             self._validar(bono_cliente_viajes_requeridos=0)
 
-    def test_descuento_no_puede_superar_comision(self):
+    def test_descuento_puede_superar_comision_sin_tope(self):
+        # Sin limite fijo: si supera la comision, el excedente lo asume el
+        # chofer en ese viaje segun la regla hibrida de liquidar_comision.
+        r = self._validar(
+            bono_cliente_tipo="descuento",
+            bono_cliente_descuento=0.30,
+            comision_porcentaje=0.08,
+        )
+        self.assertEqual(r["bono_cliente_descuento"], Decimal("0.3000"))
+
+    def test_descuento_mayor_a_cien_por_ciento_se_rechaza(self):
         with self.assertRaises(HTTPException):
             self._validar(
                 bono_cliente_tipo="descuento",
-                bono_cliente_descuento=0.10,
-                comision_porcentaje=0.08,
+                bono_cliente_descuento=1.10,
             )
+
+    def test_descuento_mayor_que_comision_lo_asume_el_chofer(self):
+        # Viaje de 1000, comision 15 %, descuento bonificacion 30 % (300):
+        # la comision se recalcula sobre los 700 cobrados y el chofer recibe
+        # 700 - 105 = 595, asumiendo el excedente del descuento.
+        nominal, cobrada = sv.liquidar_comision(
+            1000.0, 700.0, 300.0, 0.15)
+        self.assertEqual(nominal, 150.0)
+        self.assertEqual(cobrada, 105.0)
 
 
 class _FakeClientes:
