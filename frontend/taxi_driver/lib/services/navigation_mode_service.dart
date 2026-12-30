@@ -143,6 +143,15 @@ class NavigationModeService {
   /// se puede probar sin montar el ticker ni la cámara.
   final CinematicaVisual _cinematica = CinematicaVisual();
 
+  /// Modo de prueba (`CHOFER_PRUEBA`): posicion dibujada que persigue el
+  /// ultimo GPS filtrado sin adelantarse ni encajarse a la ruta/calle.
+  LatLng? _visualGps;
+  LatLng? _visualGpsObjetivo;
+
+  /// Solo tiene valor con `correccionesPrueba`: nunca cae al punto por defecto
+  /// antes de que exista un fix o una posicion sembrada.
+  LatLng? get _visualGpsActual => _visualGps ?? _posicionFiltrada;
+
   /// Fix con el que se alimentó por última vez [_cinematica]. Evita reaplicar la
   /// misma medición en cada frame.
   GeoFix? _fixCinematica;
@@ -238,8 +247,15 @@ class NavigationModeService {
   /// Es la salida del filtro cinemático: entre fixes avanza por la calle/ruta
   /// con velocidad y rumbo, en vez de quedarse clavada en el último GPS. Si aún
   /// no hay estado se cae al punto sembrado por la pantalla.
-  LatLng get posicionVisual =>
-      _cinematica.posicion ?? (_hayViajeActivo ? _pos : posicionAnclada);
+  LatLng get posicionVisual {
+    if (correccionesPrueba) {
+      // Build de prueba: el marcador obedece al GPS filtrado, no a la
+      // geometria de la ruta/calle ni a una extrapolacion por velocidad.
+      return _visualGpsActual ?? posicionFiltrada;
+    }
+    return _cinematica.posicion ??
+        (_hayViajeActivo ? _pos : posicionAnclada);
+  }
 
   /// Precision horizontal del ultimo fix, en metros.
   double? get precisionMetros => _precisionMetros;
@@ -526,6 +542,12 @@ class NavigationModeService {
       } else {
         _posicionFiltrada = null;
       }
+      _visualGps = null;
+      _visualGpsObjetivo = null;
+    }
+    if (correccionesPrueba && _visualGps == null) {
+      _visualGps = _posicionFiltrada;
+      _visualGpsObjetivo = _posicionFiltrada;
     }
 
     _modo = ModoNavegacion.siguiendo;
@@ -569,6 +591,8 @@ class NavigationModeService {
     _precisionMetros = null;
     _ultimoMatchRegistrado = null;
     _cinematica.reiniciar();
+    _visualGps = null;
+    _visualGpsObjetivo = null;
     _fixCinematica = null;
     _intervaloFixS = 0;
     _ticker.stop();
@@ -595,6 +619,8 @@ class NavigationModeService {
     _precisionMetros = null;
     _ultimoMatchRegistrado = null;
     _cinematica.reiniciar();
+    _visualGps = null;
+    _visualGpsObjetivo = null;
     _fixCinematica = null;
     _intervaloFixS = 0;
     _ticker.stop();
@@ -992,6 +1018,11 @@ class NavigationModeService {
         (diagFiltro.motivo == 'precision' || diagFiltro.motivo == 'salto');
     _precisionMetros = _filtroGps.precisionMetros ?? fix.accuracy;
 
+    if (correccionesPrueba) {
+      _visualGpsObjetivo = _posicionFiltrada;
+      _visualGps ??= _posicionFiltrada;
+    }
+
     // Sin ruta de viaje (chofer libre, o viaje aceptado al que aún no llegó el
     // trazado) no hay polilínea donde encajar. Se pide la vía más cercana a la
     // malla de Supabase y se dibuja sobre ella, nunca sobre los edificios.
@@ -1291,7 +1322,9 @@ class NavigationModeService {
     // avanza, no que el mapa le salte al norte. La cascada ya hace esa
     // congelacion (por debajo de 0,8 m/s no hay rumbo GPS nuevo y la IMU solo
     // aprende el sesgo) y [_rumboRetenido] cubre el arranque.
-    _centroObjetivo = _cinematica.posicion ?? _pos;
+    _centroObjetivo = correccionesPrueba
+        ? (_visualGpsActual ?? _pos)
+        : (_cinematica.posicion ?? _pos);
 
     // Traza de la camara: una linea cada vez que el objetivo cambia de verdad.
     // Es lo que dice si el heading-up tiene datos con los que trabajar o si se
@@ -1372,6 +1405,16 @@ class NavigationModeService {
   ///
   /// Fuera de ambos casos la cascada continua con la IMU o el GPS adaptativo.
   void _actualizarGeometriaRumbo() {
+    if (correccionesPrueba) {
+      // Sin corrector por ruta/calle: el rumbo sale del GPS/IMU reales para
+      // que la flecha y la camara no anticipen el giro de una calle.
+      _heading.actualizarGeometria(
+        rumboRuta: null,
+        rumboCalle: null,
+        distanciaAnclajeMetros: null,
+      );
+      return;
+    }
     final rumboRuta = _hayViajeActivo && _mapMatching.tieneRuta
         ? _rumboPorRuta()
         : null;
@@ -1478,6 +1521,30 @@ class NavigationModeService {
     final dt = ((micros - _ultimoTicVisualMicros) / 1e6).clamp(0.0, 0.1);
     _ultimoTicVisualMicros = micros;
 
+    if (correccionesPrueba) {
+      // El marcador persigue al ultimo GPS filtrado con una interpolacion
+      // exponencial muy corta (~80 ms): nunca se adelanta al fix ni salta al
+      // llegar a una interseccion. Al pararse el coche converge y se congela.
+      final objetivo = _visualGpsObjetivo ?? _posicionFiltrada;
+      final actual = _visualGps;
+      if (objetivo == null) return false;
+      if (actual == null) {
+        _visualGps = objetivo;
+        return false;
+      }
+      if (LocationService.distanceBetween(actual, objetivo) <= 0.02) {
+        _visualGps = objetivo;
+        return false;
+      }
+      final k = 1 - math.exp(-dt / 0.08);
+      _visualGps = LatLng(
+        actual.latitude + (objetivo.latitude - actual.latitude) * k,
+        actual.longitude + (objetivo.longitude - actual.longitude) * k,
+      );
+      notificar();
+      return true;
+    }
+
     if (_cinematica.posicion == null) return false;
 
     final lectura = _heading.leer();
@@ -1496,6 +1563,11 @@ class NavigationModeService {
   /// La posición que se publica al backend NO pasa por aquí: esto solo decide
   /// dónde se dibuja el marcador.
   void _aplicarCinematica(PuntoRuta ajuste, {required double dtFix}) {
+    if (correccionesPrueba) {
+      // El marcador del build de prueba sigue el GPS filtrado; el matcher
+      // sigue calculando `_pos` para desvios, ruta y rumbo.
+      return;
+    }
     final matching = _matchingActual ?? _mapMatching;
     final enRuta = ajuste.enRuta && matching.tieneRuta;
     final geometria = matching.tieneRuta ? matching.geometria : const <LatLng>[];
@@ -1586,7 +1658,7 @@ class NavigationModeService {
     // si siguiera el último fix, el coche se despegaría del centro entre
     // fixes y volvería de golpe al llegar el GPS. No se toca rotación, tilt ni
     // zoom: solo el centro al que ya se interpolaba.
-    final visual = _cinematica.posicion;
+    final visual = correccionesPrueba ? _visualGpsActual : _cinematica.posicion;
     if (visual != null) _centroObjetivo = visual;
     if (_modo != ModoNavegacion.siguiendo) {
       // Sin viaje no hay camara que animar; se cortan los frames cuando el
