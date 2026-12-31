@@ -1,6 +1,6 @@
-# Novedades RapiTaxi Chofer — 1.0.65 (Play)
+# Novedades RapiTaxi Chofer — 1.0.66 (Play)
 
-Version: `1.0.65+6075`  
+Version: `1.0.66+6076`  
 Paquete: `com.taxirapid.driver`  
 Build: AAB con `PLAY_STORE_BUILD=true` (sin OTA propio).  
 Estado: preparado para subir a Play Console; **no se ha subido desde este repo**.
@@ -40,7 +40,7 @@ Esta version lleva a Play la base funcional del chofer que ya se publico en APK
   sigue existiendo para transiciones fuera de Play.
 
 ## Entrega
-- AAB local: `RapiTaxi_Chofer_1.0.65_6075.aab`.
+- AAB local: `RapiTaxi_Chofer_1.0.66_6076.aab`.
 - Tamano: 60,2 MB (`63.127.684` bytes).
 - Firma: `FD:7D:AB:E3:AF:6C:9E:30:A3:66:51:3C:9D:BF:9D:CB:F5:45:50:EB:30:B8:E3:88:D8:74:53:1D:0E:36:3B:C4`.
 - SHA-256 del archivo: `841B2DD0FD8AC0FB915336345BE39B7E9B221E51D57295CF8B29A298F57D6532`.

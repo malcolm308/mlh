@@ -369,12 +369,12 @@ deja la actualizacion en la tienda. El cuadro de actualizacion se mantiene, pero
 "Actualizar ahora" abre la ficha de la app en Google Play
 (`com.taxirapid.driver`); el enlace que se comparte desde el menu lateral
 tambien es la ficha de Play. El ultimo AAB entregado es
-`RapiTaxi_Chofer_1.0.65_6075.aab` en la raiz del repo; ver
+`RapiTaxi_Chofer_1.0.66_6076.aab` en la raiz del repo; ver
 `docs/NOVEDADES_CHOFER.md` para las novedades de esa version.
 
 Los enlaces **`/d64`** y **`/d32`** apuntan al mismo APK universal.
 
-`static/ota_driver.json` ya marca `1.0.65` / `6075` como version vigente para
+`static/ota_driver.json` ya marca `1.0.66` / `6076` como version vigente para
 que el cuadro de actualizacion de los builds anteriores apunte a Play.
 
 ### Manifiesto y reglas (`routers/app_updates.py`)
