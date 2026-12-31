@@ -119,9 +119,10 @@ class UpdateService {
   /// tiene. Se puede llamar al iniciar, al recuperar sesion y al volver del
   /// segundo plano.
   Future<void> revisar() {
-    // Build de Google Play: las actualizaciones las gestiona Play. No se
-    // descargan parches ni se ofrece un APK externo (Device and Network Abuse).
-    if (ApiConfig.playStoreBuild) return Future<void>.value();
+    // Build de Google Play: sigue consultando el backend para saber si toca
+    // aviso, pero al pulsar "Actualizar ahora" se abre la ficha de Play y no
+    // se descarga ningun APK externo. La app de prueba (paquete `*.dev`) no
+    // se autobloquea.
     final enCurso = _consultaEnCurso;
     if (enCurso != null) return enCurso;
     late final Future<void> nueva;
@@ -172,14 +173,22 @@ class UpdateService {
       final tipo = (datos['tipo_actualizacion'] ?? '').toString();
       switch (tipo) {
         case 'patch':
-          // Si venia un APK pendiente de un viaje anterior y el backend ya
-          // sirve un parche, el parche lo resuelve: se descarta el aviso.
+          // En el build de Play el parche no se aplica: se abre la ficha de
+          // Play. En el APK de Render sigue funcionando el OTA de siempre.
           _apkPendiente = null;
           _apkVersion = null;
-          await _aplicarParche(datos, codigo);
+          if (ApiConfig.playStoreBuild && !_esDev) {
+            _apkPendiente = ApiConfig.driverPlayUrl;
+          } else {
+            await _aplicarParche(datos, codigo);
+          }
         case 'apk':
           final url = (datos['url_apk'] ?? datos['url'] ?? '').toString();
-          _apkPendiente = url.isEmpty ? null : url;
+          if (ApiConfig.playStoreBuild && !_esDev) {
+            _apkPendiente = ApiConfig.driverPlayUrl;
+          } else {
+            _apkPendiente = url.isEmpty ? null : url;
+          }
           final version = (datos['version_ultima'] ?? '').toString().trim();
           _apkVersion = version.isEmpty ? _apkPendiente : version;
         default:
@@ -268,9 +277,9 @@ class UpdateService {
     final url = _apkPendiente;
     if (url == null || viajeActivo || _dialogoAbierto) return;
     if (!context.mounted) return;
-    // En Play las actualizaciones las gestiona la tienda y la app de prueba
-    // (`*.dev`) no debe autobloquearse con el APK de produccion.
-    if (ApiConfig.playStoreBuild || _esDev) return;
+    // En Play la actualizacion se abre desde la ficha de la tienda; la app de
+    // prueba (`*.dev`) no debe autobloquearse con el APK de produccion.
+    if (_esDev) return;
 
     final aviso = await _apuntarAvisoDeHoy(_apkVersion ?? url);
     if (aviso == null || !context.mounted) return;
@@ -392,6 +401,20 @@ class UpdateService {
   static const MethodChannel _otaChannel = MethodChannel('taxirapid/ota');
 
   Future<void> _abrirDescarga(BuildContext context, String url) async {
+    // En Play no se descarga APK externo: se abre la ficha de la tienda.
+    if (ApiConfig.playStoreBuild) {
+      final uri = Uri.parse(ApiConfig.driverPlayUrl);
+      final abierto = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!abierto && context.mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('No se pudo abrir Google Play')),
+        );
+      }
+      return;
+    }
     // Descarga e instalacion interna: evita que Chrome/Google intercepten el
     // enlace y manden al chofer a una pagina de soporte.
     var destino = url.trim();

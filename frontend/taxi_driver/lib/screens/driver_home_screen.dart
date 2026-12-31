@@ -6421,12 +6421,11 @@ class _DriverHomeScreenState extends State<DriverHomeScreen>
       );
       return;
     }
-    // El APK del chofer es universal (32 + 64 bits en un solo archivo): se
-    // comparte un unico enlace, sin mencionar variantes de arquitectura. Se
-    // reparte la app del CHOFER, no la del pasajero.
+    // La distribucion ya es por Google Play: se comparte la ficha de la
+    // tienda, no el APK. Se reparte la app del CHOFER, no la del pasajero.
     final mensaje =
         '¡Descarga RapiTaxi Chofer aquí! 👉 '
-        '${ApiConfig.driverDownloadUrl}.\n\n'
+        '${ApiConfig.driverPlayUrl}.\n\n'
         '¡Únete al equipo de RapiTaxi! Usa mi código $codigo al registrarte y '
         'empieza a ganar. Yo recibiré un bono cuando hagas tu primer viaje.';
     // ignore: deprecated_member_use

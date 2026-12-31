@@ -365,11 +365,17 @@ En `static/` quedan:
 
 Para la distribucion por Google Play se compila un **AAB** con
 `PLAY_STORE_BUILD=true`: desactiva el OTA propio (no descarga APK ni parches) y
-deja la actualizacion en la tienda. El ultimo AAB entregado es
+deja la actualizacion en la tienda. El cuadro de actualizacion se mantiene, pero
+"Actualizar ahora" abre la ficha de la app en Google Play
+(`com.taxirapid.driver`); el enlace que se comparte desde el menu lateral
+tambien es la ficha de Play. El ultimo AAB entregado es
 `RapiTaxi_Chofer_1.0.64_6074.aab` en la raiz del repo; ver
 `docs/NOVEDADES_CHOFER.md` para las novedades de esa version.
 
 Los enlaces **`/d64`** y **`/d32`** apuntan al mismo APK universal.
+
+`static/ota_driver.json` ya marca `1.0.64` / `6074` como version vigente para
+que el cuadro de actualizacion de los builds anteriores apunte a Play.
 
 ### Manifiesto y reglas (`routers/app_updates.py`)
 

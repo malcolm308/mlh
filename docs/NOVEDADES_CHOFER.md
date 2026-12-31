@@ -22,8 +22,9 @@ Esta version lleva a Play la base funcional del chofer que ya se publico en APK
   chofer este en linea o con un viaje activo, y se libera al quedar libre y
   desconectado.
 - **Actualizacion por Play en este build.** Con `PLAY_STORE_BUILD=true` la app
-  no descarga APKs ni parches por su cuenta: las actualizaciones las entrega
-  Play Console.
+  mantiene el cuadro de actualizacion, pero "Actualizar ahora" abre la ficha de
+  la app en Google Play (`com.taxirapid.driver`) y el enlace que se comparte
+  desde el menu lateral tambien es el de la ficha de Play.
 - **Navegacion sin cambios funcionales.** Las correcciones experimentales de
   GPS/map-matching siguen activas **solo** en el build de prueba
   (`CHOFER_PRUEBA=true`). En produccion el marcador y la navegacion se mantienen

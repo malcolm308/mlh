@@ -51,6 +51,12 @@ class ApiConfig {
   /// bits y no hay que elegir variante.
   static const String driverDownloadUrl = '$baseUrl/d64';
 
+  /// Ficha de la app del chofer en Google Play. Es el enlace que abre el
+  /// cuadro de actualizacion cuando el build de produccion ya no se distribuye
+  /// por OTA, y tambien el que se comparte desde el menu lateral.
+  static const String driverPlayUrl =
+      'https://play.google.com/store/apps/details?id=com.taxirapid.driver';
+
   /// Build destinado a Google Play (`--dart-define=PLAY_STORE_BUILD=true`).
   ///
   /// Play prohibe que una app descargue codigo ejecutable para actualizarse o
