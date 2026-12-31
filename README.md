@@ -353,7 +353,7 @@ La app del pasajero ya no se reparte como APK desde Render. Los enlaces cortos
 `none`: las actualizaciones las gestiona la tienda. En `static/` solo queda el
 APK de prueba `RapiTaxi_Cliente_DEV_arm64.apk`.
 
-### Chofer: APK universal
+### Chofer: APK universal y AAB de Play
 
 En `static/` quedan:
 
@@ -362,6 +362,12 @@ En `static/` quedan:
   Un solo `versionCode`, sin los desplazamientos de `--split-per-abi`.
 - `static/RapiTaxi_Chofer_DEV_arm64.apk` — build de prueba
   (`com.taxirapid.driver.dev`), no se sube a git.
+
+Para la distribucion por Google Play se compila un **AAB** con
+`PLAY_STORE_BUILD=true`: desactiva el OTA propio (no descarga APK ni parches) y
+deja la actualizacion en la tienda. El ultimo AAB entregado es
+`RapiTaxi_Chofer_1.0.64_6074.aab` en la raiz del repo; ver
+`docs/NOVEDADES_CHOFER.md` para las novedades de esa version.
 
 Los enlaces **`/d64`** y **`/d32`** apuntan al mismo APK universal.
 
@@ -433,6 +439,19 @@ powershell -ExecutionPolicy Bypass -File scripts\compilar_apks_dev.ps1
 - `static/RapiTaxi_Chofer_DEV_arm64.apk`
 
 No genera AAB y no toca Play Console; usa la misma keystore de release.
+
+AAB del chofer para Play (sin OTA propio):
+
+```powershell
+cd E:\Taxi_Rapid\frontend\taxi_driver
+flutter build appbundle --release --tree-shake-icons --no-pub `
+  --dart-define=PLAY_STORE_BUILD=true
+# -> build/app/outputs/bundle/release/app-release.aab
+Copy-Item build/app/outputs/bundle/release/app-release.aab `
+  ..\..\RapiTaxi_Chofer_1.0.64_6074.aab
+```
+
+Las novedades de esa version estan en `docs/NOVEDADES_CHOFER.md`.
 
 ### Publicar una version del chofer
 
