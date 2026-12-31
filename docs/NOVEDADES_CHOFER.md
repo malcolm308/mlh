@@ -1,6 +1,6 @@
-# Novedades RapiTaxi Chofer — 1.0.66 (Play)
+# Novedades RapiTaxi Chofer — 1.0.67 (Play)
 
-Version: `1.0.66+6076`  
+Version: `1.0.67+6077`  
 Paquete: `com.taxirapid.driver`  
 Build: AAB con `PLAY_STORE_BUILD=true` (sin OTA propio).  
 Estado: preparado para subir a Play Console; **no se ha subido desde este repo**.
@@ -25,6 +25,9 @@ Esta version lleva a Play la base funcional del chofer que ya se publico en APK
   mantiene el cuadro de actualizacion, pero "Actualizar ahora" abre la ficha de
   la app en Google Play (`com.taxirapid.driver`) y el enlace que se comparte
   desde el menu lateral tambien es el de la ficha de Play.
+- **Interruptor de demanda y modo navegacion.** La capa de calor por
+  municipio, las etiquetas de multiplicador y el boton de modo navegacion
+  estan activos tambien en el build de Play.
 - **Sin permiso de instalacion externa.** El AAB de Play ya no pide
   `REQUEST_INSTALL_PACKAGES`, asi que Play Console no pide la declaracion de
   permiso para instalar paquetes.
@@ -40,7 +43,7 @@ Esta version lleva a Play la base funcional del chofer que ya se publico en APK
   sigue existiendo para transiciones fuera de Play.
 
 ## Entrega
-- AAB local: `RapiTaxi_Chofer_1.0.66_6076.aab`.
+- AAB local: `RapiTaxi_Chofer_1.0.67_6077.aab`.
 - Tamano: 60,2 MB (`63.127.684` bytes).
 - Firma: `FD:7D:AB:E3:AF:6C:9E:30:A3:66:51:3C:9D:BF:9D:CB:F5:45:50:EB:30:B8:E3:88:D8:74:53:1D:0E:36:3B:C4`.
 - SHA-256 del archivo: `841B2DD0FD8AC0FB915336345BE39B7E9B221E51D57295CF8B29A298F57D6532`.
