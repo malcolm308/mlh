@@ -1,0 +1,143 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Red: API, WebSocket y teselas del mapa, siempre por HTTPS. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+
+    <!-- GPS: el chofer comparte su posicion real para que el cliente lo vea
+         en el mapa y para que el backend le asigne viajes cercanos. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <!-- Fotos de registro: `image_picker` lanza la app de camara del sistema
+         (ACTION_IMAGE_CAPTURE), que no exige el permiso CAMERA en esta app.
+         Declararlo solo anadiria una revision extra en Play Store. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
+
+    <!-- ================= Avisos de oferta =================
+         POST_NOTIFICATIONS: Android 13+ lo exige en tiempo de ejecucion. Sin
+         el no hay ni sonido en el panel ni contador en el icono.
+
+         VIBRATE: el aviso vibra ademas de sonar, para que se note con el
+         telefono en el bolsillo o conduciendo.
+
+         El tono (spacebell.mp3) vive en res/raw y lo declara el canal de la
+         notificacion, que se crea desde la app porque su nombre y su
+         importancia se eligen en tiempo de ejecucion.
+
+         No se pide USE_FULL_SCREEN_INTENT: la oferta se avisa en el panel de
+         notificaciones, sin ocupar la pantalla ni despertarla. El servicio en
+         primer plano (mas abajo) es solo para seguir en linea y con GPS. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- Mostrar sobre otras apps: al llegar una solicitud de viaje, la app
+         puede aparecer por encima de Waze/Maps u otras apps si el chofer
+         concede este permiso en Ajustes (Android lo pide como acceso especial,
+         no con un dialogo normal). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+
+    <!-- ================= Servicio en primer plano =================
+         Mantiene el sondeo de ofertas vivo cuando la app pasa a segundo
+         plano (no hay FCM a proposito) y muestra la notificacion persistente
+         "Buscando viajes...". El tipo `location` es el que permite seguir
+         leyendo el GPS mientras el servicio esta activo.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- El plugin del servicio declara RECEIVE_BOOT_COMPLETED y un receptor de
+         arranque, pero aqui `autoStartOnBoot` es false: el chofer debe pulsar
+         "En linea" tras reiniciar. Se quitan para no pedir un permiso que no
+         se usa. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"
+        tools:node="remove"/>
+
+
+    <!-- Modo navegacion: el rumbo sale del giroscopio/brújula. -->
+    <!-- `required="false"` a proposito: sin sensor la app funciona igual, pero
+         navega con el rumbo del GPS, que es mas grueso. Declararlo como
+         obligatorio impediria instalar en dispositivos sin el, que es justo lo
+         que no queremos. Nota: SensorManager NO requiere permiso en ningun
+         caso, asi que no hay permisos que añadir aqui. -->
+    <uses-feature android:name="android.hardware.sensor.compass" android:required="false"/>
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false"/>
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false"/>
+    <application
+        android:label="${appLabel}"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="false"
+        android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Specifies an Android theme to apply to this Activity as soon as
+                 the Android process has started. This theme is visible to the user
+                 while the Flutter UI initializes. After that, this theme continues
+                 to determine the Window background behind the Flutter UI. -->
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme"
+              />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+
+        <!-- Servicio en primer plano de flutter_background_service. Vive solo
+             mientras el chofer esta "En linea": arranca en el toggle online y
+             se detiene al desconectar. NO se declara `exported`: el valor lo
+             aporta el manifest del propio plugin, y pisarlo rompe el merger.
+             Lo unico nuevo aqui es foregroundServiceType=location, que es lo
+             que permite seguir leyendo el GPS con el servicio activo. -->
+        <service
+            android:name="id.flutter.flutter_background_service.BackgroundService"
+            android:foregroundServiceType="location"/>
+
+        <!-- Sin autoStartOnBoot no hay nada que hacer al reiniciar. -->
+        <receiver
+            android:name="id.flutter.flutter_background_service.BootReceiver"
+            tools:node="remove"/>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"/>
+        </provider>
+    </application>
+    <!-- Required to query activities that can process text, see:
+         https://developer.android.com/training/package-visibility and
+         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
+
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- Visibilidad de paquetes para poder detectar WhatsApp instalado
+             (Android 11+): url_launcher's canLaunchUrl('whatsapp://...') -->
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+</manifest>

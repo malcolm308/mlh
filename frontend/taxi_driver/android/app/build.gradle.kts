@@ -28,6 +28,11 @@ val tieneKeystore = archivoFirma != null && keystoreProperties.getProperty("stor
 // misma ficha de Play Store.
 val esDev = System.getenv("RAPITAXI_DEV") == "true"
 
+// Build de Play (`--dart-define=PLAY_STORE_BUILD=true`). En ese caso el
+// manifest deja de pedir `REQUEST_INSTALL_PACKAGES`: el OTA propio no se usa
+// y la actualizacion va por Google Play.
+val playStoreBuild = System.getenv("PLAY_STORE_BUILD") == "true"
+
 android {
     namespace = "com.taxirapid.taxi_driver"
     compileSdk = flutter.compileSdkVersion
@@ -66,6 +71,17 @@ android {
         // El manifest usa ${appLabel}. Para builds normales mantiene el nombre
         // de siempre; el script DEV lo sustituye por "RapiTaxi Chofer (DEV)".
         manifestPlaceholders["appLabel"] = "RapiTaxi Chofer"
+    }
+
+    sourceSets {
+        getByName("main") {
+            if (playStoreBuild) {
+                // En el build de Play no se pide `REQUEST_INSTALL_PACKAGES`
+                // porque la actualizacion va por Google Play. El manifest
+                // alternativo es el mismo, sin ese permiso.
+                manifest.srcFile("src/playStore/AndroidManifest.xml")
+            }
+        }
     }
 
     signingConfigs {
