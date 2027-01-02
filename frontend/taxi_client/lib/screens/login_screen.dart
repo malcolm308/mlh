@@ -13,7 +13,6 @@ import '../theme/app_theme.dart';
 import 'client_home_screen.dart';
 import 'forgot_password_screen.dart';
 import 'register_screen.dart';
-import 'verificacion_telefono_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -117,18 +116,8 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _goHome(ApiService api, ClientProfile profile, String clientId) {
-    // Verificacion obligatoria en todos los builds (incluido Google Play):
-    // ningun pasajero entra al home sin confirmar su telefono con el bot.
-    if (!profile.telefonoVerificado) {
-      Navigator.of(context).pushReplacement(MaterialPageRoute(
-        builder: (_) => VerificacionTelefonoScreen(
-          api: api,
-          profile: profile,
-          clientId: clientId,
-        ),
-      ));
-      return;
-    }
+    // La verificacion por Telegram ya no es requisito del pasajero: el alta
+    // y el login van directo al home.
     Navigator.of(context).pushReplacement(MaterialPageRoute(
       builder: (_) => ClientHomeScreen(
         api: api,

@@ -6,6 +6,7 @@ from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel, Field, model_validator
 from typing import List, Optional, Union
 from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
 import bcrypt
 from datetime import datetime
 
@@ -542,7 +543,7 @@ async def create_cliente(cliente: CLIENTE):
     cliente_dict["referido_por"] = None
     cliente_dict["descuentos_disponibles"] = 0
     cliente_dict["viajes_completados"] = 0
-    cliente_dict["telefono_verificado"] = False
+    cliente_dict["telefono_verificado"] = True
 
     if codigo_invitacion:
         try:
@@ -586,11 +587,22 @@ async def create_cliente(cliente: CLIENTE):
     ).decode('utf-8')
     
     # Insertar en MongoDB
-    result = cliente_coleccion.insert_one(cliente_dict)
+    try:
+        result = cliente_coleccion.insert_one(cliente_dict)
+    except DuplicateKeyError as e:
+        # Los indices unicos de Mongo no deben llegar al usuario como 500:
+        # si el email o el telefono ya existen, es un conflicto de registro.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Correo o telefono ya registrados") from e
     
     # Agregar el _id generado y convertirlo a string
     cliente_dict["_id"] = result.inserted_id
     cliente_dict.pop("password", None)          # eliminar password de la respuesta
+    # Campaa y verificacion listos para el `ClienteResponse`: sin esto la
+    # fecha de vencimiento puede salir como datetime y el alta rompe con 500
+    # justo despues de crear la cuenta.
+    cliente_dict.update(info_promocional(cliente_dict))
     cliente_dict["id"] = str(cliente_dict.pop("_id"))  # renombrar _id -> id
     
     return cliente_dict

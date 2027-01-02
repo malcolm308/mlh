@@ -5,7 +5,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import 'client_home_screen.dart';
-import 'verificacion_telefono_screen.dart';
 
 /// Formulario de registro de cliente según POST /cliente.
 class RegisterScreen extends StatefulWidget {
@@ -88,23 +87,13 @@ class _RegisterScreenState extends State<RegisterScreen> {
       await prefs.setString('client_email', _email.text.trim());
 
       if (!mounted) return;
-      if (!profile.telefonoVerificado) {
-        Navigator.of(context).pushReplacement(MaterialPageRoute(
-          builder: (_) => VerificacionTelefonoScreen(
-            api: api,
-            profile: profile,
-            clientId: id,
-          ),
-        ));
-      } else {
-        Navigator.of(context).pushReplacement(MaterialPageRoute(
-          builder: (_) => ClientHomeScreen(
-            api: api,
-            profile: profile,
-            clientId: id,
-          ),
-        ));
-      }
+      Navigator.of(context).pushReplacement(MaterialPageRoute(
+        builder: (_) => ClientHomeScreen(
+          api: api,
+          profile: profile,
+          clientId: id,
+        ),
+      ));
     } catch (e) {
       if (!mounted) return;
       setState(() {

@@ -114,9 +114,16 @@ class TestCampanaNuevosClientes(unittest.TestCase):
         self.assertEqual(guardado["saldo_promocional"], 100.0)
         self.assertEqual(guardado["monto_bono_chofer_campana"], 50.0)
         self.assertEqual(guardado["titulo_promo"], "Promo de prueba")
-        self.assertEqual(guardado["fecha_expiracion_promocional"], self.expira)
+        self.assertEqual(
+            guardado["fecha_expiracion_promocional"],
+            self.expira.isoformat() + "Z")
         # La respuesta del alta tambien expone ya la campana.
         self.assertEqual(creado["saldo_promocional"], 100.0)
+        self.assertEqual(
+            creado["fecha_expiracion_promocional"],
+            self.expira.isoformat() + "Z")
+        self.assertIsInstance(creado["fecha_expiracion_promocional"], str)
+        self.assertTrue(creado["telefono_verificado"])
 
     def test_cliente_que_ya_gasto_la_campana_no_se_rellena(self):
         doc = {
