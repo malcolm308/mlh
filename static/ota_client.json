@@ -1,0 +1,22 @@
+{
+  "app": "client",
+  "latest": {
+    "version": "1.0.48",
+    "version_code": 6052
+  },
+  "releases": [
+    {
+      "version": "1.0.48",
+      "version_code": 6052
+    },
+    {
+      "version": "1.0.47",
+      "version_code": 6051
+    },
+    {
+      "version": "1.0.46",
+      "version_code": 6050
+    }
+  ],
+  "updated_at": "2027-01-01T00:00:00+00:00"
+}

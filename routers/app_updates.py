@@ -339,15 +339,36 @@ def _respuesta_version(
     if not _version_limpia(version_actual):
         raise HTTPException(status_code=400, detail="version_actual es obligatoria")
 
-    # El pasajero se actualiza solo por Google Play: no hay OTA en Render.
+    # El pasajero se distribuye por Google Play. El backend solo avisa que
+    # hay version nueva; la instalacion real la hace la tienda.
     if app_key == "client":
+        manifiesto = _leer_manifiesto(app_key)
+        latest = manifiesto.get("latest") or {}
+        version_ultima = _version_limpia(str(latest.get("version", "1.0.0")))
+        codigo_ultima = int(latest.get("version_code", 1))
+        version_actual_limpia = _version_limpia(version_actual)
+
+        if version_actual_limpia == version_ultima:
+            return {
+                "app": "client",
+                "version_actual": version_actual_limpia,
+                "version_ultima": version_ultima,
+                "version_codigo_ultima": codigo_ultima,
+                "tipo_actualizacion": "none",
+                "url": None,
+                "url_apk": None,
+                "mensaje": "La app esta al dia.",
+            }
+
         return {
             "app": "client",
-            "version_actual": _version_limpia(version_actual),
-            "tipo_actualizacion": "none",
+            "version_actual": version_actual_limpia,
+            "version_ultima": version_ultima,
+            "version_codigo_ultima": codigo_ultima,
+            "tipo_actualizacion": "apk",
             "url": None,
             "url_apk": None,
-            "mensaje": "Las actualizaciones llegan por Google Play.",
+            "mensaje": "Hay una version nueva en Google Play.",
         }
 
     manifiesto = _leer_manifiesto(app_key)

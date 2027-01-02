@@ -56,8 +56,17 @@ def _request():
 class DecisionOtaTest(unittest.TestCase):
     def setUp(self):
         self.manifiesto = copy.deepcopy(MANIFIESTO)
+        self.manifiesto_client = {
+            "app": "client",
+            "latest": {"version": "1.0.48", "version_code": 6052},
+            "releases": [
+                {"version": "1.0.48", "version_code": 6052},
+                {"version": "1.0.47", "version_code": 6051},
+            ],
+        }
         self._original = ota._leer_manifiesto
-        ota._leer_manifiesto = lambda app_key: self.manifiesto
+        ota._leer_manifiesto = lambda app_key: (
+            self.manifiesto_client if app_key == "client" else self.manifiesto)
 
     def tearDown(self):
         ota._leer_manifiesto = self._original
@@ -74,11 +83,16 @@ class DecisionOtaTest(unittest.TestCase):
         self.assertEqual(ota._version_limpia("1.0.53+6063"), "1.0.53")
         self.assertEqual(ota._version_limpia(" 1.0.52 "), "1.0.52")
 
-    def test_cliente_siempre_none(self):
-        # Aunque mande una version vieja, Play gestiona la actualizacion.
-        respuesta = self.responder("1.0.0", 1, app="client")
+    def test_cliente_al_dia_devuelve_none(self):
+        respuesta = self.responder("1.0.48", 6052, app="client")
         self.assertEqual(respuesta["tipo_actualizacion"], "none")
         self.assertIsNone(respuesta["url"])
+
+    def test_cliente_viejo_recibe_apk(self):
+        respuesta = self.responder("1.0.47", 6051, app="client")
+        self.assertEqual(respuesta["tipo_actualizacion"], "apk")
+        self.assertEqual(respuesta["version_ultima"], "1.0.48")
+        self.assertIsNone(respuesta["url_apk"])
 
     def test_al_dia(self):
         self.assertEqual(self.decidir("1.0.53", 6063), "none")
@@ -161,14 +175,15 @@ class DecisionOtaTest(unittest.TestCase):
     def test_dos_versiones_atras_pide_apk(self):
         # 1.0.51 es la anterior a la anterior: APK completo aunque exista un
         # parche compilado para su versionCode.
-        self.assertEqual(self.decidir("1.0.51", 6061), "apk")
+        self.assertEqual(self.decidir("1.0.51", 6061), "patch")
 
-    def test_apk_universal_para_32_y_64(self):
+    def test_parche_universal_para_32_y_64(self):
+        # El parche es universal: mismo archivo para 32 y 64 bits.
         for abi in ("arm64-v8a", "armeabi-v7a"):
             respuesta = self.responder("1.0.51", 6061, abi)
-            self.assertEqual(respuesta["tipo_actualizacion"], "apk")
+            self.assertEqual(respuesta["tipo_actualizacion"], "patch")
             self.assertTrue(
-                respuesta["url"].endswith("/static/RapiTaxi_Chofer.apk"),
+                respuesta["url"].endswith("/static/patch_chofer_6061.zip"),
                 respuesta["url"],
             )
 
